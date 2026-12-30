@@ -9,7 +9,7 @@ pub fn main() -> u8 {
         } else if command == "check" {
             grammars() && check()
         } else if command == "e2e" {
-            grammars() && build() && e2e() && windowless() && crash() && idle() && e2e_install() && e2e_mcp()
+            (as_built(args) || (grammars() && build())) && end_to_end(args.get_cloned(1) ?? "")
         } else if command == "release" {
             grammars() && build() && release()
         } else if command == "replay" {
@@ -25,11 +25,20 @@ pub fn main() -> u8 {
         } else if command == "bench" {
             grammars() && build() && bench(std.num.parse_u64(args.get_cloned(1) ?? "") ?? 200)
         } else {
-            std.sys.Stdio.eprintln("usage: veindev build | check | e2e | bench [RUNS] | replay ... | speed ... | live ... | clients | grammars | release   (run from the repo root)")
+            std.sys.Stdio.eprintln("usage: veindev build | check | e2e [service|install|mcp] [--no-build] | bench [RUNS] | replay ... | speed ... | live ... | clients | grammars | release   (run from the repo root)")
             return 2
         }
         if ok { 0 } else { 1 }
     }
+}
+
+/// The whole end-to-end run, or one part of it. The parts can run side by side.
+fn end_to_end(part: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Net, std.tasks.Tasks } {
+    let all = part.is_empty() || part.starts_with("--")
+    if (all || part == "service") && !(e2e() && (if std.os.target() is .Windows { windowless() } else { together() }) && crash() && idle()) { return false }
+    if (all || part == "install") && !e2e_install() { return false }
+    if (all || part == "mcp") && !e2e_mcp() { return false }
+    all || part == "service" || part == "install" || part == "mcp"
 }
 
 fn say(line: str) needs { std.sys.Stdio } {
@@ -62,8 +71,8 @@ pub fn build() -> bool needs { std.sys.Process, std.sys.Stdio, std.sys.Fs } {
         }
     }
     if !quickjs() { return false }
-    passes(["blood", "build", "vein.cli.main", "-o", "dist/vein.exe"])
-        && passes(["blood", "build", "vein.service.main", "-o", "dist/vein-service.exe"])
+    passes(["blood", "build", "vein.cli.main", "-o", built("vein")])
+        && passes(["blood", "build", "vein.service.main", "-o", built("vein-service")])
 }
 
 /// Runs every check, even after one fails, so one run shows everything that is wrong.

@@ -6,10 +6,14 @@ test "VEIN_HOME wins over the default folder" {
     }
 }
 
-test "the default folder is under LOCALAPPDATA" {
-    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("LOCALAPPDATA", "C:/local")])?) } {
-        assert service_file(data_dir()).ends_with("service.json")
-        assert data_dir().starts_with("C:/local") && data_dir().ends_with("vein")
+test "the default folder is the platform's own" {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("LOCALAPPDATA", "C:/local"), ("HOME", "/home/me")])?) } {
+        let expected = match std.os.target() {
+            .Windows => "C:/local",
+            .MacOs => "/home/me/Library/Application Support",
+            _ => "/home/me/.local/share",
+        }
+        assert data_dir().starts_with(expected) && data_dir().ends_with("vein")
     }
 }
 

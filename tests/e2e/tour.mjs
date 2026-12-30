@@ -544,7 +544,7 @@ if (everything) {
     "On Codex you approve two things once: Vein's hooks, in `/hooks`, and Vein's tools when Codex first asks (or set `default_tools_approval_mode = \"approve\"` under `[mcp_servers.vein]`). `vein install` does neither for you. The tour approves both in its throwaway home.", "",
   ];
   for (const [title, list] of SECTIONS) lines.push(`## ${title}`, "", "| Feature | Claude Code | Codex |", "| --- | --- | --- |", ...list.map(([row, name]) => `| ${name} | ${cell("claude", row)} | ${cell("codex", row)} |`), "");
-  lines.push("## Not part of the tour", "", "- Off by default: the check that an answer covers the request, and small-model decisions.", "- In the model proxy, not in this repo: naming what broke the prompt cache, keeping it warm, and dropping old results.", "");
+  lines.push("## Not part of the tour", "", "- Off by default: small-model decisions.", "- In the optional plugin for CLIProxyAPI, `plugins/cliproxy-cache/`: naming what broke the prompt cache.", "");
   writeFileSync("tests/e2e/coverage.md", lines.join("\n"));
   console.log(`works: claude ${count("claude")}/${rows.length}, codex ${count("codex")}/${rows.length}`);
 }

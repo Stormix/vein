@@ -79,25 +79,11 @@ fn status(dir: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.
 fn start(dir: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Process } {
     if ping(dir).is_some() { return status(dir) }
     if start_through_task(dir) is .Some(code) { return code }
-    let program = std.sys.Env.var_non_empty("VEIN_SERVICE") ?? service_program()
-    let cmd = std.sys.command(program)
-    let log = std.path.join(dir, "logs/service.log")
-    try { std.sys.Fs.make_dir_all(std.path.join(dir, "logs"))? } catch { std.sys.IoError { path, .. } => note("could not create $path") }
-    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .File { path: log, append: true }, own_group: false, reset_sigpipe: false, detached: true }
-    let child = try { std.sys.spawn_io(cmd, options)? } catch {
-        std.sys.IoError { .. } => {
-            std.sys.Stdio.eprintln("vein: could not start $program")
-            return 1
-        }
-    }
-    match std.sys.IoChild.detach(move child) {
-        .Ok(_) => {}
-        .Err(std.sys.IoDetachError { child: stuck, .. }) => {
-            std.sys.IoChild.abort(move stuck)
-            std.sys.Stdio.eprintln("vein: could not detach $program")
-            return 1
-        }
-    }
+    if !launch(dir) { return 1 }
+    wait_until_up(dir)
+}
+
+fn wait_until_up(dir: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
     let deadline = std.sys.Clock.now() + START_WAIT_NS
     while std.sys.Clock.now() < deadline {
         if ping(dir).is_some() { return status(dir) }
@@ -107,11 +93,38 @@ fn start(dir: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.P
     1
 }
 
-/// The service program sits beside this one. Started by bare name, both are on PATH together.
-fn service_program() -> str needs { std.sys.Env } {
-    let own = (std.os.argv0_bytes() ?? std.bytes.Bytes.new()).to_str() ?? "vein"
-    let folder = vein.protocol.folder_of(own)
-    if folder.is_empty() { "vein-service" } else { std.path.join(folder, "vein-service.exe") }
+/// Starts the service as a process of its own that outlives this one, without waiting for it.
+fn launch(dir: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    let program = std.sys.Env.var_non_empty("VEIN_SERVICE") ?? service_program()
+    let cmd = std.sys.command(program)
+    let log = std.path.join(dir, "logs/service.log")
+    try { std.sys.Fs.make_dir_all(std.path.join(dir, "logs"))? } catch { std.sys.IoError { path, .. } => note("could not create $path") }
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .File { path: log, append: true }, own_group: false, reset_sigpipe: false, detached: true }
+    let child = try { std.sys.spawn_io(cmd, options)? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("vein: could not start $program")
+            return false
+        }
+    }
+    match std.sys.IoChild.detach(move child) {
+        .Ok(_) => {}
+        .Err(std.sys.IoDetachError { child: stuck, .. }) => {
+            std.sys.IoChild.abort(move stuck)
+            std.sys.Stdio.eprintln("vein: could not detach $program")
+            return false
+        }
+    }
+    true
+}
+
+/// The service program sits beside this one.
+fn service_program() -> str needs { std.sys.Fs, std.sys.Process } {
+    let own: Result<str, Unsafe> = try own_program()
+    let name = vein.protocol.program_file("vein-service")
+    match own {
+        .Ok(path) => slashes("${vein.protocol.folder_of(path)}/$name"),
+        .Err(_) => name,
+    }
 }
 
 fn stop(dir: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Process } {
@@ -155,7 +168,7 @@ struct Ended {
 const CLOSE_TENTHS: u64 = 40
 
 /// Ends every service process of this data folder that is still there after a while: those that noted
-/// themselves under `pids/`, and those running the copy of the program installed in the folder.
+/// themselves under `pids/`, and on Windows those running a copy of the program in the folder.
 /// `worker` is the process that was asked to stop.
 fn end_leftovers(dir: str, worker: u64) -> Ended needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
     let pids = std.path.join(dir, "pids")
@@ -165,13 +178,7 @@ fn end_leftovers(dir: str, worker: u64) -> Ended needs { std.sys.Env, std.sys.Fs
         let number: Option<u64> = try std.num.parse_u64(entry.name)
         if number is .Some(n) { noted.push("$n") }
     }
-    let installed = "${dir.replace("/", "\\")}\\bin\\".replace("'", "''")
-    // The parent is looked up first: it is known only while the worker is there. The rest close by themselves.
-    let found = "Get-CimInstance Win32_Process -Filter \"Name='vein-service.exe'\" | Where-Object { $$ids -contains $$_.ProcessId -or ($$_.ExecutablePath -and $$_.ExecutablePath.StartsWith('$installed', 'OrdinalIgnoreCase')) }"
-    let script = "$$ids = @(${std.text.join(noted, ",")}); $$all = @($found); $$own = @($worker) + @($$all | Where-Object { $$_.ProcessId -eq $worker } | ForEach-Object { $$_.ParentProcessId }); for ($$i = 0; $$i -lt $CLOSE_TENTHS -and @(Get-Process -Id $$all.ProcessId -ErrorAction SilentlyContinue).Count; $$i++) { Start-Sleep -Milliseconds 100 }; $found | ForEach-Object { Stop-Process -Id $$_.ProcessId -Force -ErrorAction SilentlyContinue; if ($$own -contains $$_.ProcessId) { 'own' } else { 'other' } }"
-    let cmd = std.sys.command("powershell")
-    for a in ["-NoProfile", "-NonInteractive", "-Command"] { std.sys.arg(mut cmd, a) }
-    std.sys.arg(mut cmd, script)
+    let cmd = leftovers_command(dir, noted, worker)
     cmd.stdout = .Capture
     let output = try { std.sys.Process.run(cmd)? } catch {
         std.sys.IoError { .. } | std.sys.Nonzero { .. } => {

@@ -99,7 +99,7 @@ pub fn clients() -> bool needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std
     let failed: u64 = 0
     for client in ["claude-code", "codex", "opencode"] {
         let root = "$base/$client"
-        let place = Place { home: "$root/home", repo: "$root/repo", vein_home: "$root/data", vein: "$root/vein.exe", base_url: url.clone() }
+        let place = Place { home: "$root/home", repo: "$root/repo", vein_home: "$root/data", vein: "$root/${vein.protocol.program_file("vein")}", base_url: url.clone() }
         let ran: Option<bool> = try run_client(client, root, place)
         expect(mut failed, ran ?? false, "$client answers as examples/$client.md says")
     }
@@ -111,8 +111,8 @@ fn run_client(client: str, root: str, place: Place) -> bool needs { std.sys.Proc
     let document = std.sys.Fs.read_text("examples/$client.md")?
     for folder in [place.home.clone(), place.repo.clone(), place.vein_home.clone()] { std.sys.Fs.make_dir_all(folder)? }
     // Copies, so that a client which leaves a server running does not block the next build.
-    std.sys.Fs.write(place.vein, std.sys.Fs.read("dist/vein.exe")?)?
-    std.sys.Fs.write("$root/vein-service.exe", std.sys.Fs.read("dist/vein-service.exe")?)?
+    std.sys.Fs.write(place.vein, std.sys.Fs.read(built("vein"))?)?
+    std.sys.Fs.write("$root/${vein.protocol.program_file("vein-service")}", std.sys.Fs.read(built("vein-service"))?)?
     std.sys.write_text("${place.repo}/lib.rs", "fn zebra_needle() {}\n")?
     if !passes(["git", "-C", place.repo.clone(), "init", "-q"]) { return false }
     let env = client_env(place)

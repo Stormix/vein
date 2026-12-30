@@ -13,13 +13,13 @@ const CODEX_TOML: str = "# my settings\nmodel = \"gpt-6-luna\" # cheap\nnotes = 
 struct Box { root: str, data: str, claude: str, codex: str }
 
 fn Box.new(root: str) -> Box needs { std.sys.Fs } fails { std.sys.IoError } {
-    let base = root.replace("/", "\\")
-    let box = Box { root: base.clone(), data: "$base\\data", claude: "$base\\claude", codex: "$base\\codex" }
+    let base = slashes(root)
+    let box = Box { root: base.clone(), data: slashes("$base/data"), claude: slashes("$base/claude"), codex: slashes("$base/codex") }
     std.sys.Fs.make_dir_all(box.claude)?
     std.sys.Fs.make_dir_all(box.codex)?
-    std.sys.Fs.make_dir_all("$base\\skills\\vein")?
-    std.sys.write_text("$base\\skills\\vein\\SKILL.md", "---\nname: vein\n---\nUse it.\n")?
-    std.sys.write_text("$base\\skills\\vein\\MORE.md", "more\n")?
+    std.sys.Fs.make_dir_all(slashes("$base/skills/vein"))?
+    std.sys.write_text(slashes("$base/skills/vein/SKILL.md"), "---\nname: vein\n---\nUse it.\n")?
+    std.sys.write_text(slashes("$base/skills/vein/MORE.md"), "more\n")?
     box
 }
 
@@ -37,7 +37,7 @@ fn picture(root: str) -> str needs { std.sys.Fs } fails { Unsafe } {
         seen += 1
         let entries = try { std.sys.Fs.list(folder)? } catch { std.sys.IoError { .. } => fail Unsafe { why: "list" } }
         for entry in entries {
-            let path = "$folder\\${entry.name}"
+            let path = slashes("$folder/${entry.name}")
             if entry.kind == .Dir {
                 out.push("dir $path\n")
                 pending.push(path)
@@ -58,13 +58,13 @@ fn homes(box: Box) -> str needs { std.sys.Fs } fails { Unsafe } {
 fn env_for(box: Box) -> std.sys.EnvMap needs { std.sys.Env } fails { std.Malformed } {
     let user = std.sys.Env.var("USERNAME") ?? ""
     let domain = std.sys.Env.var("USERDOMAIN") ?? "."
-    std.sys.EnvMap.from([("VEIN_HOME", box.data.clone()), ("VEIN_SKILLS", "${box.root}\\skills"), ("USERPROFILE", box.root.clone()), ("SystemRoot", "C:\\Windows"), ("USERNAME", user), ("USERDOMAIN", domain)])?
+    std.sys.EnvMap.from([("VEIN_HOME", box.data.clone()), ("VEIN_SKILLS", slashes("${box.root}/skills")), ("USERPROFILE", box.root.clone()), ("HOME", box.root.clone()), ("SystemRoot", "C:\\Windows"), ("USERNAME", user), ("USERDOMAIN", domain)])?
 }
 
 fn seed(box: Box) needs { std.sys.Fs } fails { std.sys.IoError } {
-    std.sys.write_text("${box.claude}\\settings.json", OTHERS)?
-    std.sys.write_text("${box.claude}\\.claude.json", "{\"numStartups\":3,\"mcpServers\":{\"other\":{\"command\":\"node\",\"args\":[]}}}")?
-    std.sys.write_text("${box.codex}\\config.toml", CODEX_TOML)?
+    std.sys.write_text(slashes("${box.claude}/settings.json"), OTHERS)?
+    std.sys.write_text(slashes("${box.claude}/.claude.json"), "{\"numStartups\":3,\"mcpServers\":{\"other\":{\"command\":\"node\",\"args\":[]}}}")?
+    std.sys.write_text(slashes("${box.codex}/config.toml"), CODEX_TOML)?
 }
 
 test "install adds Vein to a Claude home and to a Codex home and leaves what was there" {
@@ -75,7 +75,7 @@ test "install adds Vein to a Claude home and to a Codex home and leaves what was
         seed(box)?
         provide { std.sys.Env.Fixed(env_for(box)?) } {
             run_install(both(box), EXE)?
-            let settings = read_file("${box.claude}\\settings.json")?
+            let settings = read_file(slashes("${box.claude}/settings.json"))?
             assert settings.starts_with("{\n  \"model\": \"opus\",")
             assert settings.contains("impeccable.js\\\" start")
             assert settings.contains("impeccable.js edit")
@@ -96,20 +96,20 @@ test "install adds Vein to a Claude home and to a Codex home and leaves what was
             assert stop.len() == 1
             assert JsonDoc.raw(doc, settings, stop.get_cloned(0) ?? 0).contains("impeccable")
 
-            let servers = read_file("${box.claude}\\.claude.json")?
+            let servers = read_file(slashes("${box.claude}/.claude.json"))?
             assert servers.contains("\"other\"")
             assert servers.contains("\"vein\":{\"type\":\"stdio\",\"command\":\"C:\\\\Program Files\\\\Vein\\\\vein.exe\",\"args\":[\"mcp\"]")
 
-            let codex = read_file("${box.codex}\\hooks.json")?
+            let codex = read_file(slashes("${box.codex}/hooks.json"))?
             assert codex.contains("\"vein_hook\"")
             assert !codex.contains("permissionDecision")
-            let toml = read_file("${box.codex}\\config.toml")?
+            let toml = read_file(slashes("${box.codex}/config.toml"))?
             assert toml.starts_with(CODEX_TOML)
             assert toml.contains("\n[mcp_servers.vein]\ncommand = \"C:\\\\Program Files\\\\Vein\\\\vein.exe\"\nargs = [\"mcp\"]\ntool_timeout_sec = 600\n")
             assert toml.split("trusted_hash").len() == CODEX_TOML.split("trusted_hash").len()
             assert !codex.contains("trusted_hash")
-            assert read_file("${box.claude}\\skills\\vein\\SKILL.md")?.contains("Use it.")
-            assert read_file("${box.codex}\\skills\\vein\\MORE.md")? == "more\n"
+            assert read_file(slashes("${box.claude}/skills/vein/SKILL.md"))?.contains("Use it.")
+            assert read_file(slashes("${box.codex}/skills/vein/MORE.md"))? == "more\n"
         }
     }
 }
@@ -142,7 +142,7 @@ test "a home with no files gets them and uninstall removes them again" {
         let box = Box.new(tmp.path())?
         provide { std.sys.Env.Fixed(env_for(box)?) } {
             run_install(both(box), EXE)?
-            assert std.sys.Fs.exists("${box.codex}\\config.toml")?
+            assert std.sys.Fs.exists(slashes("${box.codex}/config.toml"))?
             run_uninstall(both(box))?
             assert homes(box)? == ""
         }
@@ -156,17 +156,17 @@ test "a byte order mark and Windows line endings survive install and uninstall" 
         let box = Box.new(tmp.path())?
         let settings = "\u{feff}${OTHERS.replace("\n", "\r\n")}"
         let toml = "\u{feff}${CODEX_TOML.replace("\n", "\r\n")}"
-        std.sys.write_text("${box.claude}\\settings.json", settings)?
-        std.sys.write_text("${box.codex}\\config.toml", toml)?
+        std.sys.write_text(slashes("${box.claude}/settings.json"), settings)?
+        std.sys.write_text(slashes("${box.codex}/config.toml"), toml)?
         provide { std.sys.Env.Fixed(env_for(box)?) } {
             run_install(both(box), EXE)?
-            let after = read_file("${box.claude}\\settings.json")?
+            let after = read_file(slashes("${box.claude}/settings.json"))?
             assert after.starts_with("\u{feff}{\r\n")
             assert !after.replace("\r\n", "").contains("\n")
-            assert !read_file("${box.codex}\\config.toml")?.replace("\r\n", "").contains("\n")
+            assert !read_file(slashes("${box.codex}/config.toml"))?.replace("\r\n", "").contains("\n")
             run_uninstall(both(box))?
-            assert read_file("${box.claude}\\settings.json")? == settings
-            assert read_file("${box.codex}\\config.toml")? == toml
+            assert read_file(slashes("${box.claude}/settings.json"))? == settings
+            assert read_file(slashes("${box.codex}/config.toml"))? == toml
         }
     }
 }
@@ -179,21 +179,21 @@ test "after the user edits the files uninstall removes only what Vein added" {
         seed(box)?
         provide { std.sys.Env.Fixed(env_for(box)?) } {
             run_install(both(box), EXE)?
-            let settings = "${box.claude}\\settings.json"
+            let settings = slashes("${box.claude}/settings.json")
             std.sys.write_text(settings, read_file(settings)?.replace("\"model\": \"opus\"", "\"model\": \"sonnet\", \"mine\": true"))?
-            let toml = "${box.codex}\\config.toml"
+            let toml = slashes("${box.codex}/config.toml")
             let edited = read_file(toml)?
             edited.push("\n[mcp_servers.vein.tools.search]\napproval_mode = \"approve\"\n\n# keep me\n[mine]\nx = 1\n")
             std.sys.write_text(toml, edited)?
-            std.sys.write_text("${box.claude}\\skills\\vein\\SKILL.md", "my own words\n")?
+            std.sys.write_text(slashes("${box.claude}/skills/vein/SKILL.md"), "my own words\n")?
             run_uninstall(both(box))?
             assert read_file(settings)? == OTHERS.replace("\"model\": \"opus\"", "\"model\": \"sonnet\", \"mine\": true")
             let expected = CODEX_TOML.clone()
             expected.push("\n# keep me\n[mine]\nx = 1\n")
             assert read_file(toml)? == expected
-            assert read_file("${box.claude}\\skills\\vein\\SKILL.md")? == "my own words\n"
-            assert !std.sys.Fs.exists("${box.claude}\\skills\\vein\\MORE.md")?
-            let servers = read_file("${box.claude}\\.claude.json")?
+            assert read_file(slashes("${box.claude}/skills/vein/SKILL.md"))? == "my own words\n"
+            assert !std.sys.Fs.exists(slashes("${box.claude}/skills/vein/MORE.md"))?
+            let servers = read_file(slashes("${box.claude}/.claude.json"))?
             assert servers == "{\"numStartups\":3,\"mcpServers\":{\"other\":{\"command\":\"node\",\"args\":[]}}}"
         }
     }
@@ -206,7 +206,7 @@ test "a settings file with comments or trailing commas is refused and nothing is
         let box = Box.new(tmp.path())?
         provide { std.sys.Env.Fixed(env_for(box)?) } {
             for bad in ["{\n  // mine\n  \"hooks\": {}\n}\n", "{\"hooks\": {},}", "{\"env\":{}} x", "[]"] {
-                std.sys.write_text("${box.claude}\\settings.json", bad)?
+                std.sys.write_text(slashes("${box.claude}/settings.json"), bad)?
                 let before = homes(box)?
                 let result = try run_install(both(box), EXE)
                 assert result.is_err()
@@ -223,8 +223,10 @@ test "a read-only file stops the install before any file changes" {
         defer std.r#test.TempDir.close(move tmp)?
         let box = Box.new(tmp.path())?
         seed(box)?
-        let locked = "${box.codex}\\config.toml"
+        let locked = slashes("${box.codex}/config.toml")
         attrib("+r", locked)?
+        // Nothing is read-only to root.
+        if !(std.os.target() is .Windows) && (try check_writable(locked)).is_ok() { return }
         provide { std.sys.Env.Fixed(env_for(box)?) } {
             let before = homes(box)?
             let result = try run_install(both(box), EXE)
@@ -236,6 +238,10 @@ test "a read-only file stops the install before any file changes" {
 }
 
 fn attrib(flag: str, path: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    if !(std.os.target() is .Windows) {
+        let _ = std.sys.Process.run(std.sys.argv_command(["chmod", if flag == "+r" { "400" } else { "600" }, path.clone()]))?
+        return
+    }
     let cmd = std.sys.command("C:\\Windows\\System32\\attrib.exe")
     std.sys.arg(mut cmd, flag)
     std.sys.arg(mut cmd, path)
@@ -283,7 +289,7 @@ test "work homes are refused however they are written" {
         let tmp = std.r#test.TempDir.with_prefix("vein-install")?
         defer std.r#test.TempDir.close(move tmp)?
         let box = Box.new(tmp.path())?
-        let work = "${box.root}\\claude-work"
+        let work = slashes("${box.root}/claude-work")
         std.sys.Fs.make_dir_all(work)?
         provide { std.sys.Env.Fixed(env_for(box)?) } {
             let options = InstallOptions { claude: work.clone(), codex: "", dry_run: false, no_service: true, yes: false }
@@ -317,19 +323,19 @@ test "a skill of the same name that Vein did not install is left alone" {
         let tmp = std.r#test.TempDir.with_prefix("vein-install")?
         defer std.r#test.TempDir.close(move tmp)?
         let box = Box.new(tmp.path())?
-        std.sys.Fs.make_dir_all("${box.claude}\\skills\\vein")?
-        std.sys.write_text("${box.claude}\\skills\\vein\\SKILL.md", "theirs\n")?
+        std.sys.Fs.make_dir_all(slashes("${box.claude}/skills/vein"))?
+        std.sys.write_text(slashes("${box.claude}/skills/vein/SKILL.md"), "theirs\n")?
         provide { std.sys.Env.Fixed(env_for(box)?) } {
             run_install(both(box), EXE)?
-            assert read_file("${box.claude}\\skills\\vein\\SKILL.md")? == "theirs\n"
-            assert !std.sys.Fs.exists("${box.claude}\\skills\\vein\\MORE.md")?
+            assert read_file(slashes("${box.claude}/skills/vein/SKILL.md"))? == "theirs\n"
+            assert !std.sys.Fs.exists(slashes("${box.claude}/skills/vein/MORE.md"))?
             run_uninstall(both(box))?
-            assert read_file("${box.claude}\\skills\\vein\\SKILL.md")? == "theirs\n"
+            assert read_file(slashes("${box.claude}/skills/vein/SKILL.md"))? == "theirs\n"
             // Their own extra file beside an identical SKILL.md also marks the folder as theirs.
-            std.sys.write_text("${box.claude}\\skills\\vein\\SKILL.md", read_file("${box.root}\\skills\\vein\\SKILL.md")?)?
-            std.sys.write_text("${box.claude}\\skills\\vein\\MORE.md", "their notes\n")?
+            std.sys.write_text(slashes("${box.claude}/skills/vein/SKILL.md"), read_file(slashes("${box.root}/skills/vein/SKILL.md"))?)?
+            std.sys.write_text(slashes("${box.claude}/skills/vein/MORE.md"), "their notes\n")?
             run_install(both(box), EXE)?
-            assert read_file("${box.claude}\\skills\\vein\\MORE.md")? == "their notes\n"
+            assert read_file(slashes("${box.claude}/skills/vein/MORE.md"))? == "their notes\n"
         }
     }
 }
@@ -357,21 +363,25 @@ test "a linked settings file that leads into a work home is refused" {
         let tmp = std.r#test.TempDir.with_prefix("vein-install")?
         defer std.r#test.TempDir.close(move tmp)?
         let box = Box.new(tmp.path())?
-        let work = "${box.root}\\claude-work"
+        let work = slashes("${box.root}/claude-work")
         std.sys.Fs.make_dir_all(work)?
-        std.sys.write_text("$work\\settings.json", "{}")?
-        junction("${box.claude}\\skills", work)?
+        std.sys.write_text(slashes("$work/settings.json"), "{}")?
+        junction(slashes("${box.claude}/skills"), work)?
         provide { std.sys.Env.Fixed(env_for(box)?) } {
             let result = try run_install(both(box), EXE)
             assert result.is_err()
-            assert picture(work)? == "file $work\\settings.json\n{}\n"
+            assert picture(work)? == "file ${slashes("$work/settings.json")}\n{}\n"
         }
-        std.sys.Fs.remove("${box.claude}\\skills")?
+        std.sys.Fs.remove(slashes("${box.claude}/skills"))?
     }
 }
 
 /// A folder link that needs no special rights.
 fn junction(link: str, target: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    if !(std.os.target() is .Windows) {
+        let _ = std.sys.Process.run(std.sys.argv_command(["ln", "-s", target.clone(), link.clone()]))?
+        return
+    }
     let cmd = std.sys.command("C:\\Windows\\System32\\cmd.exe")
     for a in ["/d", "/c", "mklink", "/J", link.clone(), target.clone()] { std.sys.arg(mut cmd, a) }
     let _ = std.sys.Process.run(cmd)?
@@ -386,13 +396,13 @@ test "a file nobody else touched gets its exact old bytes back" {
         // over two lines, and a file with no newline at its end.
         let settings = "{\n  \"hooks\": {\n  }\n}"
         let toml = "model = \"x\""
-        std.sys.write_text("${box.claude}\\settings.json", settings)?
-        std.sys.write_text("${box.codex}\\config.toml", toml)?
+        std.sys.write_text(slashes("${box.claude}/settings.json"), settings)?
+        std.sys.write_text(slashes("${box.codex}/config.toml"), toml)?
         provide { std.sys.Env.Fixed(env_for(box)?) } {
             run_install(both(box), EXE)?
             run_uninstall(both(box))?
-            assert read_file("${box.claude}\\settings.json")? == settings
-            assert read_file("${box.codex}\\config.toml")? == toml
+            assert read_file(slashes("${box.claude}/settings.json"))? == settings
+            assert read_file(slashes("${box.codex}/config.toml"))? == toml
         }
     }
 }
@@ -407,30 +417,30 @@ test "an edited manifest cannot make uninstall touch anything install would not 
         defer std.r#test.TempDir.close(move tmp)?
         let box = Box.new(tmp.path())?
         seed(box)?
-        let outside = "${box.root}\\outside"
-        let work = "${box.root}\\claude-work"
-        std.sys.Fs.make_dir_all("$outside\\empty")?
+        let outside = slashes("${box.root}/outside")
+        let work = slashes("${box.root}/claude-work")
+        std.sys.Fs.make_dir_all(slashes("$outside/empty"))?
         std.sys.Fs.make_dir_all(work)?
-        std.sys.write_text("$outside\\notes.txt", "mine\n")?
-        std.sys.write_text("$outside\\notes.txt.vein-backup", "other\n")?
-        std.sys.write_text("$work\\settings.json", OTHERS)?
+        std.sys.write_text(slashes("$outside/notes.txt"), "mine\n")?
+        std.sys.write_text(slashes("$outside/notes.txt.vein-backup"), "other\n")?
+        std.sys.write_text(slashes("$work/settings.json"), OTHERS)?
         provide { std.sys.Env.Fixed(env_for(box)?) } {
             run_install(both(box), EXE)?
             let good = read_manifest(box.data)?
-            let notes = "$outside\\notes.txt"
+            let notes = slashes("$outside/notes.txt")
             let mine = hash_of("mine\n")
             good.records.push(Record { home: box.claude.clone(), path: notes.clone(), role: .Skill, existed: false, written: mine, restorable: true, created: [] })
             good.records.push(Record { home: box.claude.clone(), path: notes.clone(), role: .ClaudeSettings, existed: true, written: mine, restorable: true, created: [] })
-            good.records.push(Record { home: box.claude.clone(), path: "${box.claude}\\skills\\vein\\..\\..\\..\\outside\\notes.txt", role: .Skill, existed: false, written: mine, restorable: true, created: [] })
-            good.records.push(Record { home: work.clone(), path: "$work\\settings.json", role: .ClaudeSettings, existed: true, written: hash_of(OTHERS), restorable: false, created: ["hooks"] })
-            good.folders.push("$outside\\empty")
+            good.records.push(Record { home: box.claude.clone(), path: slashes("${box.claude}/skills/vein/../../../outside/notes.txt"), role: .Skill, existed: false, written: mine, restorable: true, created: [] })
+            good.records.push(Record { home: work.clone(), path: slashes("$work/settings.json"), role: .ClaudeSettings, existed: true, written: hash_of(OTHERS), restorable: false, created: ["hooks"] })
+            good.folders.push(slashes("$outside/empty"))
             good.task = "\\SomeoneElse\\task"
             save_manifest(box.data, good)?
             let before = picture(outside)?
             assert run_uninstall(both(box))? == 1
             assert picture(outside)? == before
-            assert read_file("$work\\settings.json")? == OTHERS
-            assert read_file("${box.claude}\\settings.json")? == OTHERS
+            assert read_file(slashes("$work/settings.json"))? == OTHERS
+            assert read_file(slashes("${box.claude}/settings.json"))? == OTHERS
         }
     }
 }
@@ -440,8 +450,8 @@ test "without a home named nothing changes until --yes" {
         let tmp = std.r#test.TempDir.with_prefix("vein-install")?
         defer std.r#test.TempDir.close(move tmp)?
         let box = Box.new(tmp.path())?
-        std.sys.Fs.make_dir_all("${box.root}\\.claude")?
-        std.sys.write_text("${box.root}\\.claude\\settings.json", OTHERS)?
+        std.sys.Fs.make_dir_all(slashes("${box.root}/.claude"))?
+        std.sys.write_text(slashes("${box.root}/.claude/settings.json"), OTHERS)?
         provide { std.sys.Env.Fixed(env_for(box)?) } {
             let before = picture(box.root)?
             assert run_install(only(box), EXE)? == 1
@@ -452,7 +462,7 @@ test "without a home named nothing changes until --yes" {
             assert run_uninstall(only(box))? == 1
             assert picture(box.root)? == installed
             assert run_uninstall(InstallOptions { yes: true, ..only(box) })? == 0
-            assert read_file("${box.root}\\.claude\\settings.json")? == OTHERS
+            assert read_file(slashes("${box.root}/.claude/settings.json"))? == OTHERS
         }
     }
 }
@@ -466,7 +476,7 @@ test "what the agent saves while install runs is kept" {
         provide { std.sys.Env.Fixed(env_for(box)?) } {
             let plan: Vec<Planned> = []
             plan_claude(box.claude, mut plan)?
-            let config = "${box.claude}\\.claude.json"
+            let config = slashes("${box.claude}/.claude.json")
             std.sys.write_text(config, "{\"numStartups\":4,\"mcpServers\":{}}")?
             let manifest = Manifest.empty()
             let done: Vec<Done> = []
@@ -514,7 +524,7 @@ test "a file only the user can read stays that way and the backup beside it too"
         defer std.r#test.TempDir.close(move tmp)?
         let box = Box.new(tmp.path())?
         seed(box)?
-        let settings = "${box.claude}\\settings.json"
+        let settings = slashes("${box.claude}/settings.json")
         provide { std.sys.Env.Fixed(env_for(box)?) } {
             restrict_to_user(settings)?
             let before = access_of(settings)?
@@ -526,13 +536,18 @@ test "a file only the user can read stays that way and the backup beside it too"
             run_uninstall(both(box))?
             assert access_of(settings)? == before
             assert !std.sys.Fs.exists(backup_of(settings))?
-            assert !std.sys.Fs.exists(backup_of("${box.codex}\\config.toml"))?
+            assert !std.sys.Fs.exists(backup_of(slashes("${box.codex}/config.toml")))?
         }
     }
 }
 
 /// Who may do what with a file, without its name and without the padding that grows with the name.
-fn access_of(path: str) -> str needs { std.sys.Env, std.sys.Process } fails { Unsafe } {
+fn access_of(path: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Unsafe } {
+    if !(std.os.target() is .Windows) {
+        let stat: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+        let .Some(found) = stat else { fail Unsafe { why: "stat" } }
+        return "${found.mode & 0xfff}"
+    }
     let .Some(listing) = output_of(system_program("icacls.exe"), [path.clone()], []) else { fail Unsafe { why: "icacls" } }
     let out = ""
     for line in listing.lines() { out.push("${line.replace(path, "").trim()}\n") }
@@ -551,11 +566,11 @@ test "uninstall finds Vein's entries when the manifest is gone or damaged" {
                 std.sys.Fs.remove(manifest_path(box.data))?
                 if !damage.is_empty() { std.sys.write_text(manifest_path(box.data), damage)? }
                 assert run_uninstall(both(box))? == 0
-                assert !read_file("${box.claude}\\settings.json")?.contains("vein.exe")
-                assert !read_file("${box.claude}\\.claude.json")?.contains("vein.exe")
-                assert !read_file("${box.codex}\\config.toml")?.contains("vein.exe")
-                assert !std.sys.Fs.exists("${box.codex}\\hooks.json")? || !read_file("${box.codex}\\hooks.json")?.contains("vein_hook")
-                assert !std.sys.Fs.exists("${box.claude}\\skills\\vein\\SKILL.md")?
+                assert !read_file(slashes("${box.claude}/settings.json"))?.contains("vein.exe")
+                assert !read_file(slashes("${box.claude}/.claude.json"))?.contains("vein.exe")
+                assert !read_file(slashes("${box.codex}/config.toml"))?.contains("vein.exe")
+                assert !std.sys.Fs.exists(slashes("${box.codex}/hooks.json"))? || !read_file(slashes("${box.codex}/hooks.json"))?.contains("vein_hook")
+                assert !std.sys.Fs.exists(slashes("${box.claude}/skills/vein/SKILL.md"))?
             }
         }
     }
@@ -575,13 +590,13 @@ test "a path the task cannot hold, or a missing C runtime, stops install before 
         seed(box)?
         provide { std.sys.Env.Fixed(env_for(box)?) } {
             let before = picture(box.root)?
-            let percent = try run_install(InstallOptions { no_service: false, ..both(box) }, "C:\\%TEMP%\\vein.exe")
-            assert percent.is_err()
+            let refused = try run_install(InstallOptions { no_service: false, ..both(box) }, if std.os.target() is .Windows { "C:\\%TEMP%\\vein.exe" } else { "/two\nlines/vein" })
+            assert refused.is_err()
             assert picture(box.root)? == before
             assert (try check_machine(EXE, box.data, false)).is_ok()
         }
         provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("SystemRoot", box.root.clone())])?) } {
-            assert (try check_machine(EXE, box.data, true)).is_err()
+            assert !(std.os.target() is .Windows) || (try check_machine(EXE, box.data, true)).is_err()
         }
     }
 }
@@ -592,17 +607,17 @@ test "the half-written files of a killed install are cleared and it installs cle
         defer std.r#test.TempDir.close(move tmp)?
         let box = Box.new(tmp.path())?
         seed(box)?
-        let left: Vec<str> = ["${box.claude}\\.settings.json.blood-tmp-1-2", "${box.claude}\\settings.json.vein-tmp", "${box.codex}\\config.toml.vein-tmp"]
+        let left: Vec<str> = [slashes("${box.claude}/.settings.json.blood-tmp-1-2"), slashes("${box.claude}/settings.json.vein-tmp"), slashes("${box.codex}/config.toml.vein-tmp")]
         provide { std.sys.Env.Fixed(env_for(box)?) } {
             for path in left { std.sys.write_text(path, "half")? }
             assert run_install(both(box), EXE)? == 0
             for path in left { assert !std.sys.Fs.exists(path)? }
             // Killed after the manifest was saved and before the file was written.
-            std.sys.write_text("${box.claude}\\settings.json", OTHERS)?
-            std.sys.write_text("${box.claude}\\settings.json.vein-tmp", "half")?
+            std.sys.write_text(slashes("${box.claude}/settings.json"), OTHERS)?
+            std.sys.write_text(slashes("${box.claude}/settings.json.vein-tmp"), "half")?
             assert run_uninstall(both(box))? == 0
-            assert read_file("${box.claude}\\settings.json")? == OTHERS
-            assert !std.sys.Fs.exists("${box.claude}\\settings.json.vein-tmp")?
+            assert read_file(slashes("${box.claude}/settings.json"))? == OTHERS
+            assert !std.sys.Fs.exists(slashes("${box.claude}/settings.json.vein-tmp"))?
         }
     }
 }
@@ -632,12 +647,12 @@ test "copies Vein cannot account for and folders above a new home are handled" {
             run_install(both(box), EXE)?
             std.sys.Fs.remove(manifest_path(box.data))?
             run_uninstall(both(box))?
-            assert std.sys.Fs.exists(backup_of("${box.claude}\\settings.json"))?
+            assert std.sys.Fs.exists(backup_of(slashes("${box.claude}/settings.json")))?
 
-            let deep = InstallOptions { claude: "", codex: "${box.root}\\new\\a\\codex", ..both(box) }
+            let deep = InstallOptions { claude: "", codex: slashes("${box.root}/new/a/codex"), ..both(box) }
             run_install(deep, EXE)?
             assert run_uninstall(deep)? == 0
-            assert !std.sys.Fs.exists("${box.root}\\new")?
+            assert !std.sys.Fs.exists(slashes("${box.root}/new"))?
         }
     }
 }

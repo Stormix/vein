@@ -1,9 +1,5 @@
 namespace vein.lsp
 
-fn lower_byte(b: u8) -> u8 {
-    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
-}
-
 fn hex_value(b: u8) -> Option<u8> {
     if b >= '0' && b <= '9' { .Some(b - '0') }
     else if b >= 'A' && b <= 'F' { .Some(b - 'A' + 10) }
@@ -44,14 +40,11 @@ pub fn slashed(path: str) -> str {
     }
 }
 
-/// Windows paths ignore case, so two spellings of a file have the same key.
+/// Two spellings of a file have the same key. Where paths ignore case, so does the key.
 pub fn path_key(path: str) -> str {
     let p = slashed(path)
-    let out = std.bytes.Bytes.new()
-    for i in 0..p.len() {
-        out.push_byte(lower_byte(p.byte(i)))
-    }
-    out.to_str() catch { std.Malformed { .. } => p.clone() }
+    if !vein.protocol.ignores_case() { return p }
+    std.text.ascii_lower_str(p)
 }
 
 pub fn is_absolute(path: str) -> bool {
@@ -113,7 +106,7 @@ pub fn confine(root: str, path: str) -> str needs { std.sys.Fs } fails { Outside
         if name.is_empty() || name == "." || name == ".." || name.ends_with(".") || name.ends_with(" ") {
             fail Outside { why: "$path is outside the project or is not a plain path" }
         }
-        let key = path_key(name)
+        let key = std.text.ascii_lower_str(name)
         if key == ".git" || key == "node_modules" { fail Outside { why: "$path is inside $name, which is not edited" } }
         let next = "$folder/$name"
         if exists {

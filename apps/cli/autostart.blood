@@ -1,0 +1,126 @@
+namespace vein.cli
+
+// What keeps the service running: a scheduled task on Windows, a systemd user unit on Linux, a
+// launchd agent on macOS. The rest of the program only knows it as "the task".
+
+/// The task of a Linux system without a systemd user session: `vein mcp`, which both agents run,
+/// starts the service when it is not there.
+pub const ON_DEMAND: str = "on demand"
+
+const ON_DEMAND_PING_NS: u64 = 100000000
+
+pub fn task_name(data: str) -> str {
+    match std.os.target() {
+        .Windows => windows_task_name(data),
+        .MacOs => "dev.stormix.vein.${hash_of(path_key(data))}",
+        _ => "vein-${hash_of(path_key(data))}.service",
+    }
+}
+
+fn task_label() -> str {
+    match std.os.target() {
+        .Windows => "scheduled task",
+        .MacOs => "launchd agent",
+        _ => "systemd user unit",
+    }
+}
+
+/// Whether this system can start the service by itself.
+fn can_schedule() -> bool needs { std.sys.Env, std.sys.Process } {
+    if std.os.target() is .Linux { systemctl(["show-environment"]) } else { true }
+}
+
+pub fn task_exists(name: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if name == ON_DEMAND { return true }
+    if std.os.target() is .Windows { windows_task_exists(name) } else { std.sys.Fs.exists(unit_file(name)) ?? false }
+}
+
+fn register_task(data: str, exe: str, name: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Unsafe } {
+    if name == ON_DEMAND { return }
+    if std.os.target() is .Windows { return register_windows_task(data, exe, name)? }
+    let unit = Unit { exe: exe.clone(), data: data.clone(), path: std.sys.Env.var("PATH") ?? "" }
+    if !create_unit(name, if std.os.target() is .MacOs { launchd_plist(name, unit) } else { systemd_unit(unit) })? {
+        fail Unsafe { why: "the ${task_label()} was refused; run again with --no-service to install without it" }
+    }
+}
+
+fn create_task(data: str, name: str, text: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Unsafe } {
+    if std.os.target() is .Windows { create_windows_task(data, name, text)? } else { create_unit(name, text)? }
+}
+
+fn remove_task(name: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Unsafe } {
+    if std.os.target() is .Windows { remove_windows_task(name)? } else { remove_unit(name)? }
+}
+
+/// The task as the system holds it now, to put back if an upgrade fails.
+fn task_definition(name: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if std.os.target() is .Windows { windows_task_definition(name) } else { try std.sys.Fs.read_text(unit_file(name)) }
+}
+
+fn run_task(name: str) -> bool needs { std.sys.Env, std.sys.Process } {
+    if std.os.target() is .Windows { schtasks(["/Run", "/TN", name.clone()]) } else { run_unit(name) }
+}
+
+/// Starts the service when an install without a systemd session left that to the agents.
+fn start_on_demand(dir: str) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Process } {
+    let manifest: Option<Manifest> = try read_manifest(dir)
+    if manifest is .Some(found) {
+        if found.task != ON_DEMAND || !vein.protocol.enabled() { return }
+        let asked = try call(dir, vein.protocol.METHOD_PING, "{}", ON_DEMAND_PING_NS)
+        // A service that is only slow to answer is running.
+        if asked is .Err(why) && (why is .NotRunning || why is .Unreachable) { let _ = launch(dir) }
+    }
+}
+
+fn restore_task(data: str, name: str, earlier: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Unsafe } {
+    if name == ON_DEMAND { return }
+    if earlier.is_empty() {
+        remove_task(name)?
+    } else if !create_task(data, name, earlier)? {
+        fail Unsafe { why: "could not put the earlier ${task_label()} $name back" }
+    }
+}
+
+/// Starts the service through its task, when `vein install` made one. `.None` means there is none.
+pub fn start_through_task(dir: str) -> Option<u8> needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Process } {
+    if std.sys.Env.var_non_empty("VEIN_SERVICE").is_some() { return .None }
+    let manifest: Option<Manifest> = try read_manifest(dir)
+    let .Some(found) = manifest else { return .None }
+    // Only this data folder's own task: the manifest is a file anyone can edit.
+    if found.task != task_name(full_path(dir)) || !run_task(found.task) { return .None }
+    .Some(wait_until_up(dir))
+}
+
+const HOST_RUNS: u64 = 4
+/// launchd has no long pause of its own between restarts; systemd and Task Scheduler do.
+const LAUNCHD_PAUSE_MS: i64 = 60000
+
+/// What the task runs: the service with the right data folder, for as long as it lives.
+pub fn host() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let dir = std.sys.Env.arg(2) ?? ""
+    if dir.is_empty() { return 1 }
+    let env: Vec<str> = ["VEIN_HOME=$dir"]
+    for pair in std.sys.Env.vars() {
+        let (name, value) = pair
+        if name != "VEIN_HOME" && !name.is_empty() && !name.starts_with("=") { env.push("$name=$value") }
+    }
+    let cmd = std.sys.command(service_program())
+    cmd.env = .Some(env)
+    cmd.stdout = .Null
+    let log = std.path.join(dir, "logs/service.log")
+    try { std.sys.Fs.make_dir_all(std.path.join(dir, "logs"))? } catch { std.sys.IoError { .. } => return 1 }
+    cmd.stderr = .File { path: log, append: true }
+    // Task Scheduler's own restart does not cover a program that ran and then died.
+    for _ in 0..HOST_RUNS {
+        let ended_well = try {
+            let _ = std.sys.Process.run(cmd)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+            std.sys.Nonzero { .. } => false,
+        }
+        if ended_well { return 0 }
+    }
+    if std.os.target() is .MacOs { std.sys.Clock.sleep(std.time.millis(LAUNCHD_PAUSE_MS)) }
+    1
+}

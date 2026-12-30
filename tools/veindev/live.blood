@@ -207,7 +207,7 @@ pub struct LiveOptions {
 pub fn live_options(args: Vec<str>) -> Option<LiveOptions> {
     let out = LiveOptions {
         tasks: "", out: "", agents: ["claude", "codex"], only: "", claude_from: "", codex_from: "",
-        claude_model: "", codex_model: "", vein: "dist/vein.exe", env_key: "ANTHROPIC_AUTH_TOKEN",
+        claude_model: "", codex_model: "", vein: built("vein"), env_key: "ANTHROPIC_AUTH_TOKEN",
         toy: false, allow_real: false, side: "",
     }
     let i: u64 = 0

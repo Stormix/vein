@@ -7,7 +7,7 @@ const RELEASE_FOLDERS: [str; 5] = ["skills", "plugin", "licenses", "examples", "
 
 /// What the archive must hold and `root` does not have.
 pub fn missing_parts(root: str) -> Vec<str> needs { std.sys.Fs } {
-    let wanted: Vec<str> = ["dist/vein.exe", "dist/vein-service.exe"]
+    let wanted: Vec<str> = [built("vein"), built("vein-service")]
     for file in RELEASE_FILES { wanted.push(file.clone()) }
     for name in RELEASE_FOLDERS {
         if name != "skills" { wanted.push(name.clone()) }
@@ -43,8 +43,8 @@ fn copy_tree(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } 
 fn stage(folder: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     if std.sys.Fs.exists(folder)? { std.sys.Fs.remove_tree(folder)? }
     std.sys.Fs.make_dir_all(folder)?
-    for program in ["vein.exe", "vein-service.exe"] {
-        let _ = std.sys.Fs.copy_file("dist/$program", "$folder/$program")?
+    for name in ["vein", "vein-service"] {
+        let _ = std.sys.Fs.copy_file(built(name), "$folder/${vein.protocol.program_file(name)}")?
     }
     for file in RELEASE_FILES {
         let _ = std.sys.Fs.copy_file(file, "$folder/$file")?
@@ -72,6 +72,15 @@ fn version_of(text: str) -> str {
     ""
 }
 
+/// The system part of an archive's name. `install.ps1` and `install.sh` look for it.
+fn platform() -> str {
+    match std.os.target() {
+        .Windows => "windows-x86_64",
+        .MacOs => "macos-arm64",
+        _ => "linux-x86_64",
+    }
+}
+
 pub fn release() -> bool needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     let version = version_of(std.sys.Fs.read_text("apps/cli/package.blood") ?? "")
     if version.is_empty() {
@@ -83,23 +92,25 @@ pub fn release() -> bool needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std
         say("cannot release, these are missing: ${std.text.join(missing, ", ")}")
         return false
     }
-    let name = "vein-$version-windows-x86_64"
+    let name = "vein-$version-${platform()}"
     let folder = "dist/release/$name"
-    let archive = "dist/release/$name.zip"
+    let zipped = std.os.target() is .Windows
+    let packed = if zipped { "$name.zip" } else { "$name.tar.gz" }
+    let archive = "dist/release/$packed"
     let staged: Result<(), std.sys.IoError> = try stage(folder)
     if staged.is_err() {
         say("could not prepare $folder")
         return false
     }
     // Windows ships tar.exe, which writes a zip when the name ends in .zip.
-    let tar = "${std.sys.Env.var("SystemRoot") ?? "C:\\Windows"}\\System32\\tar.exe"
-    if !passes([tar, "-a", "-c", "-f", archive.clone(), "-C", folder.clone(), "."]) { return false }
+    let tar = if zipped { "${std.sys.Env.var("SystemRoot") ?? "C:\\Windows"}\\System32\\tar.exe" } else { "tar" }
+    if !passes([tar, if zipped { "-a" } else { "-z" }, "-c", "-f", archive.clone(), "-C", folder.clone(), "."]) { return false }
     try {
         let bytes = std.sys.Fs.read(archive)?
         let hash = std.crypto.Sha256.new()
         std.crypto.Sha256.update(mut hash, bytes.view_of())
         let digest = std.crypto.Sha256.finish(mut hash)
-        std.sys.write_text("dist/release/SHA256SUMS.txt", "${hex(digest)}  $name.zip\n")?
+        std.sys.write_text("dist/release/SHA256SUMS.txt", "${hex(digest)}  $packed\n")?
         std.sys.Fs.remove_tree(folder)?
         say("built $archive")
         true

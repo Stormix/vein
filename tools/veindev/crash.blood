@@ -60,6 +60,8 @@ pub fn crash() -> bool needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.s
 
 /// Processor time of a process in milliseconds.
 fn processor_ms(pid: u64) -> Option<u64> needs { std.sys.Process } {
+    if std.os.target() is .Linux { return try std.num.parse_u64(sh("awk '{ print ($$14 + $$15) * 10 }' /proc/$pid/stat")) }
+    if std.os.target() is .MacOs { return try std.num.parse_u64(sh("ps -o time= -p $pid | awk -F: '{ printf \"%d\", ($$1 * 60 + $$2) * 1000 }'")) }
     let cmd = std.sys.command("powershell")
     for a in ["-NoProfile", "-Command", "[int](Get-Process -Id $pid).TotalProcessorTime.TotalMilliseconds"] { std.sys.arg(mut cmd, a) }
     let output = try { std.sys.Process.run(cmd)? } catch {

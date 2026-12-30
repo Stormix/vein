@@ -20,6 +20,8 @@ pub fn logs_dir(dir: str) -> str { std.path.join(dir, "logs") }
 
 pub fn ensure(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all(dir)?
+    // It holds the service's token and what agents read.
+    vein.protocol.make_private(dir)?
     std.sys.Fs.make_dir_all(outputs_dir(dir))?
     std.sys.Fs.make_dir_all(logs_dir(dir))?
 }

@@ -1,10 +1,6 @@
 namespace vein.edit
 
 pub const AST_GREP_VERSION: str = "0.51.4"
-/// Published SHA-256 of `app-x86_64-pc-windows-msvc.zip` for that version.
-pub const AST_GREP_SHA256: str = "815abb95d923b4468dc5cae419b8e5af337de2622711cff51545539294114295"
-/// SHA-256 of `ast-grep.exe` inside that archive.
-pub const AST_GREP_EXE_SHA256: str = "1c77cb560e75d738160303c9c6fbc66332cc763d8b2e789428edecb2237fc44e"
 const DOWNLOAD_NS: u64 = 120_000_000_000
 const SEARCH_NS: u64 = 60_000_000_000
 
@@ -14,20 +10,44 @@ pub struct AstGrep {
     pub url: str
     pub sha256: str
     pub exe_sha256: str
+    /// The program's path inside the archive.
+    pub member: str
     pub dir: str
 }
 
 pub fn AstGrep.pinned(data_dir: str) -> AstGrep {
-    AstGrep {
-        url: "https://github.com/ast-grep/ast-grep/releases/download/$AST_GREP_VERSION/app-x86_64-pc-windows-msvc.zip",
-        sha256: AST_GREP_SHA256.clone(),
-        exe_sha256: AST_GREP_EXE_SHA256.clone(),
-        dir: "${vein.lsp.slashed(data_dir)}/tools/ast-grep-$AST_GREP_VERSION",
+    let releases = "https://github.com/ast-grep/ast-grep/releases/download/$AST_GREP_VERSION"
+    let dir = "${vein.lsp.slashed(data_dir)}/tools/ast-grep-$AST_GREP_VERSION"
+    match std.os.target() {
+        .Windows => AstGrep {
+            url: "$releases/app-x86_64-pc-windows-msvc.zip",
+            sha256: "815abb95d923b4468dc5cae419b8e5af337de2622711cff51545539294114295",
+            exe_sha256: "1c77cb560e75d738160303c9c6fbc66332cc763d8b2e789428edecb2237fc44e",
+            member: "ast-grep.exe",
+            dir,
+        }
+        .MacOs => AstGrep {
+            url: "$releases/app-aarch64-apple-darwin.zip",
+            sha256: "84f40ecf1732d4c3adf62a1a5e4b4d02f825f05cf82acdfcd71a85e7100fea2c",
+            exe_sha256: "273448fb8a2e3d1df8c41e91be5906ae3613b57fb4eaf010cd387c2c7935cf56",
+            member: "ast-grep",
+            dir,
+        }
+        // The same program from npm: GNU tar cannot read the release's zip.
+        _ => AstGrep {
+            url: "https://registry.npmjs.org/@ast-grep/cli-linux-x64-gnu/-/cli-linux-x64-gnu-$AST_GREP_VERSION.tgz",
+            sha256: "a2030b4b2751ae86be87c8943ae8d136c0ca4756b5ebf47e9fd23f5a5f386826",
+            exe_sha256: "5ceda19837666c23f196d802402e17d13ce5b1bc9af3a9fb0d6e5cb8f96568b4",
+            member: "package/ast-grep",
+            dir,
+        }
     }
 }
 
+/// Windows' own copy of a tool, never whatever comes first on `PATH`. Elsewhere `PATH` decides.
 fn system_tool(name: str) -> str needs { std.sys.Env } {
-    "${std.sys.Env.var("SystemRoot") ?? "C:\\Windows"}\\System32\\$name"
+    if !(std.os.target() is .Windows) { return name.clone() }
+    "${std.sys.Env.var("SystemRoot") ?? "C:\\Windows"}\\System32\\$name.exe"
 }
 
 fn output_of(program: str, args: Vec<str>, ns: u64) -> std.sys.Output needs { std.sys.Process } fails { Refused } {
@@ -43,25 +63,29 @@ fn output_of(program: str, args: Vec<str>, ns: u64) -> std.sys.Output needs { st
 }
 
 fn has_hash(path: str, sha256: str) -> bool needs { std.sys.Env, std.sys.Process } fails { Refused } {
-    let hashed = output_of(system_tool("certutil.exe"), ["-hashfile", path.replace("/", "\\"), "SHA256"], SEARCH_NS)?
+    let hashed = match std.os.target() {
+        .Windows => output_of(system_tool("certutil"), ["-hashfile", path.replace("/", "\\"), "SHA256"], SEARCH_NS)?
+        .MacOs => output_of("shasum", ["-a", "256", path.clone()], SEARCH_NS)?
+        _ => output_of("sha256sum", [path.clone()], SEARCH_NS)?
+    }
     hashed.stdout.replace(" ", "").contains(sha256)
 }
 
 /// The path of ast-grep, fetching the pinned release on first use. A program already there is used
 /// only when it is the pinned one.
 pub fn ensure_ast_grep(source: AstGrep) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Refused } {
-    let exe = "${source.dir}/ast-grep.exe"
+    let exe = "${source.dir}/${vein.protocol.program_file("ast-grep")}"
     if there(exe) {
         if has_hash(exe, source.exe_sha256)? { return exe }
         write_state(exe, .None)?
     }
     // Unpacked beside the final name, so a half-written program is never run.
     let staging = "${source.dir}/staging"
-    let zip = "$staging/download.zip"
+    let zip = "$staging/download"
     try { std.sys.Fs.make_dir_all(staging)? } catch {
         std.sys.IoError { kind, .. } => fail Refused { what: "cannot create $staging: ${std.sys.IoKind.message(kind)}" }
     }
-    let fetched = output_of(system_tool("curl.exe"), ["-fsSL", "-A", "vein", "-o", zip.clone(), source.url.clone()], DOWNLOAD_NS)?
+    let fetched = output_of(system_tool("curl"), ["-fsSL", "-A", "vein", "-o", zip.clone(), source.url.clone()], DOWNLOAD_NS)?
     if fetched.status != .Code(0) {
         fail Refused { what: "ast-grep is not installed and could not be downloaded (offline?): ${fetched.stderr.trim()}" }
     }
@@ -69,10 +93,10 @@ pub fn ensure_ast_grep(source: AstGrep) -> str needs { std.sys.Env, std.sys.Fs, 
         write_state(zip, .None)?
         fail Refused { what: "the ast-grep download does not match its pinned hash, so it was discarded" }
     }
-    let unpacked = output_of(system_tool("tar.exe"), ["-xf", zip.clone(), "-C", staging.clone(), "ast-grep.exe"], SEARCH_NS)?
+    let unpacked = output_of(system_tool("tar"), ["-xf", zip.clone(), "-C", staging.clone(), source.member.clone()], SEARCH_NS)?
     write_state(zip, .None)?
     if unpacked.status != .Code(0) { fail Refused { what: "could not unpack ast-grep: ${unpacked.stderr.trim()}" } }
-    let fresh = "$staging/ast-grep.exe"
+    let fresh = "$staging/${source.member}"
     if !has_hash(fresh, source.exe_sha256)? {
         write_state(fresh, .None)?
         fail Refused { what: "the unpacked ast-grep does not match its pinned hash, so it was discarded" }

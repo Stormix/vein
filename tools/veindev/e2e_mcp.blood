@@ -27,7 +27,7 @@ struct Spoken {
 
 /// One `vein mcp` client: sends `first`, waits `pause_ms`, sends `then` and closes its input.
 fn client(env: Vec<str>, first: str, pause_ms: i64, then: str) -> Spoken needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } {
-    let cmd = std.sys.command("dist/vein.exe")
+    let cmd = std.sys.command(built("vein"))
     std.sys.arg(mut cmd, "mcp")
     cmd.env = .Some(env.clone())
     std.sys.timeout(mut cmd, 120000000000)

@@ -32,7 +32,8 @@ pub struct Manifest {
     records: Vec<Record>
     /// Folders that were not there before, removed again when empty.
     folders: Vec<str>
-    /// The scheduled task that runs the service, "" when there is none. It is the only thing
+    /// What runs the service, "" when nothing does: a scheduled task, systemd unit or launchd agent,
+    /// or `ON_DEMAND`. It is the only thing
     /// Vein keeps outside the data folder and the agents' homes.
     task: str
     /// The program that task runs.
@@ -108,36 +109,36 @@ fn home_of(given: str) -> str needs { std.sys.Fs } fails { Unsafe } {
 
 fn default_home(variable: str, folder: str) -> str needs { std.sys.Env, std.sys.Fs } {
     if std.sys.Env.var_non_empty(variable) is .Some(dir) { return dir }
-    let user = std.sys.Env.var("USERPROFILE") ?? ""
-    let dir = "$user\\$folder"
+    let user = vein.protocol.user_home()
+    let dir = slashes("$user/$folder")
     if !user.is_empty() && (std.sys.Fs.exists(dir) ?? false) { dir } else { "" }
 }
 
 fn default_claude_home() -> str needs { std.sys.Env, std.sys.Fs } {
-    full_path("${std.sys.Env.var("USERPROFILE") ?? ""}\\.claude")
+    full_path("${vein.protocol.user_home()}/.claude")
 }
 
 /// Claude Code keeps its MCP servers inside its home, except for the default home, where the
 /// file sits beside it.
 fn claude_config_path(home: str) -> str needs { std.sys.Env, std.sys.Fs } {
-    let user = std.sys.Env.var("USERPROFILE") ?? ""
+    let user = vein.protocol.user_home()
     // Claude Code reads the file inside the home only when CLAUDE_CONFIG_DIR names that home.
     let named = std.sys.Env.var_non_empty("CLAUDE_CONFIG_DIR")
-    let inside = if named is .Some(dir) { lower_ascii(full_path(dir)) == lower_ascii(home) } else { false }
-    let beside = !inside && lower_ascii(home) == lower_ascii(default_claude_home())
-    if beside { "$user\\.claude.json" } else { "$home\\.claude.json" }
+    let inside = if named is .Some(dir) { path_key(full_path(dir)) == path_key(home) } else { false }
+    let beside = !inside && path_key(home) == path_key(default_claude_home())
+    if beside { slashes("$user/.claude.json") } else { slashes("$home/.claude.json") }
 }
 
 fn own_program() -> str needs { std.sys.Fs, std.sys.Process } fails { Unsafe } {
-    try { full_path(std.sys.Process.self_path()?) } catch { std.sys.IoError { .. } => fail Unsafe { why: "cannot tell where vein.exe is" } }
+    try { full_path(std.sys.Process.self_path()?) } catch { std.sys.IoError { .. } => fail Unsafe { why: "cannot tell where Vein's own program is" } }
 }
 
 fn skills_source(exe: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
     if std.sys.Env.var_non_empty("VEIN_SKILLS") is .Some(dir) { return .Some(full_path(dir)) }
     let folder = vein.protocol.folder_of(exe)
-    let candidates: Vec<str> = ["$folder\\skills", "${vein.protocol.folder_of(folder)}\\skills"]
+    let candidates: Vec<str> = [slashes("$folder/skills"), slashes("${vein.protocol.folder_of(folder)}/skills")]
     for dir in candidates {
-        if std.sys.Fs.exists("$dir\\vein\\SKILL.md") ?? false { return .Some(dir.clone()) }
+        if std.sys.Fs.exists(slashes("$dir/vein/SKILL.md")) ?? false { return .Some(dir.clone()) }
     }
     .None
 }
@@ -150,12 +151,12 @@ fn files_under(root: str) -> Vec<str> needs { std.sys.Fs } fails { Unsafe } {
     while seen < pending.len() {
         let folder = pending.get_cloned(seen) ?? ""
         seen += 1
-        let full = "$root\\$folder"
+        let full = slashes("$root/$folder")
         let entries = try { std.sys.Fs.list(full)? } catch { std.sys.IoError { .. } => fail Unsafe { why: "cannot list $full" } }
         for entry in entries {
-            let name = if folder.is_empty() { entry.name.clone() } else { "$folder\\${entry.name}" }
+            let name = if folder.is_empty() { entry.name.clone() } else { slashes("$folder/${entry.name}") }
             if entry.kind == .Dir {
-                if name.split("\\").len() < SKILL_DEPTH { pending.push(name) }
+                if name.replace("\\", "/").split("/").len() < SKILL_DEPTH { pending.push(name) }
             } else {
                 found.push(name)
             }
@@ -165,10 +166,10 @@ fn files_under(root: str) -> Vec<str> needs { std.sys.Fs } fails { Unsafe } {
 }
 
 fn holds_path(paths: Vec<str>, path: str) -> bool {
-    let wanted = lower_ascii(path)
+    let wanted = path_key(path)
     let found = false
     for other in paths {
-        if lower_ascii(other) == wanted { found = true }
+        if path_key(other) == wanted { found = true }
     }
     found
 }
@@ -176,7 +177,7 @@ fn holds_path(paths: Vec<str>, path: str) -> bool {
 fn record_for(manifest: Manifest, path: str) -> Option<u64> {
     for i in 0..manifest.records.len() {
         if manifest.records.get_view(i) is .Some(record) {
-            if lower_ascii(record.path) == lower_ascii(path) { return .Some(i) }
+            if path_key(record.path) == path_key(path) { return .Some(i) }
         }
     }
     .None
@@ -222,30 +223,30 @@ fn plan_file(home: str, path: str, role: FileRole, what: str, mut plan: Vec<Plan
 }
 
 fn plan_claude(home: str, mut plan: Vec<Planned>) needs { std.sys.Env, std.sys.Fs } fails { Unsafe } {
-    plan_file(home, "$home\\settings.json", .ClaudeSettings, "add Vein's hooks", mut plan)?
+    plan_file(home, slashes("$home/settings.json"), .ClaudeSettings, "add Vein's hooks", mut plan)?
     plan_file(home, claude_config_path(home), .ClaudeConfig, "add the \"vein\" MCP server", mut plan)?
 }
 
 fn plan_codex(home: str, mut plan: Vec<Planned>) needs { std.sys.Fs } fails { Unsafe } {
-    plan_file(home, "$home\\hooks.json", .CodexHooks, "add Vein's hooks", mut plan)?
-    plan_file(home, "$home\\config.toml", .CodexConfig, "add the \"vein\" MCP server", mut plan)?
+    plan_file(home, slashes("$home/hooks.json"), .CodexHooks, "add Vein's hooks", mut plan)?
+    plan_file(home, slashes("$home/config.toml"), .CodexConfig, "add the \"vein\" MCP server", mut plan)?
 }
 
 /// Copies the four skills. A skill folder someone else made under one of these names is left alone,
 /// and so is a file of ours that was edited since.
 fn plan_skills(home: str, source: str, manifest: Manifest, mut plan: Vec<Planned>, mut notes: Vec<str>) needs { std.sys.Fs } fails { Unsafe } {
     for name in SKILL_NAMES {
-        let from = "$source\\$name"
+        let from = slashes("$source/$name")
         if !(std.sys.Fs.exists(from) ?? false) { continue }
-        let to = "$home\\skills\\$name"
+        let to = slashes("$home/skills/$name")
         let files = files_under(from)?
-        if (std.sys.Fs.exists(to) ?? false) && record_for(manifest, "$to\\SKILL.md").is_none() {
+        if (std.sys.Fs.exists(to) ?? false) && record_for(manifest, slashes("$to/SKILL.md")).is_none() {
             check_target(to)?
             let theirs = false
             for file in files_under(to)? {
                 if file.ends_with(".vein-tmp") || file.ends_with(".vein-backup") || file.contains(".blood-tmp-") { continue }
-                let ours = current_text("$from\\$file")?
-                if ours != .Some(read_file("$to\\$file")?) { theirs = true }
+                let ours = current_text(slashes("$from/$file"))?
+                if ours != .Some(read_file(slashes("$to/$file"))?) { theirs = true }
             }
             if theirs {
                 notes.push("left alone: $to already holds a skill that Vein did not install")
@@ -253,7 +254,7 @@ fn plan_skills(home: str, source: str, manifest: Manifest, mut plan: Vec<Planned
             }
         }
         for file in files {
-            let path = "$to\\$file"
+            let path = slashes("$to/$file")
             let seen = current_text(path)?
             if seen is .Some(old) {
                 if record_for(manifest, path) is .Some(i) {
@@ -265,7 +266,7 @@ fn plan_skills(home: str, source: str, manifest: Manifest, mut plan: Vec<Planned
                     }
                 }
             }
-            plan.push(Planned { home: home.clone(), path: path.clone(), role: .Skill, seen, skill: read_file("$from\\$file")?, what: "add part of the $name skill" })
+            plan.push(Planned { home: home.clone(), path: path.clone(), role: .Skill, seen, skill: read_file(slashes("$from/$file"))?, what: "add part of the $name skill" })
         }
     }
 }
@@ -427,14 +428,17 @@ pub fn install(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Ne
 
 /// Refuses what would leave a broken install behind, before anything is written.
 fn check_machine(exe: str, data: str, no_service: bool) needs { std.sys.Env, std.sys.Fs } fails { Unsafe } {
-    // Without it Windows cannot start vein.exe from an agent whose PATH does not happen to hold a copy.
-    let runtime = system_program("vcruntime140.dll")
-    if !(std.sys.Fs.exists(runtime) ?? false) {
-        fail Unsafe { why: "$runtime is missing; install the Microsoft Visual C++ Redistributable (x64) and run this again" }
+    if std.os.target() is .Windows {
+        // Without it Windows cannot start vein.exe from an agent whose PATH does not happen to hold a copy.
+        let runtime = system_program("vcruntime140.dll")
+        if !(std.sys.Fs.exists(runtime) ?? false) {
+            fail Unsafe { why: "$runtime is missing; install the Microsoft Visual C++ Redistributable (x64) and run this again" }
+        }
     }
-    // Task Scheduler expands %NAME% in a task's arguments, so the service would not start.
-    if !no_service && (exe.contains("%") || data.contains("%")) {
-        fail Unsafe { why: "the scheduled task cannot use a path with % in it ($exe, $data); move Vein, or use --no-service" }
+    let bad = if std.os.target() is .Windows { "%" } else { "\n" }
+    // Task Scheduler expands %NAME% in a task's arguments, and a unit file ends a value at a line break.
+    if !no_service && (exe.contains(bad) || data.contains(bad)) {
+        fail Unsafe { why: "the ${task_label()} cannot use this path ($exe, $data); move Vein, or use --no-service" }
     }
 }
 
@@ -462,7 +466,7 @@ fn run_install(options: InstallOptions, exe: str) -> u8 needs { std.sys.Env, std
         notes.push("skills were not found beside the program, so none are installed")
     }
 
-    let task = if options.no_service { "" } else { task_name(data) }
+    let task = if options.no_service { "" } else if can_schedule() { task_name(data) } else { ON_DEMAND.clone() }
     let task_needed = !task.is_empty() && !(manifest.task == task && manifest.program == exe && task_exists(task))
     let preview = options.dry_run || !confirmed(options)
     let would = if preview { "would " } else { "" }
@@ -475,7 +479,8 @@ fn run_install(options: InstallOptions, exe: str) -> u8 needs { std.sys.Env, std
         let verb = if planned.seen.is_some() { "change" } else { "create" }
         say("$would$verb ${planned.path}: ${planned.what}")
     }
-    if task_needed { say("${would}create the scheduled task $task, which runs the service at logon") }
+    if task_needed && task == ON_DEMAND { say("${would}start the service when an agent opens: this system has no systemd user session to start it at login") }
+    if task_needed && task != ON_DEMAND { say("${would}create the ${task_label()} $task, which runs the service at login") }
     let servers_needed = !has_servers(data)
     if servers_needed {
         if npm_program().is_some() {
@@ -499,7 +504,7 @@ fn run_install(options: InstallOptions, exe: str) -> u8 needs { std.sys.Env, std
     let before_text = std.json.encode(manifest)
     let old: Manifest = try { std.json.decode(before_text)? } catch { std.json.Bad { .. } => fail Unsafe { why: "the manifest could not be copied" } }
 
-    // The task comes first: if Windows refuses it, no file has been touched yet.
+    // The task comes first: if the system refuses it, no file has been touched yet.
     let earlier_task = ""
     if task_needed {
         earlier_task = task_definition(task) ?? ""
@@ -518,7 +523,7 @@ fn run_install(options: InstallOptions, exe: str) -> u8 needs { std.sys.Env, std
             // A service from an earlier program keeps running until it is told to stop.
             if task_needed && !old.task.is_empty() { let _ = stop(vein.protocol.data_dir()) }
             if start(vein.protocol.data_dir()) != 0 {
-                failed = .Some(Unsafe { why: "the service did not start, so nothing was installed; see logs\\service.log in $data, or use --no-service" })
+                failed = .Some(Unsafe { why: "the service did not start, so nothing was installed; see logs/service.log in $data, or use --no-service" })
             }
         }
     }

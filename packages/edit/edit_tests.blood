@@ -4,8 +4,9 @@ priv fn text(path: str) -> str needs { std.sys.Fs } {
     std.sys.Fs.read_text(path) ?? ""
 }
 
-priv fn shell(line: str) -> bool needs { std.sys.Process } {
-    let cmd = std.sys.Command.win_shell("cmd.exe", line)
+/// A folder link that needs no special rights.
+priv fn junction(link: str, target: str) -> bool needs { std.sys.Process } {
+    let cmd = if std.os.target() is .Windows { std.sys.Command.win_shell("cmd.exe", "mklink /J \"${windows(link)}\" \"${windows(target)}\"") } else { std.sys.argv_command(["ln", "-s", target.clone(), link.clone()]) }
     cmd.stdout = .Null
     cmd.stderr = .Null
     try {
@@ -95,7 +96,7 @@ test "editing by name does not follow a junction out of the project" {
             std.sys.Fs.make_dir_all("$base/proj")?
             std.sys.Fs.make_dir_all("$base/outside")?
             std.sys.write_text("$base/outside/out.ts", "function gone() {}\n")?
-            assert shell("mklink /J \"${windows("$base/proj/link")}\" \"${windows("$base/outside")}\"")
+            assert junction("$base/proj/link", "$base/outside")
             let target = Target { root: "$base/proj", file: "link/out.ts", name: "gone" }
             let out: Result<Vec<Change>, Refused> = try edit_symbol(Journal.new("$base/data"), "s", target, .Delete)
             assert reason(out).contains("junction")

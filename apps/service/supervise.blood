@@ -26,7 +26,7 @@ fn clear_dead(dir: str) needs { std.sys.Fs, std.sys.Net, std.sys.Stdio } {
     let decoded: Option<vein.protocol.ServiceInfo> = try std.json.decode(text)
     let .Some(info) = decoded else { return }
     // A port that can be taken proves that nothing listens on it.
-    let taken = try std.sys.Net.listen(std.sys.SocketAddr.localhost(info.port.to_u16()), std.sys.ListenOptions { reuse_addr: false, reuse_port: false, backlog: 1 })
+    let taken = try std.sys.Net.listen(std.sys.SocketAddr.localhost(info.port.to_u16()), std.sys.ListenOptions { reuse_addr: vein.protocol.reuses_address(), reuse_port: false, backlog: 1 })
     match move taken {
         .Ok(listener) => {
             std.sys.Net.close_quiet(move listener)

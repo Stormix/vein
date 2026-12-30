@@ -3,7 +3,7 @@ namespace vein.lsp
 priv fn mklink(flag: str, link: str, target: str) -> bool needs { std.sys.Process } {
     let windows = link.replace("/", "\\")
     let goal = target.replace("/", "\\")
-    let cmd = std.sys.Command.win_shell("cmd.exe", "mklink $flag \"$windows\" \"$goal\"")
+    let cmd = if std.os.target() is .Windows { std.sys.Command.win_shell("cmd.exe", "mklink $flag \"$windows\" \"$goal\"") } else { std.sys.argv_command(["ln", "-s", target.clone(), link.clone()]) }
     cmd.stdout = .Null
     cmd.stderr = .Null
     try {

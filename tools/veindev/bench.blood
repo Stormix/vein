@@ -37,8 +37,8 @@ pub fn bench(runs: u64) -> bool needs { std.sys.Process, std.sys.Stdio, std.sys.
     let down = timings(runs, input, env)
     report("service up  ", runs, up)
     report("service down", runs, down)
-    let size = try { std.sys.Fs.stat("dist/vein.exe")?.len } catch { std.sys.IoError { .. } => 0 }
-    say("dist/vein.exe: ${size / 1024} KB")
+    let size = try { std.sys.Fs.stat(built("vein"))?.len } catch { std.sys.IoError { .. } => 0 }
+    say("${built("vein")}: ${size / 1024} KB")
     try { std.sys.Fs.remove_tree(home)? } catch { std.sys.IoError { path, .. } => say("could not remove $path") }
     stopped && up.len() == runs && down.len() == runs
 }

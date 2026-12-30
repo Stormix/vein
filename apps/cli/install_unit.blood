@@ -1,0 +1,106 @@
+namespace vein.cli
+
+// The systemd user unit (Linux) and the launchd agent (macOS) that run the service. Both start with
+// a bare environment, so they are given the PATH of the shell that installed them: node, git and
+// the language servers are often found only through it.
+
+struct Unit { exe: str, data: str, path: str }
+
+/// A quoted word of a systemd unit.
+fn unit_text(s: str) -> str {
+    "\"${s.replace("\\", "\\\\").replace("\"", "\\\"").replace("%", "%%")}\""
+}
+
+fn systemd_unit(unit: Unit) -> str {
+    // Only a command line expands `$$`.
+    let exe = unit_text(unit.exe).replace("$$", "$$$$")
+    let data = unit_text(unit.data).replace("$$", "$$$$")
+    """
+[Unit]
+Description=Vein background service. Remove it with: vein uninstall
+
+[Service]
+ExecStart=$exe service host $data
+Environment=${unit_text("PATH=${unit.path}")}
+Restart=on-failure
+RestartSec=60
+
+[Install]
+WantedBy=default.target
+"""
+}
+
+fn launchd_plist(name: str, unit: Unit) -> str {
+    let words = ""
+    for word in [unit.exe.clone(), "service", "host", unit.data.clone()] { words.push("<string>${xml_text(word)}</string>") }
+    """
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>Label</key><string>${xml_text(name)}</string>
+<key>ProgramArguments</key><array>$words</array>
+<key>EnvironmentVariables</key><dict><key>PATH</key><string>${xml_text(unit.path)}</string></dict>
+<key>RunAtLoad</key><true/>
+<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+<key>ThrottleInterval</key><integer>1</integer>
+<key>ProcessType</key><string>Interactive</string>
+</dict></plist>
+"""
+}
+
+fn unit_file(name: str) -> str needs { std.sys.Env } {
+    let home = vein.protocol.user_home()
+    if std.os.target() is .MacOs { "$home/Library/LaunchAgents/$name.plist" } else { "$home/.config/systemd/user/$name" }
+}
+
+/// Runs a line of shell with `args` as its $$1, $$2 and so on.
+fn shell(script: str, args: Vec<str>) -> bool needs { std.sys.Env, std.sys.Process } {
+    let all: Vec<str> = ["-c", script.clone(), "vein"]
+    for a in args { all.push(a.clone()) }
+    output_of("/bin/sh", all, []).is_some()
+}
+
+/// An agent may not pass on where the session bus is.
+fn systemctl(args: Vec<str>) -> bool needs { std.sys.Env, std.sys.Process } {
+    shell("XDG_RUNTIME_DIR=\"$${XDG_RUNTIME_DIR:-/run/user/$$(id -u)}\" exec systemctl --user \"$$@\"", args)
+}
+
+/// `script` sees the user's launchd domain as $$d: the desktop session's, or the background one
+/// when nobody is logged in to the desktop.
+fn launchctl(script: str, args: Vec<str>) -> bool needs { std.sys.Env, std.sys.Process } {
+    shell("d=gui/$$(id -u); launchctl print $$d >/dev/null 2>&1 || d=user/$$(id -u); $script", args)
+}
+
+// `bootout` returns before the old agent is gone, and `bootstrap` fails until it is.
+const BOOTSTRAP: str = "launchctl bootout \"$$d/$$1\" 2>/dev/null; i=0; until launchctl bootstrap $$d \"$$2\" 2>/dev/null; do i=$$((i+1)); [ $$i -ge 40 ] && exit 1; sleep 0.25; done"
+
+fn create_unit(name: str, text: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Unsafe } {
+    let file = unit_file(name)
+    make_folder(vein.protocol.folder_of(file))?
+    try { std.sys.write_text(file, text.trim_start())? } catch { std.sys.IoError { .. } => fail Unsafe { why: "cannot write $file" } }
+    let loaded = if std.os.target() is .MacOs {
+        launchctl(BOOTSTRAP, [name.clone(), file.clone()])
+    } else {
+        systemctl(["daemon-reload"]) && systemctl(["enable", file.clone()])
+    }
+    if !loaded { remove_unit(name)? }
+    loaded
+}
+
+fn remove_unit(name: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Unsafe } {
+    let file = unit_file(name)
+    // Refused when it was never loaded, which is what is wanted anyway.
+    let _ = if std.os.target() is .MacOs { launchctl("launchctl bootout \"$$d/$$1\"", [name.clone()]) } else { systemctl(["disable", "--now", name.clone()]) }
+    if std.sys.Fs.exists(file) ?? false { delete_file(file)? }
+    if std.os.target() is .Linux { let _ = systemctl(["daemon-reload"]) }
+}
+
+fn run_unit(name: str) -> bool needs { std.sys.Env, std.sys.Process } {
+    if std.os.target() is .MacOs {
+        // -k, because one that keeps failing sits in a pause and counts as running.
+        return launchctl("launchctl print \"$$d/$$1\" >/dev/null 2>&1 || launchctl bootstrap $$d \"$$2\"; launchctl kickstart -k \"$$d/$$1\"", [name.clone(), unit_file(name)])
+    }
+    // Several crashes in a row make systemd refuse until this.
+    let _ = systemctl(["reset-failed", name.clone()])
+    systemctl(["start", name.clone()])
+}

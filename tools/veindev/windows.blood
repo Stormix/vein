@@ -14,6 +14,7 @@ fn subsystem(path: str) -> u64 needs { std.sys.Fs } {
 
 /// Whether the service whose worker is `pid` shows no window and can start programs without one.
 fn shows_nothing(pid: u64) -> bool needs { std.sys.Process, std.sys.Stdio } {
+    if !(std.os.target() is .Windows) { return true }
     passes(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "tools/veindev/check-windows.ps1", "-Worker", "$pid"])
 }
 
@@ -70,5 +71,23 @@ pub fn windowless() -> bool needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, 
         say(if started && shown { "  ok    ${way.0} shows no window" } else { "  FAIL  ${way.0}: started $started, no window $shown" })
         ok = ok && started && shown
     }
+    ok
+}
+
+/// Linux and macOS: when the process that watches over the service is killed, the service must not stay.
+pub fn together() -> bool needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let home = std.path.join(std.sys.temp_dir(), "vein-together-${std.os.current_pid()}")
+    let env = env_for(home)
+    let _ = vein(["service", "start"], "", env)
+    let ok = false
+    if listening(std.path.join(home, "service.json")) is .Some(at) {
+        let named = "ps -o comm= -p ${at.pid} | grep -v defunct"
+        let before = sh(named)
+        let _ = sh("kill -9 $$(ps -o ppid= -p ${at.pid})")
+        std.sys.Clock.sleep(std.time.millis(2500))
+        ok = before.ends_with("vein-service") && sh(named).is_empty()
+    }
+    say(if ok { "  ok    the service ends with the process that watches over it" } else { "  FAIL  the service outlived the process that watches over it" })
+    let _ = vein(["service", "stop"], "", env)
     ok
 }

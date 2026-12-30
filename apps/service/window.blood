@@ -3,11 +3,17 @@ namespace vein.service
 extern service Window {
     fn hidden_console() -> i32 = "vein_hidden_console";
     fn die_together() -> i32 = "vein_die_together";
+    fn follow_parent() -> i32 = "vein_follow_parent";
 }
 
-/// `vein-service.exe` is a windowless program; this gives its child processes a console to share.
+/// On Windows `vein-service.exe` is a windowless program; this gives its child processes a console to share.
 fn no_windows() needs { std.sys.Stdio, Window } {
     if Window.hidden_console() != 0 {
         std.sys.Stdio.eprintln("vein-service: this Windows cannot make a console without a window")
     }
+}
+
+/// Ends this process and what it started once the process that started it is gone.
+fn end_with_parent() needs { std.sys.Stdio, Window } {
+    if Window.follow_parent() != 0 { std.sys.Stdio.eprintln("vein-service: this process may outlive the one that started it") }
 }

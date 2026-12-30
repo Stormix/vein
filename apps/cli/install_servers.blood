@@ -6,11 +6,11 @@ namespace vein.cli
 const SERVER_PACKAGES: str = "typescript@5.9.3 typescript-language-server@6.1.0"
 const SERVERS_WAIT_NS: u64 = 180000000000
 
-fn servers_dir(data: str) -> str { "$data\\servers" }
+fn servers_dir(data: str) -> str { slashes("$data/servers") }
 
 fn has_servers(data: str) -> bool needs { std.sys.Fs } {
-    (std.sys.Fs.exists("${servers_dir(data)}\\node_modules\\typescript-language-server\\lib\\cli.mjs") ?? false)
-        && (std.sys.Fs.exists("${servers_dir(data)}\\node_modules\\typescript\\lib\\tsserver.js") ?? false)
+    (std.sys.Fs.exists(slashes("${servers_dir(data)}/node_modules/typescript-language-server/lib/cli.mjs")) ?? false)
+        && (std.sys.Fs.exists(slashes("${servers_dir(data)}/node_modules/typescript/lib/tsserver.js")) ?? false)
 }
 
 /// What a user runs to do by hand what install could not.
@@ -27,12 +27,19 @@ fn npm_program() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
 fn add_servers(data: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let .Some(npm) = npm_program() else { return false }
     let dir = servers_dir(data)
-    // cmd would expand %NAME% even inside quotes.
-    if dir.contains("%") || npm.contains("%") { return false }
     let made: Result<(), Unsafe> = try make_folder(dir)
     if made.is_err() { return false }
-    let line = "\"$npm\" install --prefix \"$dir\" --ignore-scripts --no-audit --no-fund --loglevel=error $SERVER_PACKAGES"
-    let cmd = std.sys.Command.win_shell(system_program("cmd.exe"), line)
+    let options = "--ignore-scripts --no-audit --no-fund --loglevel=error $SERVER_PACKAGES"
+    let cmd = if std.os.target() is .Windows {
+        // npm is a batch file there, and cmd would expand %NAME% even inside quotes.
+        if dir.contains("%") || npm.contains("%") { return false }
+        std.sys.Command.win_shell(system_program("cmd.exe"), "\"$npm\" install --prefix \"$dir\" $options")
+    } else {
+        let direct = std.sys.command(npm)
+        for a in ["install", "--prefix", dir.clone()] { std.sys.arg(mut direct, a) }
+        for a in options.split(" ") { std.sys.arg(mut direct, a) }
+        direct
+    }
     cmd.cwd = dir
     std.sys.timeout(mut cmd, SERVERS_WAIT_NS)
     let ran: Option<std.sys.Output> = try std.sys.Process.run(cmd)

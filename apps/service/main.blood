@@ -15,7 +15,10 @@ pub fn main() -> u8 {
     // `vein-service script` is the process one script runs in; see `vein.script.child`.
     let asked = provide { std.sys.Host } { std.os.args().get_cloned(0) ?? "" }
     if asked == "script" {
-        return provide { std.sys.Host, vein.script.Engine } { vein.script.child() }
+        return provide { std.sys.Host, vein.script.Engine, Window } {
+            end_with_parent()
+            vein.script.child()
+        }
     }
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, vein.grammars.TreeSitter, Window } {
         no_windows()
@@ -24,6 +27,7 @@ pub fn main() -> u8 {
             let program = (std.os.argv0_bytes() ?? std.bytes.Bytes.new()).to_str() ?? "vein-service"
             return supervise(program)
         }
+        end_with_parent()
         try {
             run()?
             0
@@ -68,7 +72,7 @@ fn serve_folder(dir: str, brain: Brain) needs {
     std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process,
     std.os.Libc, vein.grammars.TreeSitter, std.tasks.Tasks,
 } fails { std.sys.IoError } {
-    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { reuse_addr: false, reuse_port: false, backlog: 128 })?
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { reuse_addr: vein.protocol.reuses_address(), reuse_port: false, backlog: 128 })?
     defer std.sys.Net.close_quiet(move listener)
     let token = new_token()
     let port = std.sys.Net.local_port(listener)?
@@ -100,7 +104,7 @@ fn serve_folder(dir: str, brain: Brain) needs {
         host: move host,
         crash_allowed: (std.sys.Env.var("VEIN_TEST_CRASH") ?? "") == "1",
         // Read once: worker threads cannot reach the environment.
-        home: std.sys.Env.var("USERPROFILE") ?? std.sys.Env.var("HOME") ?? "",
+        home: vein.protocol.user_home(),
     }
     scope {
         let s0 = fork { serve(listener, server, brain) }

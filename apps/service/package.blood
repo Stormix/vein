@@ -3,8 +3,10 @@ Package {
     version: "0.1.0"
     entry: "vein.service.main"
     ffi: Ffi {
-        symbols: ["vein_hidden_console", "vein_die_together"]
+        symbols: ["vein_hidden_console", "vein_die_together", "vein_follow_parent"]
         windows: Link { c_sources: ["c/window.c"] }
+        linux: Link { c_sources: ["c/posix.c"], ld_flags: ["-pthread"] }
+        macos: Link { c_sources: ["c/posix.c"] }
     }
     deps: [
         Dep { name: "vein.protocol" }

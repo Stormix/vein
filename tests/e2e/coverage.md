@@ -73,5 +73,5 @@ On Codex you approve two things once: Vein's hooks, in `/hooks`, and Vein's tool
 
 ## Not part of the tour
 
-- Off by default: the check that an answer covers the request, and small-model decisions.
-- In the model proxy, not in this repo: naming what broke the prompt cache, keeping it warm, and dropping old results.
+- Off by default: small-model decisions.
+- In the optional plugin for CLIProxyAPI, `plugins/cliproxy-cache/`: naming what broke the prompt cache.

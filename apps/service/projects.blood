@@ -75,7 +75,7 @@ fn git_root(cwd: str) -> Option<str> needs { std.sys.Fs } {
 
 /// A home folder or a drive kept in Git is not a project: reading it would take everything.
 fn too_broad(root: str, home: str) -> bool {
-    root.len() <= 3 || root == "/" || (!home.is_empty() && lowercase(tidy_root(home)) == lowercase(root))
+    root.len() <= 3 || root == "/" || (!home.is_empty() && vein.lsp.path_key(home) == vein.lsp.path_key(root))
 }
 
 /// Asks for a project to be indexed, if it is not already.
@@ -337,7 +337,6 @@ fn refresh(mut indexer: Indexer, index: std.sync.Mutex<Index>, i: u64, paths: Ve
     link_and_publish(indexer.projects[i], index, changes.parsed, started)
 }
 
-/// Windows paths differ only in case.
 fn lowercase(text: str) -> str {
     let out = std.bytes.Bytes.new()
     for i in 0..text.len() {
@@ -351,7 +350,7 @@ fn lowercase(text: str) -> str {
 fn inside(root: str, event: str) -> Option<str> {
     let path = event.replace("\\", "/")
     if path.len() <= root.len() + 1 || path.byte(root.len()) != '/' { return .None }
-    if lowercase(path[0..root.len()]) != lowercase(root) { return .None }
+    if vein.lsp.path_key(path[0..root.len()].clone()) != vein.lsp.path_key(root) { return .None }
     let rest = path[root.len() + 1..path.len()].clone()
     for part in rest.split("/") {
         if is_build_folder(part) { return .None }

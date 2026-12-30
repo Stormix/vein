@@ -5,8 +5,8 @@ namespace vein.cli
 
 pub struct TaskSpec { user: str, conhost: str, exe: str, data: str }
 
-pub fn task_name(data: str) -> str {
-    "\\Vein\\service-${hash_of(lower_ascii(data))}"
+fn windows_task_name(data: str) -> str {
+    "\\Vein\\service-${hash_of(path_key(data))}"
 }
 
 fn xml_text(s: str) -> str {
@@ -61,23 +61,23 @@ fn schtasks(args: Vec<str>) -> bool needs { std.sys.Env, std.sys.Process } {
     }
 }
 
-pub fn task_exists(name: str) -> bool needs { std.sys.Env, std.sys.Process } {
+fn windows_task_exists(name: str) -> bool needs { std.sys.Env, std.sys.Process } {
     schtasks(["/Query", "/TN", name.clone()])
 }
 
-fn register_task(data: str, exe: str, name: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Unsafe } {
+fn register_windows_task(data: str, exe: str, name: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Unsafe } {
     let domain = std.sys.Env.var("USERDOMAIN") ?? "."
     let user = std.sys.Env.var("USERNAME") ?? ""
     if user.is_empty() { fail Unsafe { why: "cannot tell who the user is, so no scheduled task was made" } }
     let xml = task_xml(TaskSpec { user: "$domain\\$user", conhost: system_program("conhost.exe"), exe: exe.clone(), data: data.clone() })
-    if !create_task(data, name, xml)? {
+    if !create_windows_task(data, name, xml)? {
         fail Unsafe { why: "Windows refused the scheduled task; run again with --no-service to install without it" }
     }
 }
 
-fn remove_task(name: str) needs { std.sys.Env, std.sys.Process } fails { Unsafe } {
+fn remove_windows_task(name: str) needs { std.sys.Env, std.sys.Process } fails { Unsafe } {
     let _ = schtasks(["/End", "/TN", name.clone()])
-    if !schtasks(["/Delete", "/TN", name.clone(), "/F"]) && task_exists(name) {
+    if !schtasks(["/Delete", "/TN", name.clone(), "/F"]) && windows_task_exists(name) {
         fail Unsafe { why: "could not remove the scheduled task $name" }
     }
     remove_task_folder()
@@ -93,69 +93,14 @@ fn remove_task_folder() needs { std.sys.Env, std.sys.Process } {
 }
 
 /// The task as Windows holds it now, to put back if an upgrade fails.
-fn task_definition(name: str) -> Option<str> needs { std.sys.Env, std.sys.Process } {
+fn windows_task_definition(name: str) -> Option<str> needs { std.sys.Env, std.sys.Process } {
     output_of(system_program("schtasks.exe"), ["/Query", "/TN", name.clone(), "/XML"], [])
 }
 
-fn create_task(data: str, name: str, xml: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Unsafe } {
+fn create_windows_task(data: str, name: str, xml: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Unsafe } {
     let file = std.path.join(data, "install/task.xml")
     make_folder(std.path.join(data, "install"))?
     let bytes = utf16(xml)
     try { std.sys.Fs.write(file, std.bytes.Bytes.into_vec(move bytes))? } catch { std.sys.IoError { .. } => fail Unsafe { why: "cannot write $file" } }
     schtasks(["/Create", "/TN", name.clone(), "/XML", file.clone(), "/F"])
-}
-
-fn restore_task(data: str, name: str, earlier: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Unsafe } {
-    if earlier.is_empty() {
-        remove_task(name)?
-    } else if !create_task(data, name, earlier)? {
-        fail Unsafe { why: "could not put the earlier scheduled task $name back" }
-    }
-}
-
-/// Starts the service through its task, when `vein install` made one. `.None` means there is none.
-pub fn start_through_task(dir: str) -> Option<u8> needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Process } {
-    if std.sys.Env.var_non_empty("VEIN_SERVICE").is_some() { return .None }
-    let manifest: Option<Manifest> = try read_manifest(dir)
-    let .Some(found) = manifest else { return .None }
-    // Only this data folder's own task: the manifest is a file anyone can edit.
-    if found.task != task_name(full_path(dir)) || !schtasks(["/Run", "/TN", found.task.clone()]) { return .None }
-    let deadline = std.sys.Clock.now() + START_WAIT_NS
-    while std.sys.Clock.now() < deadline {
-        if ping(dir).is_some() { return .Some(status(dir)) }
-        std.sys.Clock.sleep(std.time.millis(25))
-    }
-    std.sys.Stdio.eprintln("vein: the service did not come up")
-    .Some(1)
-}
-
-const HOST_RUNS: u64 = 4
-
-/// What the task runs: the service with the right data folder, for as long as it lives.
-pub fn host() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
-    let dir = std.sys.Env.arg(2) ?? ""
-    if dir.is_empty() { return 1 }
-    let env: Vec<str> = ["VEIN_HOME=$dir"]
-    for pair in std.sys.Env.vars() {
-        let (name, value) = pair
-        if name != "VEIN_HOME" && !name.is_empty() && !name.starts_with("=") { env.push("$name=$value") }
-    }
-    let cmd = std.sys.command(service_program())
-    cmd.env = .Some(env)
-    cmd.stdout = .Null
-    let log = std.path.join(dir, "logs/service.log")
-    try { std.sys.Fs.make_dir_all(std.path.join(dir, "logs"))? } catch { std.sys.IoError { .. } => return 1 }
-    cmd.stderr = .File { path: log, append: true }
-    // Task Scheduler's own restart does not cover a program that ran and then died.
-    for _ in 0..HOST_RUNS {
-        let ended_well = try {
-            let _ = std.sys.Process.run(cmd)?
-            true
-        } catch {
-            std.sys.IoError { .. } => false,
-            std.sys.Nonzero { .. } => false,
-        }
-        if ended_well { return 0 }
-    }
-    1
 }

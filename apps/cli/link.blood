@@ -56,7 +56,7 @@ fn connect(port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError
 
 /// Whether something holds the port: taking it fails then.
 fn listening(port: u16) -> bool needs { std.sys.Net } {
-    let taken = try std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions { reuse_addr: false, reuse_port: false, backlog: 1 })
+    let taken = try std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions { reuse_addr: vein.protocol.reuses_address(), reuse_port: false, backlog: 1 })
     match move taken {
         .Ok(listener) => {
             std.sys.Net.close_quiet(move listener)

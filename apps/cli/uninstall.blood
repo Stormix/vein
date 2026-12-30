@@ -10,17 +10,20 @@ pub fn uninstall(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
     } }
 }
 
-fn same_path(a: str, b: str) -> bool { lower_ascii(slashes(a)) == lower_ascii(slashes(b)) }
+fn same_path(a: str, b: str) -> bool { path_key(a) == path_key(b) }
+
+fn is_below(folder: str, path: str) -> bool {
+    path_key(path).replace("\\", "/").starts_with("${path_key(folder).replace("\\", "/")}/")
+}
 
 /// Whether `path` is inside one of the four skill folders of `home`.
 fn in_skill_folder(home: str, path: str) -> bool {
-    let low = lower_ascii(slashes(path))
     let found = false
     for name in SKILL_NAMES {
-        if low.starts_with(lower_ascii("${slashes(home)}\\skills\\$name\\")) { found = true }
+        if is_below("$home/skills/$name", path) { found = true }
     }
     let climbs = false
-    for part in low.split("\\") {
+    for part in path.replace("\\", "/").split("/") {
         if part == ".." || part == "." { climbs = true }
     }
     found && !climbs
@@ -32,11 +35,11 @@ fn is_installable(record: Record) -> bool needs { std.sys.Env, std.sys.Fs } {
     let path = record.path.clone()
     if is_work_home(home) || is_work_home(path) || is_work_home(full_path(path)) { return false }
     match record.role {
-        .ClaudeSettings => same_path(path, "$home\\settings.json")
-        .ClaudeConfig => same_path(path, "$home\\.claude.json")
-            || (same_path(home, default_claude_home()) && same_path(path, "${std.sys.Env.var("USERPROFILE") ?? ""}\\.claude.json"))
-        .CodexHooks => same_path(path, "$home\\hooks.json")
-        .CodexConfig => same_path(path, "$home\\config.toml")
+        .ClaudeSettings => same_path(path, "$home/settings.json")
+        .ClaudeConfig => same_path(path, "$home/.claude.json")
+            || (same_path(home, default_claude_home()) && same_path(path, "${vein.protocol.user_home()}/.claude.json"))
+        .CodexHooks => same_path(path, "$home/hooks.json")
+        .CodexConfig => same_path(path, "$home/config.toml")
         .Skill => in_skill_folder(home, path)
     }
 }
@@ -48,8 +51,8 @@ fn is_installable_folder(records: Vec<Record>, folder: str) -> bool needs { std.
     for i in 0..records.len() {
         let .Some(record) = records.get_view(i) else { continue }
         let home = record.home.clone()
-        let above = lower_ascii(slashes(home)).starts_with(lower_ascii("${slashes(folder)}\\"))
-        if above || same_path(folder, home) || same_path(folder, "$home\\skills") || in_skill_folder(home, "$folder\\x") { found = true }
+        let above = is_below(folder, home)
+        if above || same_path(folder, home) || same_path(folder, "$home/skills") || in_skill_folder(home, "$folder/x") { found = true }
     }
     found
 }
@@ -68,7 +71,8 @@ fn without_vein(record: Record, text: str) -> Option<str> needs { std.sys.Stdio,
             return .Some(text.clone())
         }
     }
-    if lower_ascii(next).contains("vein.exe") { say("kept: $path still has an entry that runs vein.exe, changed since Vein added it") }
+    let program = vein.protocol.program_file("vein")
+    if lower_ascii(next).contains("/$program\"") || lower_ascii(next).contains("\\$program\"") { say("kept: $path still has an entry that runs $program, changed since Vein added it") }
     let bare = next.trim()
     if (bare.is_empty() || bare == "{}") && !record.existed { .None } else { .Some(next) }
 }
@@ -109,7 +113,7 @@ priv fn undo(record: Record, listed: bool, dry_run: bool) needs { std.sys.Env, s
 
 /// What can be taken out of a named home that the manifest says nothing about.
 fn recognised(home: str, claude: bool, source: Option<str>, mut out: Vec<Record>) needs { std.sys.Env, std.sys.Fs } fails { Unsafe } {
-    let files: Vec<str> = if claude { ["$home\\settings.json", claude_config_path(home)] } else { ["$home\\hooks.json", "$home\\config.toml"] }
+    let files: Vec<str> = if claude { [slashes("$home/settings.json"), claude_config_path(home)] } else { [slashes("$home/hooks.json"), slashes("$home/config.toml")] }
     let roles: Vec<FileRole> = if claude { [.ClaudeSettings, .ClaudeConfig] } else { [.CodexHooks, .CodexConfig] }
     for i in 0..files.len() {
         let path = files.get_cloned(i) ?? ""
@@ -121,12 +125,12 @@ fn recognised(home: str, claude: bool, source: Option<str>, mut out: Vec<Record>
     }
     let .Some(from) = source else { return }
     for name in SKILL_NAMES {
-        let folder = "$home\\skills\\$name"
-        if !(std.sys.Fs.exists(folder) ?? false) || !(std.sys.Fs.exists("$from\\$name") ?? false) { continue }
+        let folder = slashes("$home/skills/$name")
+        if !(std.sys.Fs.exists(folder) ?? false) || !(std.sys.Fs.exists(slashes("$from/$name")) ?? false) { continue }
         for file in files_under(folder)? {
-            let ours = current_text("$from\\$name\\$file")?
+            let ours = current_text(slashes("$from/$name/$file"))?
             if ours is .Some(text) {
-                out.push(Record { home: home.clone(), path: "$folder\\$file", role: .Skill, existed: false, written: hash_of(text), restorable: true, created: [] })
+                out.push(Record { home: home.clone(), path: slashes("$folder/$file"), role: .Skill, existed: false, written: hash_of(text), restorable: true, created: [] })
             }
         }
     }
@@ -176,13 +180,14 @@ fn run_uninstall(options: InstallOptions) -> u8 needs { std.sys.Env, std.sys.Fs,
     if !codex.is_empty() && !holds_path(listed, codex) { recognised(codex, false, source, mut chosen)? }
 
     let task = task_name(data)
-    if !manifest.task.is_empty() && manifest.task != task {
+    if !manifest.task.is_empty() && manifest.task != task && manifest.task != ON_DEMAND {
         std.sys.Stdio.eprintln("vein: ignored: the manifest names the task ${manifest.task}, which is not this data folder's")
         status = 1
     }
     // With no record of the other home, only naming both shows that nothing still needs the service.
     let last = kept.is_empty() && (!manifest.records.is_empty() || !manifest.task.is_empty() || !named || (!claude.is_empty() && !codex.is_empty()))
-    let has_task = task_exists(task)
+    let on_demand = manifest.task == ON_DEMAND
+    let has_task = on_demand || task_exists(task)
     if chosen.is_empty() && !has_task && manifest.records.is_empty() {
         say("nothing to remove: Vein is not installed")
         return status
@@ -199,9 +204,9 @@ fn run_uninstall(options: InstallOptions) -> u8 needs { std.sys.Env, std.sys.Fs,
         }
     }
     if !kept.is_empty() { last = false }
-    if last && has_task { say("${if preview { "would remove" } else { "removed" }} the scheduled task $task") }
+    if last && has_task && !on_demand { say("${if preview { "would remove" } else { "removed" }} the ${task_label()} $task") }
     if !last && has_task && manifest.records.is_empty() {
-        say("the scheduled task $task stays; name both homes to remove it too")
+        say("the ${task_label()} $task stays; name both homes to remove it too")
     }
     if last && manifest.servers { say("${if preview { "would remove" } else { "removed" }} the TypeScript language server in ${servers_dir(data)}") }
     if options.dry_run { return status }
@@ -222,7 +227,7 @@ fn run_uninstall(options: InstallOptions) -> u8 needs { std.sys.Env, std.sys.Fs,
     remove_folders(folders)
     if last && has_task {
         let _ = stop(vein.protocol.data_dir())
-        remove_task(task)?
+        if !on_demand { remove_task(task)? }
     }
     if last && manifest.servers {
         if !has_task { let _ = stop(vein.protocol.data_dir()) }

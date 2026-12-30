@@ -14,26 +14,15 @@ pub fn hash_of(text: str) -> u64 {
     std.hash.xxh64(std.bytes.of_str(text).view_of(), 0)
 }
 
-fn slashes(path: str) -> str {
-    let out = path.replace("/", "\\")
-    while out.len() > 3 && out.ends_with("\\") { out = out[0..out.len() - 1].clone() }
-    out
-}
-
 /// Whether any folder in a path names a work account's home, which Vein never touches.
 pub fn is_work_home(path: str) -> bool {
     let found = false
-    for part in slashes(path.trim()).split("\\") {
+    for part in path.trim().replace("\\", "/").split("/") {
         let low = lower_ascii(part)
         while low.ends_with(".") || low.ends_with(" ") { low = low[0..low.len() - 1].clone() }
         if low.ends_with("-work") { found = true }
     }
     found
-}
-
-fn full_path(path: str) -> str needs { std.sys.Fs } {
-    let resolved: Option<str> = try std.sys.Fs.resolve(path)
-    slashes(resolved ?? path.clone())
 }
 
 /// Refuses a path that is in a work home, as written or after its links are followed.
@@ -94,35 +83,6 @@ fn output_of(program: str, args: Vec<str>, extra: Vec<str>) -> Option<str> needs
     } catch {
         std.sys.IoError { .. } => .None,
         std.sys.Nonzero { .. } => .None,
-    }
-}
-
-/// Whether a file has permissions of its own, beyond what its folder hands down.
-fn has_own_permissions(path: str) -> bool needs { std.sys.Env, std.sys.Process } {
-    let .Some(listing) = output_of(system_program("icacls.exe"), [path.clone()], []) else { return true }
-    let own = false
-    for line in listing.lines() {
-        if line.contains(":(") && !line.contains("(I)") { own = true }
-    }
-    own
-}
-
-// No cmdlets: without a module cache, the first one makes PowerShell scan every installed module.
-const COPY_ACCESS: str = "$$ErrorActionPreference='Stop'; $$from=[IO.File]::GetAccessControl($$env:VEIN_ACL_FROM,'Access'); $$to=[Security.AccessControl.FileSecurity]::new(); $$to.SetSecurityDescriptorSddlForm($$from.GetSecurityDescriptorSddlForm('Access'),'Access'); [IO.File]::SetAccessControl($$env:VEIN_ACL_TO,$$to)"
-
-fn copy_permissions(from: str, to: str) needs { std.sys.Env, std.sys.Process } fails { Unsafe } {
-    let shell = system_program("WindowsPowerShell\\v1.0\\powershell.exe")
-    let args: Vec<str> = ["-NoProfile", "-NonInteractive", "-Command", COPY_ACCESS]
-    if output_of(shell, args, ["VEIN_ACL_FROM=$from", "VEIN_ACL_TO=$to"]).is_none() {
-        fail Unsafe { why: "cannot keep the permissions of $from, so it was left alone" }
-    }
-}
-
-/// Leaves only this user able to read a file.
-fn restrict_to_user(path: str) needs { std.sys.Env, std.sys.Process } fails { Unsafe } {
-    let user = "${std.sys.Env.var("USERDOMAIN") ?? "."}\\${std.sys.Env.var("USERNAME") ?? ""}"
-    if output_of(system_program("icacls.exe"), [path.clone(), "/inheritance:r", "/grant:r", "$user:(F)"], []).is_none() {
-        fail Unsafe { why: "cannot restrict $path to your user" }
     }
 }
 
@@ -197,6 +157,6 @@ fn sweep_temps(path: str) needs { std.sys.Fs } {
     let .Ok(found) = entries else { return }
     for entry in found {
         let mine = entry.name == "$name.vein-tmp" || entry.name.starts_with(".$name.blood-tmp-") || entry.name.starts_with(".$name.vein-backup.blood-tmp-")
-        if mine && entry.kind != .Dir { forget("$folder\\${entry.name}") }
+        if mine && entry.kind != .Dir { forget(slashes("$folder/${entry.name}")) }
     }
 }

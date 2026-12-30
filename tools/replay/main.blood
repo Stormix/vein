@@ -22,7 +22,7 @@ pub fn main() -> u8 {
 }
 
 pub struct Options {
-    /// The folder holding `vein.exe`, to also ask the real service about searches and prompts.
+    /// The folder holding the `vein` program, to also ask the real service about searches and prompts.
     pub graph: Option<str>
     pub claude_home: Option<str>
     pub codex_home: Option<str>
@@ -79,7 +79,7 @@ fn start_service(dir: str) -> Option<Service> needs { std.sys.Env, std.sys.Proce
         if !pair.0.starts_with("VEIN") { env.push("${pair.0}=${pair.1}") }
     }
     for setting in ["VEIN_HOME=$home", "VEIN_TRIM=0", "VEIN_RECALL=0"] { env.push(setting.clone()) }
-    let service = Service { program: std.path.join(dir, "vein.exe"), env }
+    let service = Service { program: std.path.join(dir, vein.protocol.program_file("vein")), env }
     if vein_command(service, "start") { .Some(service) } else { .None }
 }
 

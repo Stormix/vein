@@ -51,3 +51,6 @@ int vein_die_together(void) {
   }
   return 0; /* The handle stays open for as long as this process runs. */
 }
+
+/* The job above already does this. */
+int vein_follow_parent(void) { return 0; }

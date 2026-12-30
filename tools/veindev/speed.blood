@@ -225,7 +225,7 @@ struct Pass {
 
 fn time_all(messages: Vec<Message>, runs: u64, state: str, env: Vec<str>) -> Pass needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } {
     let result = Pass { ok: true, printed: 0 }
-    let cmd = std.sys.command("dist/vein.exe")
+    let cmd = std.sys.command(built("vein"))
     std.sys.arg(mut cmd, "mcp")
     cmd.env = .Some(env.clone())
     let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: false, reset_sigpipe: true }
@@ -252,7 +252,7 @@ fn time_all(messages: Vec<Message>, runs: u64, state: str, env: Vec<str>) -> Pas
 
 /// Asks for a symbol until the graph answers. `vein mcp` waits by itself for a graph being built.
 fn graph_ready(repo: str, env: Vec<str>) -> bool needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
-    let program = std.sys.Fs.resolve("dist/vein.exe") ?? "dist/vein.exe"
+    let program = std.sys.Fs.resolve(built("vein")) ?? built("vein")
     let asked = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"find_symbol\",\"arguments\":{\"name\":\"main\"}}}\n"
     let from = std.sys.Clock.now()
     while std.sys.Clock.now() - from < 60000000000 {

@@ -1,0 +1,120 @@
+namespace vein.cli
+
+// What differs between Windows, Linux and macOS about paths, permissions and processes. How the
+// service is kept running differs too, and is in `autostart.blood`.
+
+/// A path with the platform's own separator and none at its end.
+fn slashes(path: str) -> str {
+    let windows = std.os.target() is .Windows
+    let out = if windows { path.replace("/", "\\") } else { path.clone() }
+    let mark = if windows { "\\" } else { "/" }
+    let root: u64 = if windows { 3 } else { 1 }
+    while out.len() > root && out.ends_with(mark) { out = out[0..out.len() - 1].clone() }
+    out
+}
+
+/// What two spellings of one path have in common.
+fn path_key(path: str) -> str {
+    let out = slashes(path)
+    if vein.protocol.ignores_case() { lower_ascii(out) } else { out }
+}
+
+/// A path with its links followed. For one that does not exist yet, those of the folders that do.
+fn full_path(path: str) -> str needs { std.sys.Fs } {
+    let given = slashes(path)
+    let missing = ""
+    let folder = given.clone()
+    loop {
+        let resolved: Option<str> = try std.sys.Fs.resolve(if folder.is_empty() { "." } else { folder.clone() })
+        if resolved is .Some(found) { return slashes("$found$missing") }
+        let parent = vein.protocol.folder_of(folder)
+        if folder.is_empty() || parent.len() >= folder.len() { return given }
+        missing = if parent.is_empty() { "/$folder$missing" } else { "${folder[parent.len()..folder.len()]}$missing" }
+        folder = parent
+    }
+}
+
+/// 0o7777, and 0o600.
+const PERMISSION_BITS: u32 = 0xfff
+const OWNER_ONLY: u32 = 0x180
+
+fn copy_permissions(from: str, to: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Unsafe } {
+    if std.os.target() is .Windows { return copy_access_list(from, to)? }
+    let stat = try { std.sys.Fs.stat(from)? } catch { std.sys.IoError { .. } => fail Unsafe { why: "cannot read the permissions of $from, so it was left alone" } }
+    set_mode(to, stat.mode.to_u32() & PERMISSION_BITS)?
+}
+
+fn set_mode(path: str, mode: u32) needs { std.sys.Fs } fails { Unsafe } {
+    try {
+        let fd = std.sys.Fs.open(path, .Append)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.set_file_mode(fd, mode)?
+    } catch { std.sys.IoError { .. } => fail Unsafe { why: "cannot set the permissions of $path" } }
+}
+
+/// Whether a file has permissions of its own, beyond what its folder hands down.
+fn has_own_permissions(path: str) -> bool needs { std.sys.Env, std.sys.Process } {
+    if !(std.os.target() is .Windows) { return true }
+    let .Some(listing) = output_of(system_program("icacls.exe"), [path.clone()], []) else { return true }
+    let own = false
+    for line in listing.lines() {
+        if line.contains(":(") && !line.contains("(I)") { own = true }
+    }
+    own
+}
+
+// No cmdlets: without a module cache, the first one makes PowerShell scan every installed module.
+const COPY_ACCESS: str = "$$ErrorActionPreference='Stop'; $$from=[IO.File]::GetAccessControl($$env:VEIN_ACL_FROM,'Access'); $$to=[Security.AccessControl.FileSecurity]::new(); $$to.SetSecurityDescriptorSddlForm($$from.GetSecurityDescriptorSddlForm('Access'),'Access'); [IO.File]::SetAccessControl($$env:VEIN_ACL_TO,$$to)"
+
+fn copy_access_list(from: str, to: str) needs { std.sys.Env, std.sys.Process } fails { Unsafe } {
+    let shell = system_program("WindowsPowerShell\\v1.0\\powershell.exe")
+    let args: Vec<str> = ["-NoProfile", "-NonInteractive", "-Command", COPY_ACCESS]
+    if output_of(shell, args, ["VEIN_ACL_FROM=$from", "VEIN_ACL_TO=$to"]).is_none() {
+        fail Unsafe { why: "cannot keep the permissions of $from, so it was left alone" }
+    }
+}
+
+/// Leaves only this user able to read a file.
+fn restrict_to_user(path: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Unsafe } {
+    if !(std.os.target() is .Windows) { return set_mode(path, OWNER_ONLY)? }
+    let user = "${std.sys.Env.var("USERDOMAIN") ?? "."}\\${std.sys.Env.var("USERNAME") ?? ""}"
+    if output_of(system_program("icacls.exe"), [path.clone(), "/inheritance:r", "/grant:r", "$user:(F)"], []).is_none() {
+        fail Unsafe { why: "cannot restrict $path to your user" }
+    }
+}
+
+/// Prints `own` or `other` for each of the service processes in `pids` that had to be ended. `worker` is
+/// the one that was asked to stop; it and its parent are `own`.
+fn leftovers_command(dir: str, pids: Vec<str>, worker: u64) -> std.sys.Command {
+    if std.os.target() is .Windows { return windows_leftovers(dir, pids, worker) }
+    let cmd = std.sys.command("/bin/sh")
+    // A process id may have gone to another program since, so its name is checked each time.
+    let script = """
+worker=$$1; shift
+ours() { c=$$(ps -o comm= -p "$$1" 2>/dev/null) || return 1; case "$$c" in vein-service|*/vein-service) return 0;; esac; return 1; }
+parent=$$(ps -o ppid= -p "$$worker" 2>/dev/null | tr -d ' ')
+i=0
+while [ $$i -lt $CLOSE_TENTHS ]; do
+  left=; for p in "$$@"; do ours "$$p" && left="$$left $$p"; done
+  [ -z "$$left" ] && exit 0
+  sleep 0.1; i=$$((i + 1))
+done
+kill -9 $$left 2>/dev/null
+for p in $$left; do if [ "$$p" = "$$worker" ] || [ "$$p" = "$$parent" ]; then echo own; else echo other; fi; done
+"""
+    for a in ["-c", script, "vein", "$worker"] { std.sys.arg(mut cmd, a) }
+    for pid in pids { std.sys.arg(mut cmd, pid) }
+    cmd
+}
+
+/// Also finds the processes running the copy of the program that older versions kept in the folder.
+fn windows_leftovers(dir: str, pids: Vec<str>, worker: u64) -> std.sys.Command {
+    let installed = "${dir.replace("/", "\\")}\\bin\\".replace("'", "''")
+    // The parent is looked up first: it is known only while the worker is there. The rest close by themselves.
+    let found = "Get-CimInstance Win32_Process -Filter \"Name='vein-service.exe'\" | Where-Object { $$ids -contains $$_.ProcessId -or ($$_.ExecutablePath -and $$_.ExecutablePath.StartsWith('$installed', 'OrdinalIgnoreCase')) }"
+    let script = "$$ids = @(${std.text.join(pids, ",")}); $$all = @($found); $$own = @($worker) + @($$all | Where-Object { $$_.ProcessId -eq $worker } | ForEach-Object { $$_.ParentProcessId }); for ($$i = 0; $$i -lt $CLOSE_TENTHS -and @(Get-Process -Id $$all.ProcessId -ErrorAction SilentlyContinue).Count; $$i++) { Start-Sleep -Milliseconds 100 }; $found | ForEach-Object { Stop-Process -Id $$_.ProcessId -Force -ErrorAction SilentlyContinue; if ($$own -contains $$_.ProcessId) { 'own' } else { 'other' } }"
+    let cmd = std.sys.command("powershell")
+    for a in ["-NoProfile", "-NonInteractive", "-Command"] { std.sys.arg(mut cmd, a) }
+    std.sys.arg(mut cmd, script)
+    cmd
+}

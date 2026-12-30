@@ -18,7 +18,8 @@ const OFF: str = "Vein is switched off (VEIN=0)."
 
 const DOWN: str = "Vein's service is not running, so this tool cannot answer. Start it with `vein service start`, then call the tool again."
 
-pub fn mcp() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+pub fn mcp() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
+    start_on_demand(vein.protocol.data_dir())
     let session = Session.new("mcp-${std.sys.Clock.now()}", vein.protocol.data_dir(), std.sys.cwd() ?? ".")
     // Tool calls run on their own worker, so that hooks, pings and cancels are answered during one.
     let calls: std.sync.Channel<Pending> = std.sync.Channel.new(0)

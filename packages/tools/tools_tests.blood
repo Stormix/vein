@@ -14,14 +14,17 @@ test "a path outside the project, into .git or by another name is refused" {
         let root = tmp.path().clone()
         init(root)
         std.sys.Fs.make_dir_all(std.path.join(root, "in side"))?
-        let cmd = std.sys.command("cmd")
-        for a in ["/c", "mklink", "/J", std.path.join(root, "link").replace("/", "\\"), tmp.path().replace("/", "\\")] { std.sys.arg(mut cmd, a) }
+        let windows = std.os.target() is .Windows
+        let link = std.path.join(root, "link")
+        let cmd = std.sys.argv_command(if windows { ["cmd", "/c", "mklink", "/J", link.replace("/", "\\"), root.replace("/", "\\")] } else { ["ln", "-s", root.clone(), link] })
         cmd.stdout = .Capture
         let made: Option<std.sys.Output> = try std.sys.Process.run(cmd)
         assert made.is_some()
-        for path in ["../x", "a/../../x", "C:/other/a", "/etc/passwd", ":(top)a", "GIT~1/config", ".git", ".GIT/config", "link", "link/x", ".. "] {
+        for path in ["../x", "a/../../x", "C:/other/a", "/etc/passwd", ":(top)a", ".git", ".GIT/config", "link", "link/x", ".. "] {
             assert (try project_path(root, path)).is_err()
         }
+        // Only Windows has short names.
+        if windows { assert (try project_path(root, "GIT~1/config")).is_err() }
         assert project_path(root, "./in side")? == "in side"
         std.sys.Fs.remove(std.path.join(root, "link"))?
     }
