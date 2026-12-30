@@ -8,6 +8,7 @@ import { clamp } from '../lib/math';
 import { createLoop, isCalm } from '../lib/motion';
 import { GitHub } from './GitHub';
 import { Wordmark } from './Logo';
+import { Unfinished } from './Unfinished';
 
 export const Page = createContext<{ pathname: string; toc: TOCItemType[] }>({ pathname: '', toc: [] });
 
@@ -99,6 +100,7 @@ function Inside() {
         <a href="/docs/">Docs</a>
         <GitHub />
       </div>
+      <Unfinished />
       <FullSearchTrigger className="search" />
       <nav className="pages" aria-label="Docs">
         <ul>

@@ -32,6 +32,38 @@
   --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
 }
 
+.unfinished {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 1rem;
+  line-height: 1.25;
+  white-space: nowrap;
+  color: var(--grey);
+}
+.unfinished svg {
+  flex: none;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .unfinished path {
+    stroke-dasharray: 1;
+    animation: knit 1.4s var(--ease-out) backwards;
+  }
+  .unfinished circle {
+    animation: land 0.3s 1s var(--ease-out) backwards;
+  }
+  @keyframes knit {
+    from {
+      stroke-dashoffset: 1;
+    }
+  }
+  @keyframes land {
+    from {
+      opacity: 0;
+    }
+  }
+}
+
 .red {
   color: var(--red-text);
 }

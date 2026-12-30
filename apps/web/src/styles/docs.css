@@ -127,6 +127,10 @@ html {
   padding-left: 12px;
   color: var(--grey);
 }
+.names + .unfinished {
+  margin: -4px 0 18px;
+  padding-left: 12px;
+}
 .names .wordmark {
   color: var(--bone);
 }
@@ -702,5 +706,19 @@ html {
   }
   .map [data-near] b {
     color: var(--bone);
+  }
+}
+@media (max-width: 760px) {
+  .home header {
+    flex-wrap: wrap;
+  }
+  .home header .search {
+    flex: 1;
+    width: auto;
+    min-width: 0;
+  }
+  .home .unfinished {
+    order: 1;
+    width: 100%;
   }
 }

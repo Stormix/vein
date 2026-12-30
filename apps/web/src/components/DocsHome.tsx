@@ -4,6 +4,7 @@ import { DOCS, urlOf } from '../lib/docs';
 import { Provider } from './Docs';
 import { GitHub } from './GitHub';
 import { Wordmark } from './Logo';
+import { Unfinished } from './Unfinished';
 
 const GAP = 7;
 
@@ -44,6 +45,7 @@ export function DocsHome() {
           <a href="/">
             <Wordmark />
           </a>
+          <Unfinished />
           <FullSearchTrigger className="search" />
           <GitHub />
         </header>

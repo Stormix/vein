@@ -2,6 +2,7 @@
 import Footer from '../../components/Footer.astro';
 import { GitHub } from '../../components/GitHub';
 import { Wordmark } from '../../components/Logo';
+import { Unfinished } from '../../components/Unfinished';
 import { COMPARISONS, NO_BENCHMARK } from '../../data/compare';
 import Layout from '../../layouts/Layout.astro';
 import '../../styles/compare.css';
@@ -15,6 +16,7 @@ const { id, name, description, lead, rows, pickVein, pickOther, together, source
 <Layout title={`Vein or ${name}? How they differ`} description={description} markdown={`/compare/${id}.md`}>
   <header class="top">
     <a href="/" aria-label="Vein, front page"><Wordmark /></a>
+    <Unfinished />
     <nav aria-label="Main">
       <a href="/docs/">Docs</a>
       <GitHub />

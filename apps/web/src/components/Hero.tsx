@@ -7,6 +7,7 @@ import { isCalm, opening } from '../lib/motion';
 import { byName } from '../lib/names';
 import { createStage, type Stage } from '../lib/stage';
 import { Finder } from './Finder';
+import { Unfinished } from './Unfinished';
 
 const TOUR = ['path_key', 'folder_of', 'confirmed_over', 'slashed', 'ranked', 'resolve'].flatMap((name) => byName.get(name) ?? []);
 const START = TOUR[0];
@@ -281,6 +282,7 @@ export function Hero() {
           <Logo />
           Vein
         </h1>
+        <Unfinished />
         <p>
           See what’s attached
           <br />

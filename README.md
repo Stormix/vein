@@ -15,6 +15,9 @@
 
 <p align="center"><a href="docs/media/vein.mp4">Watch the film with sound</a> (65 seconds)</p>
 
+> [!WARNING]
+> Vein is a work in progress. Expect bugs, and breaking changes between releases. If something goes wrong, [open an issue](https://github.com/Stormix/vein/issues).
+
 ## Install Vein
 
 On **Windows x64**, in PowerShell:

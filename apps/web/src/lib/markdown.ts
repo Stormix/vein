@@ -3,7 +3,7 @@ import { RELEASED } from '../data/release';
 import { DOCS } from './docs';
 
 export const SITE = import.meta.env.SITE;
-export const STATUS = RELEASED ? `Runs on Windows x64, Linux x86-64 and macOS on Apple silicon. To install it, follow ${SITE}/install.md` : 'Not out yet: there is no release to download.';
+export const STATUS = RELEASED ? `Vein is a work in progress: expect bugs and breaking changes. It runs on Windows x64, Linux x86-64 and macOS on Apple silicon. To install it, follow ${SITE}/install.md` : 'Not out yet: there is no release to download.';
 export const SUMMARY = 'Vein gives Claude Code and Codex a code graph, tools, shared notes and a review loop. It runs on your machine. Open source, AGPL-3.0.';
 
 /** Links between the docs point to files in the repo. An agent gets the address of the Markdown here, and a diagram's description in its place. */
