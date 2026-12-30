@@ -16,12 +16,14 @@ The `vein` MCP server answers from a graph of this repository. Reach for it befo
 | Go to a definition, every use | `definition`, `references` |
 | The important files for a task | `map` with `query` |
 | The shape of a large file | `outline`, then read only those lines |
+| One definition, whole | `look` with `symbol` and `whole` |
 | Importers, dependents, files that change together | `graph_query` |
 | Text, not a name | `search` |
 | Change a definition, rename, move, delete safely | `edit_symbol`, `rename`, `move_symbol`, `safe_delete` |
 | Rewrite a pattern, tidy imports, take an edit back | `edit_pattern`, `extract`, `organize_imports`, `undo` |
 | How to test, lint, build, and what failed | `detect_checks`, `run_check` |
-| Many steps in one call | `run_script` |
+| Several things at once: searches with context, whole definitions, line ranges, file names, folders, `git log`, `git diff` | `look`, all in one call |
+| Steps that need what another found: search, read around each hit, callers of what encloses it | `explore_code`, one script |
 | Keep or find a lesson about this project | `remember`, `recall` |
 
 - A caller marked as a guess comes from the name alone. Open it before you rely on it.

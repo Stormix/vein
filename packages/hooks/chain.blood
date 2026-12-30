@@ -1,0 +1,219 @@
+namespace vein.hooks
+
+/// What is done with what a search found.
+@derive(Eq, Show)
+enum After {
+    /// Lines on both sides of each match.
+    Around(u64)
+    /// The same lines of each file.
+    Read(Vec<Range>)
+    /// Another search, of the files alone.
+    Search(Asked)
+}
+
+/// A search whose results the rest of the line works on.
+@derive(Eq, Show)
+struct Chain {
+    asked: Asked
+    after: After
+}
+
+/// The last search of a conversation, until the files it found are read.
+@derive(std.Json, Eq, Show)
+pub struct LastSearch {
+    /// The inputs of Vein's search that do the same, as a script writes them.
+    pub query: str
+    /// Relative to the project.
+    pub files: Vec<str>
+    pub read: Vec<str>
+}
+
+const FOUND_FILES_MAX: u64 = 100
+/// Reads of found files after which the search and the reads are taken to belong together.
+const FOLLOWED: u64 = 2
+const FOLLOWED_LINES: u64 = 20
+
+/// `rg -l x | xargs sed -n 1,40p`: a search for file names, and a command that takes them.
+fn piped_chain(statement: str, stages: Vec<Vec<str>>, folder: str) -> Option<Chain> {
+    for i in 1..stages.len() {
+        let program = vein.output.program_name(stages[i][0])
+        if program == "head" || program == "sort" || program == "uniq" { continue }
+        if program != "xargs" { return .None }
+        let at: u64 = 1
+        while at < stages[i].len() && stages[i][at].starts_with("-") {
+            // These take their value from the next word.
+            at += if one_of(stages[i][at], ["-n", "-I", "-d", "-P", "-L"]) { 2 } else { 1 }
+        }
+        return chain_of(statement, stages[0], stages[i].slice(at, stages[i].len()), folder)
+    }
+    .None
+}
+
+/// `for f in $(rg -l x); do sed -n 1,40p $f; done`, given its first two statements.
+fn loop_chain(head: str, body: str, folder: str) -> Option<Chain> {
+    let opens: Option<u64> = try head.find(" in $$(")
+    let .Some(at) = opens else { return .None }
+    if !head.starts_with("for ") || !head.ends_with(")") || !body.starts_with("do ") { return .None }
+    let name = head[4..at].trim().clone()
+    let inner = head[at + 6..head.len() - 1].trim().clone()
+    let command = body[3..body.len()].clone().replace("\"$$$name\"", "{}").replace("$$$name", "{}")
+    if !reads_plainly(inner) || !command.contains("{}") { return .None }
+    let search = vein.history.sessions.commands(inner)
+    let then = vein.history.sessions.commands(command)
+    if search.is_empty() || then.len() != 1 { return .None }
+    chain_of("$inner $command", search[0], then[0], folder)
+}
+
+fn chain_of(statement: str, search: Vec<str>, then: Vec<str>, folder: str) -> Option<Chain> {
+    let words = then.filter { w => w != "{}" }
+    if words.is_empty() || search.is_empty() { return .None }
+    let .Some(asked) = asked_by(statement, search, folder) else { return .None }
+    if !asked.more.contains(Arg.text("show", "files")) { return .None }
+    asked.more = []
+    let program = vein.output.program_name(words[0])
+    if program == "rg" || program == "grep" {
+        words.push(".")
+        let .Some(next) = asked_by(statement, words, folder) else { return .None }
+        return .Some(Chain { asked, after: .Search(next) })
+    }
+    let .Some(read) = taken(words) else { return .None }
+    if !read.files.is_empty() || !one_of(program, ["cat", "sed", "head", "awk", "nl", "bat"]) { return .None }
+    .Some(Chain { asked, after: .Read(read.ranges) })
+}
+
+/// A lone search with context lines: a search and a read around each match.
+fn context_chain(line: Line) -> Option<Chain> {
+    let .Some(asked) = line.only_search() else { return .None }
+    let radius: u64 = 0
+    for a in asked.more {
+        if one_of(a.name, ["before", "after", "context"]) { radius = std.num.max(radius, number(a.value) ?? 0) }
+    }
+    if radius == 0 { return .None }
+    asked.more = asked.more.filter { a => a.name == "and" || a.name == "not" }
+    .Some(Chain { asked, after: .Around(radius) })
+}
+
+/// The inputs of a search, as a script writes them.
+fn script_query(q: Query) -> str {
+    let args: Vec<Arg> = [Arg.text("pattern", q.pattern.text)]
+    if !q.paths.is_empty() { args.push(Arg.list("paths", q.paths)) }
+    for a in flags(q) { args.push(a.clone()) }
+    for a in q.more { if a.name == "and" || a.name == "not" { args.push(a.clone()) } }
+    object(.Codex, args)
+}
+
+/// The script for a chain, in the agent's own call form.
+fn chain_call(agent: vein.protocol.Agent, root: str, chain: Chain) -> Option<str> {
+    let .Some(q) = query_of(root, chain.asked) else { return .None }
+    let script = "const hits = await vein.search(${script_query(q)});\n"
+    let files = "new Set(hits.map(h => h.file))"
+    match chain.after {
+        .Around(radius) => script.push(read_hits(radius)),
+        .Read(ranges) => {
+            script.push("for (const file of $files) ")
+            if ranges == [all_lines()] {
+                script.push("print(await vein.read({file}));")
+            } else {
+                let calls: Vec<str> = []
+                for r in ranges {
+                    let to = if r.to < TO_END { ", to: ${r.to}" } else { "" }
+                    calls.push("await vein.read({file, from: ${r.from}$to})")
+                }
+                script.push("print(${std.text.join(calls, ", ")});")
+            }
+        }
+        .Search(next) => {
+            let .Some(p) = vein.output.own_pattern(next.pattern, next.syntax) else { return .None }
+            let args: Vec<Arg> = [Arg.text("pattern", p.text), Arg { name: "paths", value: "[...$files]" }]
+            if p.regex { args.push(Arg.on("regex")) }
+            if next.ignore_case { args.push(Arg.on("ignore_case")) }
+            script.push("if (hits.length) print(await vein.search(${object(.Codex, args)}));")
+        }
+    }
+    script_call(agent, script)
+}
+
+fn read_hits(radius: u64) -> str { "for (const hit of hits.slice(0, 5)) print(await vein.read_around(hit, $radius));" }
+
+fn script_call(agent: vein.protocol.Agent, script: str) -> Option<str> {
+    let call = own_call(agent, "explore_code", [Arg.text("script", script)])
+    if call.len() > CALL_MAX_BYTES { .None } else { .Some(call) }
+}
+
+/// The line about steps that depend on each other, when a call has them or completes them.
+fn chain_note(agent: vein.protocol.Agent, folder: str, tool: vein.protocol.ToolCall, line: Option<Line>, root: str, mut session: Session) -> Option<str> {
+    if root.is_empty() { return .None }
+    let chain: Option<Chain> = if line is .Some(l) { if l.chain.is_some() { l.chain.clone() } else { context_chain(l) } } else { .None }
+    if chain is .Some(c) {
+        if chain_call(agent, root, c) is .Some(call) { return .Some("[vein] The reads here depend on the search. One script does both: $call") }
+    }
+    let followed = followed_note(agent, folder, tool, root, mut session)
+    if last_search(folder, tool, line, root) is .Some(found) { session.found = .Some(found) }
+    followed
+}
+
+/// Said once for each search, when files it found are read afterwards.
+fn followed_note(agent: vein.protocol.Agent, folder: str, tool: vein.protocol.ToolCall, root: str, mut session: Session) -> Option<str> {
+    let .Some(last) = session.found.clone() else { return .None }
+    for path in read_paths(folder, tool) {
+        let .Some(file) = inside(root, folder, path) else { continue }
+        if last.files.contains(file) && !last.read.contains(file) { last.read.push(file) }
+    }
+    if last.read.len() < FOLLOWED {
+        session.found = .Some(last)
+        return .None
+    }
+    session.found = .None
+    let script = "const hits = await vein.search(${last.query});\n${read_hits(FOLLOWED_LINES)}"
+    let .Some(call) = script_call(agent, script) else { return .None }
+    .Some("[vein] You read files that your last search found. Next time one script does both: $call")
+}
+
+/// A call that was one search and nothing else, with the files in its output.
+fn last_search(folder: str, tool: vein.protocol.ToolCall, line: Option<Line>, root: str) -> Option<LastSearch> {
+    if tool.failed { return .None }
+    let .Some(text) = tool.text else { return .None }
+    let query = ""
+    let from = folder.clone()
+    let names = tool.entries
+    if tool.kind == .Mcp {
+        if tool.name != "${OWN_TOOLS}search" { return .None }
+        let .Some(own) = own_query(tool.input) else { return .None }
+        query = own
+        from = root.clone()
+    } else {
+        let .Some(l) = line else { return .None }
+        let .Some(asked) = l.only_search() else { return .None }
+        let .Some(q) = query_of(root, asked) else { return .None }
+        query = script_query(q)
+        from = asked.folder.clone()
+        names = names || asked.more.contains(Arg.text("show", "files"))
+    }
+    let files: Vec<str> = []
+    for row in text.lines() {
+        if files.len() == FOUND_FILES_MAX { break }
+        let end: Option<u64> = if names { .Some(row.len()) } else { file_end(row) }
+        let .Some(at) = end else { continue }
+        if at == 0 { continue }
+        let .Some(file) = inside(root, from, row[0..at].clone()) else { continue }
+        if !file.is_empty() && !files.contains(file) { files.push(file) }
+    }
+    if files.is_empty() { return .None }
+    .Some(LastSearch { query, files, read: [] })
+}
+
+/// The inputs of a call to Vein's own search, as a script writes them.
+fn own_query(input: str) -> Option<str> {
+    let args: Vec<Arg> = []
+    for name in ["pattern", "path", "paths", "regex", "ignore_case"] {
+        let found: Option<Option<std.json.Cursor>> = try std.json.Cursor.new(input).opt_field(name)
+        if found is .Some(field) {
+            if field is .Some(value) {
+                let raw: Option<[u8]> = try value.raw()
+                if raw is .Some(bytes) { args.push(Arg { name: name.clone(), value: std.text.from_utf8_lossy(bytes) }) }
+            }
+        }
+    }
+    if args.is_empty() { return .None }
+    .Some(object(.Codex, args))
+}

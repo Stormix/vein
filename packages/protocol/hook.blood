@@ -32,6 +32,12 @@ pub struct TextSearch {
     pub ignore_case: bool
     /// The file or folder as given, "" for the folder the agent is in.
     pub path: str
+    /// Which file names count, "" for all.
+    pub glob: str = ""
+    /// A ripgrep file type, "" for all.
+    pub file_type: str = ""
+    /// It prints the names of the files and not the lines.
+    pub names_only: bool = false
 }
 
 /// A tool call as the agent reported it. `input` and `output` are the agent's own JSON,

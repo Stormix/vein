@@ -46,6 +46,8 @@ pub struct Session {
     pub notes: Vec<ShownNote> = []
     /// Shell and text searches since this conversation last called one of Vein's tools.
     pub searches: u64 = 0
+    /// The last search, while the files it found may still be read.
+    pub found: Option<LastSearch> = .None
 }
 
 @derive(std.Json, Eq, Show)

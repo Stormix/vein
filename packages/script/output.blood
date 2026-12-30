@@ -1,0 +1,130 @@
+namespace vein.script
+
+/// What a script's whole output is cut to, with room for a line about its end.
+const OUTPUT_CAP: u64 = vein.protocol.READING_CAP - 400
+/// Room for the line that says what a part leaves out.
+const NOTE_CHARS: u64 = 200
+const PART_MIN_CHARS: u64 = 200
+/// Shorter prints that follow each other share one part, up to the second number.
+const SHORT_CHARS: u64 = 500
+const GROUP_CHARS: u64 = 4000
+
+/// What the prelude says about a part.
+@derive(std.Json, Eq, Show)
+struct About {
+    kind: str
+    file: str = ""
+    /// The first line of `lines`, and how many rows there are.
+    from: u64 = 0
+    total: u64 = 0
+    size: u64 = 0
+}
+
+@derive(Eq, Show)
+struct Part {
+    about: About
+    text: str
+}
+
+/// The parts a script printed as one text. When they do not all fit, the long ones share what the
+/// short ones leave, and each says what is missing and how to print it.
+fn rendered(raw: str, limit: u64) -> str {
+    if !raw.starts_with("\x1e") { return raw.clone() }
+    let parts = parts_of(raw)
+    let sizes: Vec<u64> = []
+    for p in parts { sizes.push(vein.output.char_count(p.text) + 1) }
+    let share = vein.output.fair_share(sizes, limit) ?? limit
+    let out: Vec<str> = []
+    let used: u64 = 0
+    for i in 0..parts.len() {
+        let text = shown(parts[i], if sizes[i] <= share { limit } else { std.num.max(share, NOTE_CHARS + PART_MIN_CHARS) - NOTE_CHARS })
+        let size = vein.output.char_count(text) + 1
+        if used + size > limit {
+            out.push("[vein: ${parts.len() - i} later prints not shown; print less]")
+            break
+        }
+        used += size
+        out.push(text)
+    }
+    std.text.join(out, "\n")
+}
+
+fn parts_of(raw: str) -> Vec<Part> {
+    let out: Vec<Part> = []
+    for piece in raw.split("\x1e") {
+        let found: Option<u64> = try piece.find("\n")
+        let .Some(at) = found else { continue }
+        let about: Option<About> = try std.json.decode(piece[0..at].clone())
+        let text = piece[at + 1..piece.len()].clone()
+        // Every write ends with a new line of its own.
+        if text.ends_with("\n") { text = text[0..text.len() - 1].clone() }
+        let next = Part { about: about ?? About { kind: "text" }, text }
+        let n = out.len()
+        let joins = n > 0 && next.about.kind == "text" && next.text.len() < SHORT_CHARS && out[n - 1].about.kind == "text"
+            && out[n - 1].text.len() < GROUP_CHARS && out[n - 1].about.size <= GROUP_CHARS
+        if joins {
+            let last = out[n - 1].clone()
+            last.text.push("\n")
+            last.text.push(next.text)
+            last.about.size = last.about.size + next.about.size + 1
+            last.about.total = std.num.max(last.about.total, 1) + 1
+            out[n - 1] = last
+        } else {
+            out.push(next)
+        }
+    }
+    out
+}
+
+fn shown(part: Part, room: u64) -> str {
+    let rows = part.text.split("\n")
+    let kept: Vec<str> = []
+    let used: u64 = 0
+    for row in rows {
+        let size = vein.output.char_count(row) + 1
+        if used + size > room + 1 { break }
+        used += size
+        kept.push(row.clone())
+    }
+    let about = part.about.clone()
+    if about.kind == "lines" {
+        let lines = if kept.is_empty() { 0 } else { kept.len() - 1 }
+        if lines >= about.total { return part.text.clone() }
+        // The engine may have kept half of the last line.
+        if kept.len() == rows.len() && lines > 0 {
+            let _ = kept.pop() ?? ""
+            lines -= 1
+        }
+        let from = about.from + lines
+        let to = about.from + about.total - 1
+        kept.push("[vein: lines $from-$to not shown; print(await vein.read({file: ${std.json.encode(about.file)}, from: $from, to: $to}))]")
+        return std.text.join(kept, "\n")
+    }
+    if about.kind == "list" {
+        if kept.len() >= about.total { return part.text.clone() }
+        if kept.len() == rows.len() && kept.len() > 1 { let _ = kept.pop() ?? "" }
+        kept.push("[vein: ${about.total - kept.len()} of ${about.total} not shown; print the list's slice(${kept.len()}), or narrow it]")
+        return std.text.join(kept, "\n")
+    }
+    if kept.len() == rows.len() && about.size <= part.text.len() { return part.text.clone() }
+    if kept.is_empty() { kept.push(part.text[0..part.text.floor_char_boundary(std.num.min(part.text.len(), room))].clone()) }
+    let text = std.text.join(kept, "\n")
+    let have = vein.output.char_count(text)
+    let left = if about.size > have { about.size - have } else { 0 }
+    // Several short prints that share a part have no slice of their own.
+    let how = if about.total > 1 { "of these prints not shown; print less" } else { "of this print not shown; print its slice($have), or print less" }
+    "$text\n[vein: $left more characters $how]"
+}
+
+/// An error as the script's author can use it: without the engine's own places, and with what the
+/// helpers return when a value was taken for something else.
+fn explained(raw: str) -> str {
+    let out: Vec<str> = []
+    for line in raw.split("\n") {
+        if line.contains("(prelude:") || line.contains("at <eval> (script") { continue }
+        out.push(line.clone())
+    }
+    let text = std.text.join(out, "\n").trim().clone()
+    if text.contains("TypeError: ") { text.push("\nsearch, find, outline and callers return lists, read and read_around return an object; look, map and the other tools return text. Each needs await.") }
+    text
+}

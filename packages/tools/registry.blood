@@ -5,12 +5,12 @@ pub const GRAPH_CAP: u64 = 12000
 pub const FIND_CAP: u64 = 8000
 pub const SEARCH_CAP: u64 = 10000
 pub const FOLDER_CAP: u64 = 6000
-pub const SCRIPT_CAP: u64 = 12000
+pub const GOAL_CAP: u64 = 12000
 /// A check's failures are at the end of its output, so both ends are kept, as for shell output.
 pub const CHECK_CAP: u64 = 14000
 
 @derive(Eq, Show, Copy)
-pub enum Kind { Text, Number, Flag, List, Count, Records }
+pub enum Kind { Text, Number, Flag, List, Count, Records, Steps }
 
 /// One input of a tool. `choices` is empty, or the allowed values separated by `|`.
 @derive(Eq, Show)
@@ -52,6 +52,71 @@ fn line() -> Param { need("line", .Number, "Line number, starting at 1") }
 
 fn symbol() -> Param { need("name", .Text, "The symbol's name") }
 
+/// The inputs of one search.
+fn query_params() -> Vec<Param> {
+    [
+        need("pattern", .Text, "Text to find, or an extended regular expression with regex set"),
+        may("path", .Text, "Only this file or folder"),
+        may("paths", .List, "Only these files, folders or globs such as '*.rs'; a leading ! leaves one out, as in '!crates/x'"),
+        may("regex", .Flag, "Treat the pattern as a regular expression"),
+        may("ignore_case", .Flag, "Ignore letter case"),
+    ]
+}
+
+/// One step of `look`. The first nine say what it does, and a step has one of them.
+fn step_params() -> Vec<Param> {
+    let show = may("show", .Text, "search, files: matches (usual), files for only their names, or count: matches in each file, or lines in each file for files")
+    show.choices = "matches|files|count"
+    [
+        may("search", .Text, "Text to find, or an extended regular expression with regex"),
+        may("symbol", .Text, "A name: where it is defined, or with whole its whole definition"),
+        may("callers", .Text, "A function: what calls it"),
+        may("outline", .Text, "A file: its definitions with their lines"),
+        may("read", .Text, "A file: its lines, numbered; all of them, or those in lines or from and to"),
+        may("files", .Text, "Files by glob ('**/export*.rs'), by text in the path, or by expression with regex"),
+        may("list", .Text, "A folder: what is in it"),
+        may("log", .Text, "A file, a folder or '.': its latest commits, 10 without limit"),
+        may("changes", .Text, "'working' for what is not committed, or a commit or range such as HEAD~1 or main..HEAD: the files changed and how much"),
+        may("paths", .List, "search, files, log, changes: only these files, folders or globs such as '*.rs'; a leading ! leaves one out"),
+        may("regex", .Flag, "search, files: read it as a regular expression"),
+        may("ignore_case", .Flag, "search, files"),
+        may("and", .Text, "Keep only results that also match this expression, path included; (?i) at its start ignores case"),
+        may("not", .Text, "Drop results that match this expression, path included, like grep -v"),
+        may("whole", .Flag, "search: the whole definition around each match. symbol: the whole definition. changes: the diff itself"),
+        may("before", .Count, "search: lines to show before each match"),
+        may("after", .Count, "search: lines to show after each match"),
+        may("context", .Count, "search: lines to show on both sides"),
+        show,
+        may("lines", .Text, "read, search: only these lines, such as '40-80,120-140'"),
+        may("from", .Number, "read, search: the first line"),
+        may("to", .Number, "read, search: the last line"),
+        may("limit", .Number, "search, files, log: the most results"),
+        may("skip", .Count, "Leave out this many results first"),
+        may("width", .Number, "The most characters of each line; 300 for search"),
+        may("file", .Text, "symbol, callers: the file that defines it, when several do"),
+        may("text", .Text, "log: only commits that added or removed this text"),
+    ]
+}
+
+/// Claude Code shows a model the first 2,048 characters of a description, so this stays under it.
+const SCRIPT_ABOUT: str = r#"Run JavaScript that reads this project's code, when one step needs what another found: search, read around each hit, then who calls what encloses it. It changes nothing. For steps that don't depend on each other, use look.
+Await every helper. Lines count from 1, ranges include both ends, no match is [].
+vein.search({pattern, paths?, regex?, ignore_case?, limit?}) -> [{file, line, text}], best files first
+vein.read({file, from?, to?}) -> {file, from, to, text}
+vein.read_around(hit, radius) -> {file, from, to, text, symbol: {name, kind, file, from, to} or null}
+vein.find({name, file?}), vein.outline({file}) -> [{name, kind, file, from, to}]
+vein.callers(symbol or {name, file?}) -> [{file, line, text, confirmed}]
+paths takes files, folders and globs; '!crates/x' leaves one out. If limit (500) cut a list, list.cut is true and list.total says how many there are.
+print(value) shows any of these as file:line: text or numbered lines. The prints share 36,000 characters fairly, and a cut one says how to get the rest.
+Example:
+const hits = await vein.search({pattern: 'parseConfig', paths: ['src']});
+for (const hit of hits.slice(0, 5)) {
+  const near = await vein.read_around(hit, 8);
+  print(near);
+  if (near.symbol) print('called from', await vein.callers(near.symbol));
+}
+vein.look, map, references and graph_query work too and return text."#
+
 pub fn list() -> Vec<Tool> {
     [
         tool("find_symbol", FIND_CAP, "Find where a function, class, type or constant is defined, by name. Returns kind, file and line. Replaces a grep for the name followed by reading the hits.", [
@@ -79,11 +144,9 @@ pub fn list() -> Vec<Tool> {
         ]),
         tool("duplicates", FIND_CAP, "Report blocks of code that repeat.", [may("folder", .Text, "Only this folder")]),
         tool("dead_code", FIND_CAP, "Report functions and types that nothing uses.", [may("folder", .Text, "Only this folder")]),
-        tool("search", SEARCH_CAP, "Search the project's text. Returns file:line: text, with the most relevant files first. Skips ignored files. Replaces rg, grep and git grep in the shell.", [
-            need("pattern", .Text, "Text to find, or an extended regular expression with regex set"),
-            may("path", .Text, "Only this file or folder"),
-            may("regex", .Flag, "Treat the pattern as a regular expression"),
-            may("ignore_case", .Flag, "Ignore letter case"),
+        tool("search", SEARCH_CAP, "Search the project's text. Returns file:line: text, with the most relevant files first. Skips ignored files. Replaces rg, grep and git grep in the shell.", query_params()),
+        tool("look", vein.protocol.READING_CAP, "Look at many things in one call: searches with context, whole definitions, file reads, file names, folders, Git history and changes. Replaces a shell line of rg, sed, cat, awk, head, ls, fd, git grep, git log and git diff. Put everything you want to know next in one call; when a step needs what another found, use explore_code. Results come in the order asked, each under a heading, and a long one says how to ask for its rest.", [
+            need("steps", .Steps, "In order. Each step has exactly one of search, symbol, callers, outline, read, files, list, log and changes, and options. For example [{'search': 'fn export|Format', 'regex': true, 'paths': ['crates', '!crates/x'], 'not': 'tests/'}, {'symbol': 'FilmFormat', 'whole': true}, {'read': 'src/a.rs', 'lines': '40-80,120-140'}, {'files': 'export*'}, {'log': 'crates', 'text': 'WebPEncoder'}]"),
         ]),
         tool("edit_symbol", FIND_CAP, "Replace a whole definition by its name, without quoting the old code. Replaces reading a function only to copy it into an edit.", [
             file(),
@@ -115,7 +178,7 @@ pub fn list() -> Vec<Tool> {
         tool("run_check", CHECK_CAP, "Run the project's tests, lint or build and return what failed.", [
             choice("kind", "test|lint|build", "Which check"),
         ]),
-        tool("run_script", SCRIPT_CAP, "Run JavaScript that calls these tools, to do many steps in one call. Each tool is `await vein.<name>({ ... })` and returns its text; a failed call throws. Use `print` or `return` for output, and only the output comes back. No files or network of its own.", [
+        tool(SCRIPT_TOOL, vein.protocol.READING_CAP, SCRIPT_ABOUT, [
             need("script", .Text, "The body of an async function"),
         ]),
         tool("remember", FIND_CAP, "Save a note about this project for later sessions.", [
@@ -130,28 +193,28 @@ pub fn list() -> Vec<Tool> {
         ]),
         tool("list_notes", FIND_CAP, "List the saved notes for this project.", []),
         tool("forget", FIND_CAP, "Delete a saved note.", [need("id", .Text, "The note's id")]),
-        tool("goal_start", SCRIPT_CAP, "Start a goal loop: a goal that is reviewed by a fresh agent until it passes. Returns goal_id and the next step.", [
+        tool("goal_start", GOAL_CAP, "Start a goal loop: a goal that is reviewed by a fresh agent until it passes. Returns goal_id and the next step.", [
             need("goal", .Text, "What the user wants done, in their words"),
             need("token_cap", .Count, "Uncached tokens the reviewers may use together; 0 for the default of 500,000"),
         ]),
-        tool("review_brief", SCRIPT_CAP, "Open a review of the current changes. Returns a review id and the short task to hand a fresh reviewer, who gets the brief itself from Vein.", [
+        tool("review_brief", GOAL_CAP, "Open a review of the current changes. Returns a review id and the short task to hand a fresh reviewer, who gets the brief itself from Vein.", [
             need("goal_id", .Text, "From goal_start"),
             need("edited_files", .List, "Files changed for the goal"),
             need("tests", .Records, "Test files run, each with status passed, failed or timed out and the end of its output"),
             need("graph", .Text, "Facts from the code graph about the edited files, or empty"),
             need("objections", .Text, "What you dispute in the last review, or empty"),
         ]),
-        tool("review_read", SCRIPT_CAP, "For the reviewer: get the brief of the review you were asked to do.", [
+        tool("review_read", GOAL_CAP, "For the reviewer: get the brief of the review you were asked to do.", [
             need("review", .Text, "The review id you were given"),
         ]),
-        tool("goal_record", SCRIPT_CAP, "For the reviewer: record your verdict on a review.", [
+        tool("goal_record", GOAL_CAP, "For the reviewer: record your verdict on a review.", [
             need("review", .Text, "The review id"),
             need("reply", .Text, "The reviewer's whole answer, with its JSON verdict, unchanged"),
         ]),
-        tool("goal_status", SCRIPT_CAP, "Show a goal's verdicts, cost and next step, or list this project's goals.", [
+        tool("goal_status", GOAL_CAP, "Show a goal's verdicts, cost and next step, or list this project's goals.", [
             may("goal_id", .Text, "From goal_start; every goal when left out"),
         ]),
-        tool("scout_brief", SCRIPT_CAP, "Get the brief to hand a cheap scout agent before a task.", [
+        tool("scout_brief", GOAL_CAP, "Get the brief to hand a cheap scout agent before a task.", [
             need("task", .Text, "The user's request"),
             need("graph", .Text, "Facts from the code graph, or empty"),
         ]),
@@ -164,7 +227,7 @@ pub fn list_json() -> str {
     let out: Vec<str> = []
     // Claude Code shows its model only the names of an MCP server's tools until it searches for
     // one, and then they go unused. These few are sent whole.
-    let always: Vec<str> = ["find_symbol", "callers", "references", "outline", "search", "map", "edit_symbol"]
+    let always: Vec<str> = ["find_symbol", "callers", "references", "outline", "search", "look", SCRIPT_TOOL, "map", "edit_symbol"]
     for t in list() {
         let meta = if always.contains(t.name) { ",\"_meta\":{\"anthropic/alwaysLoad\":true}" } else { "" }
         out.push("{\"name\":${std.json.encode(t.name)},\"description\":${std.json.encode(t.description)},\"inputSchema\":${schema(t.params)}$meta}")
@@ -183,6 +246,7 @@ pub fn schema(params: Vec<Param>) -> str {
             .Flag => "\"type\":\"boolean\"",
             .List => "\"type\":\"array\",\"items\":{\"type\":\"string\"}",
             .Count => "\"type\":\"integer\",\"minimum\":0",
+            .Steps => "\"type\":\"array\",\"minItems\":1,\"maxItems\":${vein.protocol.LOOK_STEPS_MAX},\"items\":${schema(step_params())}",
             .Records => "\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"file\":{\"type\":\"string\"},\"status\":{\"type\":\"string\"},\"output\":{\"type\":\"string\"}},\"required\":[\"file\",\"status\",\"output\"]}",
         }
         let choices = ""

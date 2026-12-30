@@ -1,6 +1,5 @@
 namespace vein.script
 
-pub const OUTPUT_CAP: u64 = 12000
 /// Time spent running JavaScript. Time inside a tool does not count; the caller's deadline covers it.
 pub const TIME_LIMIT_MS: u64 = 10000
 pub const MEMORY_LIMIT_BYTES: u64 = 67108864
@@ -10,7 +9,7 @@ pub const MAX_CALLS: u64 = 500
 /// program's `main` or a test provide it, so callers list it in `needs`.
 pub shareable extern service Engine {
     fn create(memory_bytes: u64, time_ms: u64, max_calls: u32) -> u64 = "vein_js_new";
-    fn start(handle: u64, names: [u8], source: [u8]) -> u32 = "vein_js_start";
+    fn start(handle: u64, prelude: [u8], names: [u8], source: [u8]) -> u32 = "vein_js_start";
     fn resume(handle: u64, text: [u8], failed: u32) -> u32 = "vein_js_resume";
     fn len(handle: u64) -> u64 = "vein_js_len";
     fn copy(handle: u64, mut out: [u8]) -> u64 = "vein_js_copy";
@@ -43,15 +42,17 @@ pub linear struct Script {
     priv handle: u64
 }
 
-/// Starts `source` as the body of an async function. It sees `vein.<name>(arguments)` for each of
-/// `names`, plus `print` and `console`, and nothing else from outside: no files and no network.
+/// Starts `source` as the body of an async function. It sees the helpers that read code,
+/// `vein.<name>(arguments)` for each of `names`, `print` and `console`, and nothing else from outside:
+/// no files and no network of its own.
 pub fn start(names: Vec<str>, source: str, limits: Limits) -> (Script, Step) needs { Engine } {
     let list = std.text.join(names, ",")
     let handle = Engine.create(limits.memory_bytes, limits.time_ms, limits.max_calls.to_u32())
     if handle == 0 { return (Script { handle }, Step.Failed { message: "the script engine could not start" }) }
+    let prelude_bytes = std.bytes.of_str(PRELUDE)
     let names_bytes = std.bytes.of_str(list)
     let source_bytes = std.bytes.of_str(source)
-    let state = Engine.start(handle, names_bytes.view_of(), source_bytes.view_of())
+    let state = Engine.start(handle, prelude_bytes.view_of(), names_bytes.view_of(), source_bytes.view_of())
     (Script { handle }, step(handle, state))
 }
 
@@ -72,15 +73,18 @@ pub fn close(move script: Script) needs { Engine } {
 
 fn step(handle: u64, state: u32) -> Step needs { Engine } {
     let text = payload(handle)
-    if state == 3 { return .TimedOut { printed: text } }
-    if state == 4 { return .TooManyCalls { printed: text } }
-    if state == 0 { return .Done { output: text } }
+    if state == 3 || state == 4 {
+        let printed = rendered(text, OUTPUT_CAP)
+        if !printed.is_empty() { printed.push("\n") }
+        return if state == 3 { .TimedOut { printed } } else { .TooManyCalls { printed } }
+    }
+    if state == 0 { return .Done { output: rendered(text, OUTPUT_CAP) } }
     if state == 1 {
         let cut: Option<u64> = try text.find("\n")
         let .Some(at) = cut else { return .Failed { message: "a tool call arrived without arguments" } }
         return .Call { name: text[0..at].clone(), arguments: text[at + 1..text.len()].clone() }
     }
-    .Failed { message: text }
+    .Failed { message: rendered(explained(text), OUTPUT_CAP) }
 }
 
 /// The engine's text is UTF-8 except where a script printed half a surrogate pair or the output was

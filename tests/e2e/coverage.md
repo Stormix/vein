@@ -61,7 +61,6 @@ On Codex you approve two things once: Vein's hooks, in `/hooks`, and Vein's tool
 | Remember a note | works: saved as note #1 | works: saved as note #2 |
 | Recall the other agent's note | works: #2 [decision] The refund ledger is owned by the WALRUS team. | works: #1 [decision] The refund ledger is owned by the PELICAN team. |
 | Running log comes back after compaction | works: er): number Vein's running log of this work, kept so that it survives compaction. Task: - Use the Read tool on src/price.ts, once. Then say OK. Later requests: - Call the tool `remember` of the MCP s | works: er): number Vein's running log of this work, kept so that it survives compaction. Task: - Run this shell command: Get-Content -Raw src/price.ts Then say OK. Later requests: - Call the tool `remember` |
-| Running log carries over to the other agent | works: his project. Vein's running log of this work, kept so that it survives compaction. From the session before this one, which may be unrelated: - task: Run this shell command: Get-Content -Raw src/price. | works: his project. Vein's running log of this work, kept so that it survives compaction. From the session before this one, which may be unrelated: - task: Use the Read tool on src/price.ts, once. Then say O |
 
 ## Install and safety
 

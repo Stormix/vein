@@ -6,7 +6,7 @@
   <circle cx="32" cy="79" r="5" fill="#df1f3a" stroke="#df1f3a" stroke-width="2"/>
   <text x="56" y="84" font-size="17" font-weight="500">A chat starts</text>
   <text x="56" y="105" fill="#969090" font-family="'Commit Mono', 'Cascadia Mono', Consolas, Menlo, monospace" font-size="13">SessionStart</text>
-  <text x="396" y="84">The log of this project's last session</text>
+  <text x="396" y="84">How to reach Vein's tools</text>
   <circle cx="32" cy="145" r="5" fill="#df1f3a" stroke="#df1f3a" stroke-width="2"/>
   <text x="56" y="150" font-size="17" font-weight="500">You send a message</text>
   <text x="56" y="171" fill="#969090" font-family="'Commit Mono', 'Cascadia Mono', Consolas, Menlo, monospace" font-size="13">UserPromptSubmit</text>

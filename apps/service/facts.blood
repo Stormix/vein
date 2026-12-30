@@ -57,6 +57,7 @@ fn facts_for(server: Server, brain: Brain, event: vein.protocol.HookEvent, at: A
     server.index.with { mut projects =>
         for i in 0..projects.views.len() {
             if projects.views[i].root != at.root { continue }
+            facts.root = at.root.clone()
             if projects.views[i].graph is .Some(g) {
                 if outlined is .Some(path) { known_outline(g, at, path, mut facts) }
                 graph_facts(g, event, at, prompt, changed, led, mut facts)
@@ -66,7 +67,7 @@ fn facts_for(server: Server, brain: Brain, event: vein.protocol.HookEvent, at: A
             break
         }
     }
-    if listed is .Some(l) { facts.ranking = ranking_of(l, scores) }
+    if listed is .Some(l) { facts.file_order = order_of(l, scores) }
     if outlined is .Some(path) {
         if facts.outline.is_empty() { fresh_outline(brain.outlines, path, mut facts) }
         if event.tool is .Some(tool) {
@@ -91,29 +92,23 @@ fn facts_for(server: Server, brain: Brain, event: vein.protocol.HookEvent, at: A
 struct Listed {
     search: vein.hooks.HandSearch
     paths: Vec<str>
-    /// What was searched, relative to the project.
-    within: str
 }
 
 fn listed_files(event: vein.protocol.HookEvent, at: Around) -> Option<Listed> {
     let .Some(tool) = event.tool else { return .None }
     let .Some(search) = vein.hooks.hand_search(event.cwd, tool) else { return .None }
-    let within = ""
-    if vein.lsp.path_key(search.path) != vein.lsp.path_key(at.root) {
-        let .Some(path) = relative(at.root, search.folder, search.path) else { return .None }
-        within = path
-    }
     let paths: Vec<str> = []
     for f in search.files {
         let .Some(path) = relative(at.root, search.folder, f.name) else { return .None }
         paths.push(path)
     }
-    .Some(Listed { search, paths, within })
+    .Some(Listed { search, paths })
 }
 
-/// The order Vein's own search would give these files, unless the graph knows none of them.
-fn ranking_of(listed: Listed, scores: Vec<vein.graph.RankedFile>) -> Option<vein.hooks.Ranking> {
-    if scores.is_empty() { return .None }
+/// The order Vein's own search would give these files, as the search printed them; none when the
+/// graph knows none of them.
+fn order_of(listed: Listed, scores: Vec<vein.graph.RankedFile>) -> Vec<str> {
+    if scores.is_empty() { return [] }
     let printed: Map<str, str> = Map.new()
     let hits: Vec<vein.tools.FileHits> = []
     for i in 0..listed.paths.len() {
@@ -123,7 +118,7 @@ fn ranking_of(listed: Listed, scores: Vec<vein.graph.RankedFile>) -> Option<vein
     }
     let files: Vec<str> = []
     for h in vein.tools.order_hits(move hits, scores) { files.push(printed.lookup(h.file) ?? "") }
-    .Some(vein.hooks.Ranking { files, path: listed.within.clone() })
+    files
 }
 
 /// Everything that needs the graph.

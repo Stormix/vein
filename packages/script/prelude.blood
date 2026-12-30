@@ -1,0 +1,116 @@
+namespace vein.script
+
+/// Runs in the engine before a script. It gets `call(name, json)`, which asks the parent, `write(text)`
+/// and the names of the tools that answer in text; a name with `!` in front only says why it is not
+/// there. It returns the function that prints a script's result.
+///
+/// The helpers that read code answer in JSON, and a script gets the values. What is printed goes out
+/// in parts, each after a mark and a line about it, so that `rendered` can share the room between them.
+const PRELUDE: str = r#"((call, write, names) => {
+  const MARK = '\x1e';
+  // More of one part than ever fits; the rest would only push out later parts.
+  const PART_KEEP = 40000;
+  const isObject = v => v !== null && typeof v === 'object';
+  const whole = Number.isInteger;
+  const isHit = v => isObject(v) && typeof v.file === 'string' && whole(v.line) && typeof v.text === 'string';
+  const isLines = v => isObject(v) && typeof v.file === 'string' && whole(v.from) && typeof v.text === 'string';
+  const isSymbol = v => isObject(v) && typeof v.name === 'string' && typeof v.file === 'string' && whole(v.from) && whole(v.to);
+  const isRow = v => isHit(v) || (isSymbol(v) && !isLines(v));
+  const isLong = v => typeof v === 'string' && v.length > 500;
+  const clip = (text, size) => text.length > size ? text.slice(0, size) + '…' : text;
+
+  const emit = (about, text) => {
+    const cut = text.length > PART_KEEP;
+    write(MARK + JSON.stringify({ ...about, size: text.length }) + '\n' + (cut ? text.slice(0, PART_KEEP) : text).replaceAll(MARK, ' '));
+  };
+  const row = v => isHit(v)
+    ? `${v.file}:${v.line}: ${clip(v.text.trim(), 300)}${v.confirmed === false ? ' (guess, by name)' : ''}`
+    : `${v.file}:${v.from}-${v.to} ${v.kind ?? ''} ${v.name}`;
+  const plain = v => typeof v === 'string' ? v : v instanceof Error ? String(v) : isRow(v) ? row(v) : (JSON.stringify(v, null, 1) ?? String(v));
+  const structured = v => isLines(v) || isLong(v) || (Array.isArray(v) && v.some(x => isObject(x) || isLong(x)));
+
+  const show = v => {
+    if (v instanceof Promise) return emit({ kind: 'text' }, '[a promise: write await before the call]');
+    if (isLines(v)) {
+      const within = isSymbol(v.symbol) ? ` in ${v.symbol.kind} ${v.symbol.name} (${v.symbol.from}-${v.symbol.to})` : '';
+      const lines = v.text.split('\n').map((line, i) => `${v.from + i}\t${line}`);
+      return emit({ kind: 'lines', file: v.file, from: v.from, total: lines.length }, `${v.file}:${v.from}-${v.to}${within}\n${lines.join('\n')}`);
+    }
+    if (Array.isArray(v)) {
+      if (v.length === 0) return emit({ kind: 'text' }, 'none');
+      if (v.every(isRow)) {
+        emit({ kind: 'list', total: v.length }, v.map(row).join('\n'));
+        if (v.cut) emit({ kind: 'text' }, `[vein: the list stops at its limit; there are ${v.total} in all]`);
+        return;
+      }
+      if (structured(v)) return v.forEach(show);
+    } else if (isObject(v) && !(v instanceof Error) && !isRow(v) && Object.values(v).some(structured)) {
+      for (const [key, value] of Object.entries(v)) {
+        emit({ kind: 'text' }, `${key}:`);
+        show(value);
+      }
+      return;
+    }
+    emit({ kind: 'text' }, plain(v));
+  };
+  const print = (...values) => {
+    if (values.some(v => structured(v) || v instanceof Promise || Array.isArray(v))) values.forEach(show);
+    else if (values.length === 1) show(values[0]);
+    else emit({ kind: 'text' }, values.map(plain).join(' '));
+  };
+
+  const lineOf = () => /\(script:(\d+)/.exec(new Error().stack ?? '')?.[1] ?? /script:(\d+)/.exec(new Error().stack ?? '')?.[1];
+  const ask = async (name, given, line) => {
+    const json = JSON.stringify(given === undefined ? {} : given) ?? '{}';
+    try {
+      return await call(name, json);
+    } catch (e) {
+      const failure = new Error(`vein.${name}(${clip(json, 200)})${line ? ` at line ${line}` : ''}: ${e.message}`);
+      failure.stack = '';
+      throw failure;
+    }
+  };
+  const list = async (name, given, line) => {
+    const { items, total, note } = JSON.parse(await ask(name, given, line));
+    if (note) emit({ kind: 'text' }, `[vein: line ${line}: ${note}]`);
+    Object.defineProperties(items, { total: { value: total }, cut: { value: total > items.length } });
+    return items;
+  };
+  const value = async (name, given, line) => JSON.parse(await ask(name, given, line));
+
+  // A regular expression says its flags itself.
+  const pattern = a => typeof a === 'string' ? { pattern: a }
+    : a instanceof RegExp ? { pattern: a.source, regex: true, ignore_case: a.ignoreCase }
+    : a?.pattern instanceof RegExp ? { ...a, pattern: a.pattern.source, regex: true, ignore_case: a.ignore_case ?? a.pattern.ignoreCase } : a;
+  const file = a => typeof a === 'string' ? { file: a } : isRow(a) || isLines(a) ? { file: a.file } : a;
+  const range = (a, from, to) => typeof a === 'string' ? { file: a, from, to }
+    : isHit(a) ? { file: a.file, from: a.line, to: a.line }
+    : isSymbol(a) || isLines(a) ? { file: a.file, from: a.from, to: a.to } : a;
+  const around = (a, radius) => isObject(a) ? { file: a.file, line: a.line ?? a.from, radius: radius ?? a.radius } : { file: a };
+  const named = a => typeof a === 'string' ? { name: a } : isLines(a) && isSymbol(a.symbol) ? named(a.symbol)
+    : isSymbol(a) ? { name: a.name, file: a.file } : a ?? {};
+
+  const vein = {
+    search: a => list('search', pattern(a), lineOf()),
+    read: (a, from, to) => value('read', range(a, from, to), lineOf()),
+    read_around: (hit, radius) => value('read_around', around(hit, radius), lineOf()),
+    find: a => list('find', named(a), lineOf()),
+    outline: a => list('outline', file(a), lineOf()),
+    callers: a => list('callers', named(a), lineOf()),
+  };
+  for (const name of names.split(',').filter(n => n)) {
+    if (name.startsWith('!')) {
+      const missing = name.slice(1);
+      vein[missing] = () => {
+        const failure = new Error(`vein.${missing} at line ${lineOf()}: scripts only read; call ${missing} itself, outside a script`);
+        failure.stack = '';
+        throw failure;
+      };
+    } else if (!vein[name]) vein[name] = a => ask(name, a, lineOf());
+  }
+  globalThis.vein = Object.freeze(vein);
+  for (const name of ['search', 'read', 'read_around', 'find', 'outline', 'callers', 'look']) if (vein[name]) globalThis[name] = vein[name];
+  globalThis.print = print;
+  globalThis.console = Object.freeze({ log: print, info: print, warn: print, error: print });
+  return show;
+})"#

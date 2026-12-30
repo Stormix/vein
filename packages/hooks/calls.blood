@@ -4,6 +4,7 @@ namespace vein.hooks
 const OWN_TOOLS: str = "mcp__vein__"
 
 /// One argument of a call to one of Vein's tools, with its value as JSON.
+@derive(Eq, Show)
 struct Arg {
     name: str
     value: str
@@ -11,18 +12,34 @@ struct Arg {
 
 fn Arg.text(name: str, value: str) -> Arg { Arg { name: name.clone(), value: std.json.encode(value) } }
 
+fn Arg.list(name: str, values: Vec<str>) -> Arg { Arg { name: name.clone(), value: std.json.encode(values) } }
+
+fn Arg.number(name: str, value: u64) -> Arg { Arg { name: name.clone(), value: "$value" } }
+
 fn Arg.on(name: str) -> Arg { Arg { name: name.clone(), value: "true" } }
 
 /// A call to one of Vein's tools in the form the agent has to write it. Codex calls a tool from
 /// a script and is not shown its arguments beforehand, so there the names matter.
 fn own_call(agent: vein.protocol.Agent, tool: str, args: Vec<Arg>) -> str {
+    if agent == .Codex { return "tools.$OWN_TOOLS$tool(${object(agent, args)})" }
     let given: Vec<str> = []
-    for a in args { given.push(match agent { .Claude => "${a.name}=${a.value}", .Codex => "${a.name}: ${a.value}" }) }
-    let list = std.text.join(given, ", ")
-    match agent {
-        .Claude => "$OWN_TOOLS$tool($list)",
-        .Codex => "tools.$OWN_TOOLS$tool({$list})",
-    }
+    for a in args { given.push("${a.name}=${a.value}") }
+    "$OWN_TOOLS$tool(${std.text.join(given, ", ")})"
+}
+
+/// The arguments as one value: JSON for Claude, and the shorter script form for Codex.
+fn object(agent: vein.protocol.Agent, args: Vec<Arg>) -> str {
+    let given: Vec<str> = []
+    for a in args { given.push(match agent { .Claude => "${std.json.encode(a.name)}: ${a.value}", .Codex => "${a.name}: ${a.value}" }) }
+    let out = "{"
+    out.push(std.text.join(given, ", "))
+    out.push("}")
+    out
+}
+
+/// A call to `look` with its steps already written.
+fn look_call(agent: vein.protocol.Agent, steps: Vec<str>) -> str {
+    own_call(agent, "look", [Arg { name: "steps", value: "[${std.text.join(steps, ", ")}]" }])
 }
 
 /// A tool mentioned in passing: its name is enough for Claude, which has its arguments at hand.
@@ -36,6 +53,12 @@ fn tools_note(agent: vein.protocol.Agent) -> str {
     let callers = own_tool(agent, "callers", [Arg.text("name", "x")])
     let outline = own_tool(agent, "outline", [Arg.text("file", "src/a.ts")])
     let search = own_tool(agent, "search", [Arg.text("pattern", "x|y"), Arg.on("regex")])
+    let steps: Vec<str> = [
+        object(agent, [Arg.text("search", "x|y"), Arg.on("regex")]),
+        object(agent, [Arg.text("read", "src/a.ts"), Arg.number("from", 1), Arg.number("to", 80)]),
+    ]
+    let look = look_call(agent, steps)
+    let script = own_call(agent, "explore_code", [Arg.text("script", "const hits = await vein.search({pattern: 'x'}); for (const hit of hits.slice(0, 5)) print(await vein.read_around(hit, 10));")])
     let uses = match agent { .Claude => "$callers and ${OWN_TOOLS}references list", .Codex => "$callers lists" }
-    "[vein] Use Vein's tools before shell search and whole-file reads; they answer from the code graph and return less. $find finds a definition by name. $uses where it is used. $outline lists a file's definitions with their lines. $search finds text, most relevant files first."
+    "[vein] Use Vein's tools before shell search and whole-file reads; they answer from the code graph and return less. $find finds a definition by name. $uses where it is used. $outline lists a file's definitions with their lines. $search finds text, most relevant files first. For several of these at once, and for context lines, line ranges, whole definitions, file names, folders, Git history and changes, make one call instead of a shell line of rg, sed, cat, ls and git: $look. When a step needs what another found, make one script: $script."
 }

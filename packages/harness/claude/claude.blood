@@ -53,21 +53,25 @@ fn read_input(mut t: vein.protocol.ToolCall, cwd: str) fails { std.json.Bad } {
     }
 }
 
-/// Only a search that prints its matching lines, and no others.
+/// Only a search that prints its matching lines or the names of their files.
 fn text_search(input: str) -> Option<vein.protocol.TextSearch> fails { std.json.Bad } {
     let fields = std.json.Cursor.new(input)
     let out = vein.protocol.TextSearch { pattern: "", ignore_case: false, path: "" }
-    let content = false
+    // Without a mode it lists the files.
+    let mode = "files_with_matches"
     loop {
         let .Some(f) = fields.next_field()? else { break }
         let key = f.key_str()?
         if key == "pattern" { out.pattern = f.value.as_str()? }
         else if key == "path" { out.path = f.value.as_str()? }
-        else if key == "output_mode" { content = f.value.as_str()? == "content" }
+        else if key == "glob" { out.glob = f.value.as_str()? }
+        else if key == "type" { out.file_type = f.value.as_str()? }
+        else if key == "output_mode" { mode = f.value.as_str()? }
         else if key == "-i" { out.ignore_case = std.json.Cursor.new(input).bool_or("-i", false)? }
         else if !(key == "-n" || key == "head_limit") { return .None }
     }
-    if content { .Some(out) } else { .None }
+    out.names_only = mode == "files_with_matches"
+    if out.names_only || mode == "content" { .Some(out) } else { .None }
 }
 
 fn narrowed(input: str, cwd: str) -> bool fails { std.json.Bad } {

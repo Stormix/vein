@@ -87,7 +87,7 @@ fn hook(server: Server, brain: Brain, event: vein.protocol.HookEvent) -> vein.pr
         facts.log = brain.store.with { mut store =>
             // This conversation's log is given back here, so everything before it has to be in it.
             if event.source == .Some(.Compact) { write_log(mut store, brain) }
-            let added: Option<Option<str>> = try vein.memory.at_start(mut store, root, event, now_ms)
+            let added: Option<Option<str>> = try vein.memory.at_start(mut store, event)
             added ?? .None
         }
     }

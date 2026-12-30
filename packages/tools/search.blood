@@ -63,7 +63,7 @@ const GIT_PINNED: str = "core.fsmonitor=false core.quotepath=false core.pager=ca
 /// git's "no match". Git's own commands cannot be replaced by the user's aliases.
 fn git(gate: Gate, root: str, args: Vec<str>, until: Until) -> str needs { std.sys.Process, std.sys.Clock } fails { Failure } {
     let cmd = std.sys.command("git")
-    for a in ["-C", root.clone(), "--no-pager", "--literal-pathspecs"] { std.sys.arg(mut cmd, a) }
+    for a in ["-C", root.clone(), "--no-pager"] { std.sys.arg(mut cmd, a) }
     for setting in GIT_PINNED.split(" ") {
         std.sys.arg(mut cmd, "-c")
         std.sys.arg(mut cmd, setting)
@@ -111,25 +111,122 @@ fn git(gate: Gate, root: str, args: Vec<str>, until: Until) -> str needs { std.s
     "$text${ended.stdout}"
 }
 
-struct Query {
-    pattern: str
-    path: str
+/// Paths a braced glob may stand for.
+const SPELLINGS_MAX: u64 = 50
+
+/// The places a search names in `path` and `paths`.
+fn said_places(arguments: str) -> Vec<str> {
+    let out = list_arg(arguments, "paths")
+    let path = text_arg(arguments, "path")
+    if !path.is_empty() { out.push(path) }
+    out
+}
+
+struct Places {
+    specs: Vec<str>
+    missing: Vec<str>
+}
+
+/// The files, folders and globs of a search as git's pathspecs. `*` in a glob also crosses folders,
+/// unless the glob has a `**`, and then it means what it does in a `.gitignore`.
+fn places_of(root: str, said: Vec<str>) -> Places needs { std.sys.Fs } fails { BadInput } {
+    let wanted: Vec<str> = []
+    let left_out: Vec<str> = []
+    let missing: Vec<str> = []
+    for entry in said {
+        for one in spellings(entry) {
+            let excluded = one.starts_with("!") || one.starts_with(":!") || one.starts_with(":^")
+            let text = if !excluded { one.clone() } else { one[(if one.starts_with("!") { 1 } else { 2 })..one.len()].clone() }
+            text = text.replace("\\", "/")
+            if text.is_empty() || text.starts_with(":") { fail BadInput { why: "$entry is not a file, a folder or a glob; write '*.rs', or '!folder' to leave one out" } }
+            let glob = text.contains("*") || text.contains("?")
+            let real = ""
+            if !glob {
+                real = project_path(root, text)?
+                if !(std.sys.Fs.exists(std.path.join(root, real)) ?? false) {
+                    // A name may hold a `[`, so that is a glob only when nothing has the name.
+                    if !text.contains("[") {
+                        if !excluded { missing.push(one.clone()) }
+                        continue
+                    }
+                    glob = true
+                }
+            }
+            if glob { real = project_glob(root, text)? }
+            let magic = if !glob { "literal" } else if real.contains("**") { "glob" } else { "" }
+            if excluded { left_out.push(":(exclude${if magic.is_empty() { "" } else { ",$magic" }})$real") } else { wanted.push(":($magic)$real") }
+        }
+    }
+    if wanted.is_empty() {
+        if !missing.is_empty() { fail BadInput { why: "there is no ${std.text.join(missing, " or ")} in the project" } }
+        wanted.push(".")
+    }
+    for spec in left_out { wanted.push(spec.clone()) }
+    Places { specs: wanted, missing }
+}
+
+/// A glob relative to the project. It may name the project's own folder, and no other outside it.
+fn project_glob(root: str, text: str) -> str fails { BadInput } {
+    let base = "${vein.lsp.slashed(root)}/"
+    let out = text.clone()
+    if out.len() > base.len() && out.is_char_boundary(base.len()) && vein.lsp.path_key(out[0..base.len()].clone()) == vein.lsp.path_key(base) {
+        out = out[base.len()..out.len()].clone()
+    }
+    while out.starts_with("./") { out = out[2..out.len()].clone() }
+    if vein.lsp.is_absolute(out) || out.split("/").contains("..") { fail BadInput { why: "$text is outside the project" } }
+    out
+}
+
+/// `*.{ts,tsx}` as `*.ts` and `*.tsx`, which git does not do itself.
+fn spellings(glob: str) -> Vec<str> {
+    let out: Vec<str> = [glob.clone()]
+    loop {
+        let next: Vec<str> = []
+        let split = false
+        for g in out {
+            let opens: Option<u64> = try g.find("{")
+            let closes: Option<u64> = if opens is .Some(at) { try g.find_from("}", at) } else { .None }
+            let inner = if closes is .Some(end) { g[(opens ?? 0) + 1..end].clone() } else { "" }
+            if inner.contains(",") && !inner.contains("{") {
+                split = true
+                for choice in inner.split(",") { next.push("${g[0..opens ?? 0]}$choice${g[(closes ?? 0) + 1..g.len()]}") }
+            } else {
+                next.push(g.clone())
+            }
+        }
+        if !split || next.len() > SPELLINGS_MAX { return out }
+        out = next
+    }
+}
+
+fn search(host: Host, root: str, arguments: str, ranked: Vec<vein.graph.RankedFile>, wanted: u64, until: Until) -> str needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Failure, BadInput } {
+    let places = places_of(root, said_places(arguments))?
+    let pattern = text_arg(arguments, "pattern")
+    if pattern.contains("\0") { fail Failure { why: "the pattern cannot hold a NUL byte" } }
+    let args: Vec<str> = ["grep", "-n", "-z", "-I", "--untracked", "--no-color", "--max-count=${MATCHES_PER_FILE}"]
+    for a in pattern_args(pattern, Reading.of(arguments))? { args.push(a.clone()) }
+    args.push("--")
+    for place in places.specs { args.push(place.clone()) }
+    let output = git(host.gate, root, args, until)?
+    let hits = checked_hits(root, order_hits(parse_hits(output), ranked), wanted)
+    let text = render_hits(hits_by_use(small_model(host), pattern, hits))
+    if places.missing.is_empty() { text } else { "[vein: there is no ${std.text.join(places.missing, " or ")} in the project]\n$text" }
+}
+
+/// How a pattern is to be read.
+@derive(Copy)
+struct Reading {
     regex: bool
     ignore_case: bool
 }
 
-fn search(host: Host, root: str, query: Query, ranked: Vec<vein.graph.RankedFile>, wanted: u64, until: Until) -> str needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Failure } {
-    if query.pattern.contains("\0") { fail Failure { why: "the pattern cannot hold a NUL byte" } }
-    let args: Vec<str> = ["grep", "-n", "-z", "-I", "--untracked", "--no-color", "--max-count=${MATCHES_PER_FILE}"]
-    args.push(if query.regex { "-E" } else { "-F" })
-    if query.ignore_case { args.push("-i") }
-    args.push("-e")
-    args.push(query.pattern.clone())
-    args.push("--")
-    args.push(query.path.clone())
-    let output = git(host.gate, root, args, until)?
-    let hits = checked_hits(root, order_hits(parse_hits(output), ranked), wanted)
-    render_hits(hits_by_use(small_model(host), query.pattern, hits))
+fn Reading.of(arguments: str) -> Reading { Reading { regex: flag_arg(arguments, "regex"), ignore_case: flag_arg(arguments, "ignore_case") } }
+
+/// How git is told what to look for.
+fn pattern_args(pattern: str, reading: Reading) -> Vec<str> fails { Failure } {
+    if !reading.regex { return if reading.ignore_case { ["-F", "-i", "-e", pattern.clone()] } else { ["-F", "-e", pattern.clone()] } }
+    let .Some(e) = vein.output.for_git(pattern) else { fail Failure { why: "the pattern has a group that git cannot match, such as a look ahead; use `and` or `not` in look or explore_code instead" } }
+    if reading.ignore_case || e.ignore_case { ["-E", "-i", "-e", e.text] } else { ["-E", "-e", e.text] }
 }
 
 /// Drops files that a junction or link took out of the project, which git follows. Only as many
@@ -170,7 +267,7 @@ fn folder_stays(root: str, mut known: Map<str, bool>, folder: str) -> bool needs
 }
 
 fn list_folder(gate: Gate, root: str, path: str, until: Until) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Failure } {
-    let output = git(gate, root, ["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", path.clone()], until)?
+    let output = git(gate, root, ["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", ":(literal)$path"], until)?
     let prefix = if path == "." { "" } else { "$path/" }
     let folders: Set<str> = Set.new()
     let files: Vec<str> = []

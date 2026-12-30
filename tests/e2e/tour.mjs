@@ -244,7 +244,7 @@ const SECTIONS = [
     ["detect", "Detects how to test"], ["run_check", "Runs the project's tests"], ["script", "One script instead of many calls"]]],
   ["Finishing and long chats", [
     ["goal", "Goal skill found and read"], ["review", "Review skill found and read"], ["remember", "Remember a note"], ["recall_other", "Recall the other agent's note"],
-    ["log", "Running log comes back after compaction"], ["log_other", "Running log carries over to the other agent"]]],
+    ["log", "Running log comes back after compaction"]]],
   ["Install and safety", [
     ["stopped", "Service stopped mid-session, the agent carries on"], ["stats", "`vein stats` shows what was saved"], ["uninstall", "Uninstall leaves the home byte-identical"]]],
 ];
@@ -401,7 +401,7 @@ rowsOf.checks = async (agent, repo, session) => {
   await toolRow("quality", "dead_code", {}, /neverCalled/);
   await toolRow("detect", "detect_checks", {}, /npm|node --test/);
   await toolRow("run_check", "run_check", { kind: "test" }, /pass/i);
-  await toolRow("script", "run_script", { script: 'const where = await vein.find_symbol({ name: "applyDiscount" });\nconst uses = await vein.search({ pattern: "applyDiscount" });\nreturn "SCRIPT-DONE " + where.split("\\n").length + " " + uses.split("\\n").length + "\\n" + where;' }, /SCRIPT-DONE \d+ \d+(\s|\\n)+src\/price\.ts/);
+  await toolRow("script", "explore_code", { script: 'const where = await vein.find_symbol({ name: "applyDiscount" });\nconst uses = await vein.search({ pattern: "applyDiscount" });\nreturn "SCRIPT-DONE " + where.split("\\n").length + " " + uses.length + "\\n" + where;' }, /SCRIPT-DONE \d+ \d+(\s|\\n)+src\/price\.ts/);
 
 };
 
@@ -441,8 +441,6 @@ async function handover(agent, owner, session) {
   const note = got.find((text) => listed.test(text));
   const problem = got.find((text) => /not available in this build/.test(text));
   set(agent, "recall_other", Boolean(note), note ? around(note, listed) : problem ? around(problem, /not available in this build/) : `the note ${owner} saved never arrived`);
-  const log = got.find((text) => /running log of this work/.test(text));
-  set(agent, "log_other", Boolean(log), log ? around(log, /running log of this work/) : `${owner}'s log never arrived`);
 }
 
 // ---- The run.

@@ -1,0 +1,724 @@
+namespace vein.tools
+
+const HEADING_BYTES: u64 = 160
+/// The least room for what a step found.
+const PART_MIN_CHARS: u64 = 300
+/// Matches taken from one file. That many never fit in one answer, so this only keeps a search for
+/// next to nothing in a huge file from filling the memory.
+const FILE_MATCHES_MAX: u64 = 20000
+const COMMITS: u64 = 10
+/// Commits looked through when `and` or `not` picks among them.
+const COMMITS_SEARCHED: u64 = 1000
+const COUNTED_FILES_MAX: u64 = 500
+
+const KINDS: str = "search|symbol|callers|outline|read|files|list|log|changes"
+
+fn goes_with(kind: str) -> str {
+    if kind == "search" { "paths,regex,ignore_case,and,not,before,after,context,whole,show,lines,from,to,limit,skip,width" }
+    else if kind == "symbol" { "file,whole,and,not,width,skip" }
+    else if kind == "callers" { "file,and,not,skip" }
+    else if kind == "outline" || kind == "list" { "and,not,skip" }
+    else if kind == "read" { "lines,from,to,width" }
+    else if kind == "files" { "paths,regex,ignore_case,and,not,show,limit,skip" }
+    else if kind == "log" { "text,paths,and,not,limit,skip" }
+    else { "paths,whole,and,not,width,skip" }
+}
+
+@derive(Eq, Show)
+struct Step {
+    kind: str
+    subject: str
+    raw: str
+}
+
+/// Something a step found: a line of its own, or lines `first` and on of `file` under a header.
+@derive(Eq, Show)
+struct Unit {
+    rows: Vec<str>
+    /// How many matches are in it.
+    count: u64
+    file: str
+    first: u64
+}
+
+/// Lines `from` to `to` of a file, with the matches among them.
+@derive(Copy)
+struct Span {
+    from: u64
+    to: u64
+    count: u64
+}
+
+/// A finished step.
+struct Section {
+    step: Step
+    /// Said before what was found.
+    note: str
+    units: Vec<Unit>
+    /// What there is to show, with what `units` leaves out. `more` when that is not all there is.
+    total: u64
+    more: bool
+    noun: str
+    /// For `read`: what was asked, to name what is left.
+    ranges: Vec<Span>
+}
+
+fn Section.of(step: Step, noun: str) -> Section {
+    Section { step: step.clone(), note: "", units: [], total: 0, more: false, noun: noun.clone(), ranges: [] }
+}
+
+fn one_row(row: str) -> Unit { Unit { rows: [row.clone()], count: 1, file: "", first: 0 } }
+
+/// Runs the steps in order. One that fails says so under its heading and does not stop the others.
+fn look(host: Host, store: std.sync.Mutex<vein.store.Store>, servers: std.sync.Mutex<vein.lsp.Pool>, ctx: Context, arguments: str, wanted: u64, until: Until) -> str needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, vein.grammars.TreeSitter } fails { BadInput } {
+    let steps: Vec<Step> = []
+    for raw in entries_arg(arguments, "steps") { steps.push(step_of(raw, steps.len() + 1)?) }
+    let ranked: Vec<vein.graph.RankedFile> = []
+    if ctx.graph is .Some(g) { ranked = vein.graph.ranked(g, vein.graph.Boost.none(), vein.graph.file_count(g)) }
+    let sections: Vec<Section> = []
+    for s in steps {
+        if halted(host.gate, until.call) { break }
+        let mine = within(until, std.sys.Clock.now())
+        let done = try {
+            if s.kind == "search" { find_lines(host, ctx.root, s, ranked, wanted, mine)? }
+            else if s.kind == "read" { read_lines(ctx.root, s, wanted)? }
+            else if s.kind == "files" { find_files(host, ctx.root, s, mine)? }
+            else if s.kind == "list" { rows_of(host, s, folder_rows(host, ctx.root, s, mine)?, "entries", mine)? }
+            else if s.kind == "log" { commits(host, ctx.root, s, mine)? }
+            else if s.kind == "changes" { changes(host, ctx.root, s, mine)? }
+            else if s.kind == "symbol" && flag_arg(s.raw, "whole") { whole_symbol(ctx, s)? }
+            else { rows_of(host, s, tool_rows(host, store, servers, ctx, s, wanted, mine)?, "lines", mine)? }
+        } catch {
+            Failure { why } => failed_step(s, why)
+            BadInput { why } => failed_step(s, why)
+        }
+        sections.push(done)
+    }
+    in_parts(sections, wanted)
+}
+
+fn failed_step(s: Step, why: str) -> Section {
+    let out = Section.of(s, "")
+    out.note = "failed: $why"
+    out
+}
+
+fn step_of(raw: str, number: u64) -> Step fails { BadInput } {
+    let kind = ""
+    for name in KINDS.split("|") {
+        if !has_arg(raw, name) { continue }
+        if !kind.is_empty() { fail BadInput { why: "step $number asks for both $kind and $name; make them two steps" } }
+        kind = name.clone()
+    }
+    if kind.is_empty() { fail BadInput { why: "step $number needs one of ${KINDS.replace("|", ", ")}" } }
+    let allowed = goes_with(kind).split(",")
+    for p in step_params() {
+        if p.name != kind && has_arg(raw, p.name) && !allowed.contains(p.name) { fail BadInput { why: "step $number: ${p.name} does not go with $kind, which takes ${goes_with(kind).replace(",", ", ")}" } }
+    }
+    let subject = text_arg(raw, kind)
+    if subject.is_empty() { fail BadInput { why: "step $number: $kind is empty" } }
+    if subject.contains("\0") { fail BadInput { why: "step $number: $kind cannot hold a NUL byte" } }
+    Step { kind, subject, raw: raw.clone() }
+}
+
+/// The step with some inputs left out and others added, to ask for the rest with.
+fn asked_again(raw: str, without: Vec<str>, more: str) -> str {
+    let parts: Vec<str> = []
+    for p in step_params() {
+        if without.contains(p.name) { continue }
+        let found: Option<Option<std.json.Cursor>> = try std.json.Cursor.new(raw).opt_field(p.name)
+        if found is .Some(field) {
+            if field is .Some(value) {
+                let text: Option<str> = try vein.harness.raw_text(value)
+                if text is .Some(t) { parts.push("${std.json.encode(p.name)}: ${t.trim()}") }
+            }
+        }
+    }
+    parts.push(more.clone())
+    let out = "{"
+    out.push(std.text.join(parts, ", "))
+    out.push("}")
+    out
+}
+
+fn heading(s: Step) -> str {
+    let out = "## ${s.kind} ${s.subject.replace("\n", " ")}"
+    let paths = list_arg(s.raw, "paths")
+    if !paths.is_empty() { out.push(" in ${std.text.join(paths, ", ")}") }
+    if has_arg(s.raw, "lines") { out.push(" ${text_arg(s.raw, "lines")}") }
+    if has_arg(s.raw, "from") || has_arg(s.raw, "to") {
+        out.push(" ${std.num.max(number_arg(s.raw, "from"), 1)}-")
+        if has_arg(s.raw, "to") { out.push("${number_arg(s.raw, "to")}") }
+    }
+    if out.len() <= HEADING_BYTES { return out }
+    "${out[0..out.floor_char_boundary(HEADING_BYTES)]}…"
+}
+
+/// At most `width` bytes of a line, and a sign that there was more.
+fn narrowed(text: str, width: u64) -> str {
+    if text.len() <= width { return text.clone() }
+    "${text[0..text.floor_char_boundary(width)]}…"
+}
+
+fn width_of(s: Step, usual: u64) -> u64 { if has_arg(s.raw, "width") { number_arg(s.raw, "width") } else { usual } }
+
+/// `lines`, or `from` and `to`; none when neither was given.
+fn asked_lines(s: Step) -> Vec<Span> fails { BadInput } {
+    let out: Vec<Span> = []
+    if has_arg(s.raw, "from") || has_arg(s.raw, "to") {
+        if has_arg(s.raw, "lines") { fail BadInput { why: "give either lines, or from and to" } }
+        out.push(Span { from: std.num.max(number_arg(s.raw, "from"), 1), to: if has_arg(s.raw, "to") { number_arg(s.raw, "to") } else { std.u64.MAX }, count: 0 })
+    }
+    for part in text_arg(s.raw, "lines").replace(";", ",").split(",") {
+        let p = part.trim()
+        if p.is_empty() { continue }
+        let ends = p.split("-")
+        let from: Option<u64> = try std.num.parse_u64(ends[0].trim())
+        let last = ends[ends.len() - 1].trim()
+        let to: Option<u64> = if last.is_empty() { .Some(std.u64.MAX) } else { try std.num.parse_u64(last) }
+        if ends.len() > 2 || from.is_none() || to.is_none() { fail BadInput { why: "$p is not a range of lines; write 40-80 or 40-80,120-140" } }
+        out.push(Span { from: std.num.max(from ?? 1, 1), to: to ?? 1, count: 0 })
+    }
+    for r in out {
+        if r.from > r.to { fail BadInput { why: "the range that starts at ${r.from} ends before it" } }
+    }
+    out
+}
+
+fn file_lines(root: str, given: str) -> Vec<str> needs { std.sys.Fs } fails { Failure, BadInput } {
+    let file = project_path(root, given)?
+    let entry: Option<std.sys.Stat> = try std.sys.Fs.stat(std.path.join(root, file))
+    let .Some(st) = entry else { fail Failure { why: "there is no $given in the project" } }
+    if st.kind is .Dir { fail Failure { why: "$given is a folder; use list" } }
+    let text = try { std.sys.Fs.read_text(std.path.join(root, file))? } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => fail Failure { why: "$given cannot be read as text" }
+    }
+    text.lines()
+}
+
+/// Lines of a file, each after its number.
+fn read_lines(root: str, s: Step, wanted: u64) -> Section needs { std.sys.Fs } fails { Failure, BadInput } {
+    let lines = file_lines(root, s.subject)?
+    let out = Section.of(s, "lines")
+    let width = width_of(s, std.u64.MAX)
+    if lines.is_empty() {
+        out.note = "the file is empty"
+        return out
+    }
+    let ranges = asked_lines(s)?
+    if ranges.is_empty() { ranges.push(Span { from: 1, to: lines.len(), count: 0 }) }
+    let size: u64 = 0
+    for r in ranges {
+        if r.from > lines.len() {
+            out.note = "the file has ${lines.len()} lines"
+            continue
+        }
+        let to = std.num.min(r.to, lines.len())
+        out.ranges.push(Span { from: r.from, to, count: 0 })
+        out.total += to - r.from + 1
+        for n in r.from..to + 1 {
+            if size > wanted { break }
+            let row = "$n\t${narrowed(lines[n - 1], width)}"
+            size += row.len()
+            out.units.push(Unit { rows: [row], count: 1, file: "", first: n })
+        }
+    }
+    out
+}
+
+/// What is left of `ranges` after their first `shown` lines.
+fn lines_left(ranges: Vec<Span>, shown: u64) -> str {
+    let out: Vec<str> = []
+    let skip = shown
+    for r in ranges {
+        let size = r.to - r.from + 1
+        if skip >= size {
+            skip -= size
+            continue
+        }
+        out.push("${r.from + skip}-${r.to}")
+        skip = 0
+    }
+    std.text.join(out, ",")
+}
+
+struct Match {
+    line: u64
+    text: str
+}
+
+struct FileMatches {
+    file: str
+    matches: Vec<Match>
+}
+
+struct Matches {
+    files: Vec<FileMatches>
+    /// Places that were named and are not in the project.
+    missing: Vec<str>
+    /// Files with more matches than are taken from one.
+    more: Vec<str>
+}
+
+/// The matches of a search step after `lines`, `and` and `not`, best files first.
+fn grep(host: Host, root: str, s: Step, ranked: Vec<vein.graph.RankedFile>, wanted: u64, until: Until) -> Matches needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Failure, BadInput } {
+    let places = places_of(root, said_places(s.raw))?
+    let ranges = asked_lines(s)?
+    let args: Vec<str> = ["grep", "-n", "-z", "-I", "--untracked", "--no-color", "--max-count=${FILE_MATCHES_MAX}"]
+    for a in pattern_args(s.subject, Reading.of(s.raw))? { args.push(a.clone()) }
+    args.push("--")
+    for place in places.specs { args.push(place.clone()) }
+    let rows: Vec<str> = []
+    let more: Vec<str> = []
+    let file = ""
+    let count: u64 = 0
+    for row in git(host.gate, root, args, until)?.split("\n") {
+        let parts = row.split("\0")
+        if parts.len() < 3 { continue }
+        count = if parts[0] == file { count + 1 } else { 1 }
+        file = parts[0].clone()
+        if count == FILE_MATCHES_MAX { more.push(file.clone()) }
+        if !ranges.is_empty() {
+            let line: u64 = std.num.parse_u64(parts[1]) ?? 0
+            if (ranges.filter { r => r.from <= line && line <= r.to }).is_empty() { continue }
+        }
+        rows.push(row.replace("\r", "").clone())
+    }
+    let plain: Vec<str> = []
+    for row in rows { plain.push(row.replace("\0", ":")) }
+    let keep = kept(host, plain, s, until)?
+    let found: Map<str, Vec<Match>> = Map.new()
+    let hits: Vec<FileHits> = []
+    for i in 0..rows.len() {
+        if !keep[i] { continue }
+        let parts = rows[i].split("\0")
+        let n = hits.len()
+        if n > 0 && hits[n - 1].file == parts[0] { hits[n - 1].lines.push(parts[2].clone()) } else { hits.push(FileHits { file: parts[0].clone(), lines: [parts[2].clone()] }) }
+        let list = found.remove(parts[0]) ?? []
+        list.push(Match { line: std.num.parse_u64(parts[1]) ?? 1, text: parts[2].clone() })
+        found.insert(parts[0].clone(), list)
+    }
+    let out = Matches { files: [], missing: places.missing, more }
+    for h in checked_hits(root, order_hits(move hits, ranked), wanted) { out.files.push(FileMatches { file: h.file.clone(), matches: found.remove(h.file) ?? [] }) }
+    out
+}
+
+fn find_lines(host: Host, root: str, s: Step, ranked: Vec<vein.graph.RankedFile>, wanted: u64, until: Until) -> Section needs { std.sys.Process, std.sys.Fs, std.sys.Clock, vein.grammars.TreeSitter } fails { Failure, BadInput } {
+    let show = text_arg(s.raw, "show")
+    let out = Section.of(s, if show == "files" || show == "count" { "files" } else { "matches" })
+    let found = grep(host, root, s, ranked, wanted, until)?
+    if !found.missing.is_empty() { out.note = "there is no ${std.text.join(found.missing, " or ")} in the project" }
+    if !found.more.is_empty() { out.note = "only the first $FILE_MATCHES_MAX matches of ${std.text.join(found.more, " and ")} are counted; narrow the search with lines or a longer pattern" }
+    let context = number_arg(s.raw, "context")
+    let before = std.num.max(number_arg(s.raw, "before"), context)
+    let after = std.num.max(number_arg(s.raw, "after"), context)
+    let whole = flag_arg(s.raw, "whole")
+    let width = width_of(s, LINE_BYTES)
+    let skip = number_arg(s.raw, "skip")
+    let left = if has_arg(s.raw, "limit") { number_arg(s.raw, "limit") } else { std.u64.MAX }
+    let size: u64 = 0
+    for h in found.files {
+        if show == "files" || show == "count" {
+            out.total += 1
+            if skip > 0 { skip -= 1 } else if left > 0 {
+                left -= 1
+                out.units.push(one_row(if show == "files" { h.file.clone() } else { "${h.file}: ${h.matches.len()}" }))
+            }
+            continue
+        }
+        out.total += h.matches.len()
+        let mine: Vec<Match> = []
+        for m in h.matches {
+            if skip > 0 { skip -= 1 } else if left > 0 && size <= wanted {
+                left -= 1
+                size += std.num.min(m.text.len(), width) + h.file.len()
+                mine.push(Match { line: m.line, text: m.text.clone() })
+            }
+        }
+        if mine.is_empty() { continue }
+        if whole || before + after > 0 {
+            for u in blocks(root, h.file, mine, before, after, whole, if whole && !has_arg(s.raw, "width") { std.u64.MAX } else { width })? {
+                for row in u.rows { size += row.len() }
+                out.units.push(Unit { rows: u.rows.clone(), count: u.count, file: u.file.clone(), first: u.first })
+            }
+        } else {
+            for m in mine { out.units.push(one_row("${h.file}:${m.line}: ${narrowed(m.text.trim().clone(), width)}")) }
+        }
+    }
+    out.total -= std.num.min(out.total, number_arg(s.raw, "skip"))
+    if found.files.is_empty() && !flag_arg(s.raw, "regex") && s.subject.contains("|") { out.note = "no matches; set regex for | to mean or" }
+    out
+}
+
+/// The definitions the matches are in, or the lines around them. Those that touch are shown as one.
+fn blocks(root: str, file: str, matches: Vec<Match>, before: u64, after: u64, whole: bool, width: u64) -> Vec<Unit> needs { std.sys.Fs, vein.grammars.TreeSitter } fails { Failure, BadInput } {
+    let lines = file_lines(root, file)?
+    let parts: Vec<vein.grammars.Outline> = if whole { outline_in(file, lines) } else { [] }
+    let spans: Vec<Span> = []
+    for m in matches {
+        let at = std.num.min(m.line, lines.len())
+        let span = Span { from: at - std.num.min(before, at - 1), to: std.num.min(at + after, lines.len()), count: 1 }
+        if smallest_around(parts, at) is .Some(p) { span = Span { from: std.num.min(p.first_line, span.from), to: std.num.min(std.num.max(p.last_line, span.to), lines.len()), count: 1 } }
+        let n = spans.len()
+        if n > 0 && span.from <= spans[n - 1].to + 1 && (!whole || span.from <= spans[n - 1].to) {
+            let last = spans[n - 1]
+            spans[n - 1] = Span { from: std.num.min(last.from, span.from), to: std.num.max(last.to, span.to), count: last.count + 1 }
+        } else {
+            spans.push(span)
+        }
+    }
+    let out: Vec<Unit> = []
+    for span in spans { out.push(block(file, lines, span, width)) }
+    out
+}
+
+fn block(file: str, lines: Vec<str>, span: Span, width: u64) -> Unit {
+    let rows: Vec<str> = ["$file:${span.from}-${span.to}"]
+    for n in span.from..span.to + 1 { rows.push("$n\t${narrowed(lines[n - 1], width)}") }
+    Unit { rows, count: span.count, file: file.clone(), first: span.from }
+}
+
+/// Read from the file as it is now, since the graph may be a moment behind.
+fn outline_in(file: str, lines: Vec<str>) -> Vec<vein.grammars.Outline> needs { vein.grammars.TreeSitter } {
+    let .Some(language) = vein.grammars.language_for(file) else { return [] }
+    let found: Option<Vec<vein.grammars.Outline>> = try vein.grammars.outline(language, std.text.join(lines, "\n"))
+    found ?? []
+}
+
+fn smallest_around(parts: Vec<vein.grammars.Outline>, line: u64) -> Option<vein.grammars.Outline> {
+    let best: Option<vein.grammars.Outline> = .None
+    for p in parts {
+        if p.first_line > line || line > p.last_line { continue }
+        let better = if best is .Some(b) { p.last_line - p.first_line < b.last_line - b.first_line } else { true }
+        if better { best = .Some(p.clone()) }
+    }
+    best
+}
+
+/// The definition the graph means, where the file has it now.
+fn nearest_of(parts: Vec<vein.grammars.Outline>, symbol: vein.graph.Symbol) -> Option<vein.grammars.Outline> {
+    let best: Option<vein.grammars.Outline> = .None
+    let nearest = std.u64.MAX
+    for p in parts {
+        let away = if p.first_line > symbol.line { p.first_line - symbol.line } else { symbol.line - p.first_line }
+        if p.name == symbol.name && away < nearest {
+            nearest = away
+            best = .Some(p.clone())
+        }
+    }
+    best
+}
+
+fn whole_symbol(ctx: Context, s: Step) -> Section needs { std.sys.Fs, vein.grammars.TreeSitter } fails { Failure, BadInput } {
+    let .Some(g) = ctx.graph else { fail building() }
+    let given = text_arg(s.raw, "file")
+    let file = if given.is_empty() { "." } else { project_path(ctx.root, given)? }
+    let out = Section.of(s, "definitions")
+    let skip = number_arg(s.raw, "skip")
+    for symbol in definitions(g, s.subject, file)? {
+        if skip > 0 {
+            skip -= 1
+            continue
+        }
+        let lines = file_lines(ctx.root, symbol.file)?
+        let span = Span { from: symbol.line, to: std.num.max(symbol.end_line, symbol.line), count: 1 }
+        if nearest_of(outline_in(symbol.file, lines), symbol) is .Some(p) { span = Span { from: p.first_line, to: p.last_line, count: 1 } }
+        out.total += 1
+        if span.from > lines.len() { continue }
+        out.units.push(block(symbol.file, lines, Span { from: span.from, to: std.num.min(span.to, lines.len()), count: 1 }, width_of(s, std.u64.MAX)))
+    }
+    out
+}
+
+/// The rows of a tool that answers a step by itself.
+fn tool_rows(host: Host, store: std.sync.Mutex<vein.store.Store>, servers: std.sync.Mutex<vein.lsp.Pool>, ctx: Context, s: Step, wanted: u64, until: Until) -> Vec<str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, vein.grammars.TreeSitter } fails { Failure } {
+    let name = if s.kind == "symbol" { "find_symbol" } else { s.kind.clone() }
+    let .Some(tool) = find_tool(name) else { fail Failure { why: "there is no $name" } }
+    let arguments = "{"
+    arguments.push("${std.json.encode(if s.kind == "outline" { "file" } else { "name" })}:${std.json.encode(s.subject)}")
+    if s.kind == "callers" && has_arg(s.raw, "file") { arguments.push(",\"file\":${std.json.encode(text_arg(s.raw, "file"))}") }
+    arguments.push("}")
+    let reply = direct(host, store, servers, ctx, tool.params, name, arguments, wanted, until)
+    if reply.is_error { fail Failure { why: reply.text } }
+    let given = text_arg(s.raw, "file").replace("\\", "/")
+    reply.text.lines().filter { row => s.kind != "symbol" || given.is_empty() || row.starts_with("$given:") }
+}
+
+fn folder_rows(host: Host, root: str, s: Step, until: Until) -> Vec<str> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Failure, BadInput } {
+    let folder = project_path(root, s.subject)?
+    if !(std.sys.Fs.exists(std.path.join(root, folder)) ?? false) { fail Failure { why: "there is no ${s.subject} in the project" } }
+    list_folder(host.gate, root, folder, until)?.lines()
+}
+
+/// Rows that need nothing but `and`, `not`, `skip` and `limit`.
+fn rows_of(host: Host, s: Step, rows: Vec<str>, noun: str, until: Until) -> Section needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Failure } {
+    let keep = kept(host, rows, s, until)?
+    let out = Section.of(s, noun)
+    let skip = number_arg(s.raw, "skip")
+    let left = if has_arg(s.raw, "limit") { number_arg(s.raw, "limit") } else { std.u64.MAX }
+    for i in 0..rows.len() {
+        if !keep[i] { continue }
+        if skip > 0 {
+            skip -= 1
+            continue
+        }
+        out.total += 1
+        if left == 0 { continue }
+        left -= 1
+        out.units.push(one_row(narrowed(rows[i], width_of(s, std.u64.MAX))))
+    }
+    out
+}
+
+/// Which rows pass `and` and `not`. Git matches them, so that a pattern means the same here as in a search.
+fn kept(host: Host, rows: Vec<str>, s: Step, until: Until) -> Vec<bool> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Failure } {
+    let out: Vec<bool> = []
+    for _ in rows { out.push(true) }
+    for name in ["and", "not"] {
+        let pattern = text_arg(s.raw, name)
+        if pattern.is_empty() || rows.is_empty() { continue }
+        let args: Vec<str> = ["grep", "--no-index", "-n", "-z", "-a", "--no-color"]
+        for a in pattern_args(pattern, Reading { regex: true, ignore_case: false })? { args.push(a.clone()) }
+        let file = "rows-${std.sys.Clock.now()}-${host.gate.next.fetch_add(4, .SeqCst)}.txt"
+        let path = std.path.join(host.data_dir, file)
+        if (try std.sys.write_text(path, std.text.join(rows, "\n"))).is_err() { fail Failure { why: "$name could not be applied" } }
+        for a in ["--", file.clone()] { args.push(a.clone()) }
+        let answer: Result<str, Failure> = try git(host.gate, host.data_dir, args, until)
+        // It holds the project's text, so it is emptied when it cannot be deleted.
+        if (try std.sys.Fs.remove(path)).is_err() && (try std.sys.write_text(path, "")).is_err() { fail Failure { why: "$file could not be deleted from Vein's folder" } }
+        let matched: Vec<bool> = []
+        for _ in rows { matched.push(false) }
+        for row in (answer?).split("\n") {
+            let parts = row.split("\0")
+            if parts.len() < 3 { continue }
+            let n: u64 = std.num.parse_u64(parts[1]) ?? 0
+            if n > 0 && n <= matched.len() { matched[n - 1] = true }
+        }
+        for i in 0..rows.len() {
+            if matched[i] != (name == "and") { out[i] = false }
+        }
+    }
+    out
+}
+
+/// Files by a glob, by text in their path, or by a regular expression.
+fn find_files(host: Host, root: str, s: Step, until: Until) -> Section needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Failure, BadInput } {
+    let regex = flag_arg(s.raw, "regex")
+    let places = places_of(root, list_arg(s.raw, "paths"))?
+    let paths = listed(host, root, places.specs, until)?
+    let subject = s.subject.replace("\\", "/")
+    let ignores = flag_arg(s.raw, "ignore_case")
+    if regex {
+        let step = Step { kind: "files", subject: "", raw: "{\"and\":${std.json.encode(if ignores { "(?i)${s.subject}" } else { s.subject.clone() })}}" }
+        let keep = kept(host, paths, step, until)?
+        let some: Vec<str> = []
+        for i in 0..paths.len() { if keep[i] { some.push(paths[i].clone()) } }
+        paths = some
+    } else if subject.contains("*") || subject.contains("?") {
+        let glob = if subject.contains("/") || subject.starts_with("*.") { subject } else { "**/$subject" }
+        let named: Set<str> = Set.new()
+        for path in listed(host, root, places_of(root, [glob])?.specs, until)? { let _ = named.insert(path.clone()) }
+        paths = paths.filter { p => named.contains(p) }
+    } else if subject != "." {
+        let text = if ignores { lowered(subject) } else { subject }
+        paths = paths.filter { p => (if ignores { lowered(p) } else { p.clone() }).contains(text) }
+    }
+    if text_arg(s.raw, "show") == "count" {
+        if paths.len() > COUNTED_FILES_MAX { fail Failure { why: "${paths.len()} files are too many to count the lines of; narrow it" } }
+        let rows: Vec<str> = []
+        for p in paths {
+            let lines: Option<Vec<str>> = try file_lines(root, p)
+            rows.push(if lines is .Some(l) { "$p: ${l.len()} lines" } else { "$p: not text" })
+        }
+        paths = rows
+    }
+    let out = rows_of(host, s, paths, "files", until)?
+    if out.total == 0 && !regex && s.subject.contains("|") { out.note = "no files; set regex for | to mean or" }
+    if !places.missing.is_empty() { out.note = "there is no ${std.text.join(places.missing, " or ")} in the project" }
+    out
+}
+
+fn listed(host: Host, root: str, specs: Vec<str>, until: Until) -> Vec<str> needs { std.sys.Process, std.sys.Clock } fails { Failure } {
+    let args: Vec<str> = ["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--deduplicate", "--"]
+    for spec in specs { args.push(spec.clone()) }
+    let out = git(host.gate, root, args, until)?.split("\0").filter { p => !p.is_empty() }
+    out.sort()
+    out
+}
+
+fn commits(host: Host, root: str, s: Step, until: Until) -> Section needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Failure, BadInput } {
+    let said = list_arg(s.raw, "paths")
+    if s.subject != "." || said.is_empty() { said.push(s.subject.clone()) }
+    let skip = number_arg(s.raw, "skip")
+    let limit = if has_arg(s.raw, "limit") { number_arg(s.raw, "limit") } else { COMMITS }
+    let picks = has_arg(s.raw, "and") || has_arg(s.raw, "not")
+    let most = if picks { COMMITS_SEARCHED } else { skip + limit + 1 }
+    let args: Vec<str> = ["log", "--no-color", "--no-decorate", "--no-show-signature", "--no-textconv", "--no-ext-diff", "--date=short", "--format=%h %ad %s", "-n", "$most"]
+    let text = text_arg(s.raw, "text")
+    if !text.is_empty() { args.push("-S$text") }
+    args.push("--")
+    // A deleted file still has a history, so a path that is gone is passed on.
+    let places = history_places(root, said)?
+    for spec in places { args.push(spec.clone()) }
+    let rows = git(host.gate, root, args, until)?.lines()
+    let bounded = Step { kind: s.kind.clone(), subject: s.subject.clone(), raw: if has_arg(s.raw, "limit") { s.raw.clone() } else { asked_again(s.raw, [], "\"limit\": $limit") } }
+    let out = rows_of(host, bounded, rows, "commits", until)?
+    // Only one more than asked for was read, so how many there are is not known.
+    out.more = out.total > limit
+    if out.more { out.total = limit }
+    out
+}
+
+fn history_places(root: str, said: Vec<str>) -> Vec<str> needs { std.sys.Fs } fails { BadInput } {
+    let out: Vec<str> = []
+    for one in said {
+        let found: Option<Places> = try places_of(root, [one.clone()])
+        if found is .Some(p) {
+            for spec in p.specs { if !(spec == "." && one.starts_with("!")) { out.push(spec.clone()) } }
+        } else {
+            out.push(":(literal)${project_path(root, one)?}")
+        }
+    }
+    out
+}
+
+/// What a commit or a range changed, or what is not committed yet.
+fn changes(host: Host, root: str, s: Step, until: Until) -> Section needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Failure, BadInput } {
+    let specs = history_places(root, list_arg(s.raw, "paths"))?
+    let whole = flag_arg(s.raw, "whole")
+    let plain: Vec<str> = ["--no-color", "--no-ext-diff", "--no-textconv"]
+    let rows: Vec<str> = []
+    if s.subject == "working" {
+        let args: Vec<str> = ["--no-optional-locks", "status", "--short", "--"]
+        for spec in specs { args.push(spec.clone()) }
+        let sizes: Map<str, str> = Map.new()
+        let counted: Vec<str> = ["--no-optional-locks", "diff", "--numstat", "-z", "--no-renames"]
+        for a in plain { counted.push(a.clone()) }
+        for a in ["HEAD", "--"] { counted.push(a.clone()) }
+        for spec in specs { counted.push(spec.clone()) }
+        for row in git(host.gate, root, counted, until)?.split("\0") {
+            let parts = row.split("\t")
+            if parts.len() == 3 { sizes.insert(parts[2].clone(), if parts[0] == "-" { " binary" } else { " +${parts[0]} -${parts[1]}" }) }
+        }
+        for row in git(host.gate, root, args, until)?.lines() {
+            let path = if row.len() > 3 { row[3..row.len()].clone() } else { "" }
+            rows.push("$row${sizes.lookup(path) ?? ""}")
+        }
+        if whole {
+            let patch: Vec<str> = ["--no-optional-locks", "diff"]
+            for a in plain { patch.push(a.clone()) }
+            for a in ["HEAD", "--"] { patch.push(a.clone()) }
+            for spec in specs { patch.push(spec.clone()) }
+            for row in git(host.gate, root, patch, until)?.lines() { rows.push(row.clone()) }
+        }
+    } else {
+        if !is_revision(s.subject) { fail BadInput { why: "${s.subject} is not a commit or a range; write a hash, HEAD~1, main..HEAD, or working" } }
+        let range = s.subject.contains("..")
+        let args: Vec<str> = [if range { "diff" } else { "show" }]
+        for a in plain { args.push(a.clone()) }
+        if !range { for a in ["--date=short", "--no-show-signature", "--no-decorate", "--format=%h %ad %s"] { args.push(a.clone()) } }
+        args.push("--stat=200")
+        args.push("--stat-graph-width=10")
+        if whole { args.push("--patch") }
+        for a in [s.subject.clone(), "--"] { args.push(a.clone()) }
+        for spec in specs { args.push(spec.clone()) }
+        rows = git(host.gate, root, args, until)?.lines().filter { row => !row.is_empty() }
+    }
+    let out = rows_of(host, s, rows, "lines", until)?
+    if rows.is_empty() { out.note = "nothing has changed" }
+    out
+}
+
+/// Nothing that git could take for an option or a path of its own.
+fn is_revision(text: str) -> bool {
+    if text.starts_with("-") || text.len() > 200 { return false }
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        let word = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        if !word && !"_-./~^@{}".contains(text[i..i + 1]) { return false }
+        if b >= 128 { return false }
+    }
+    true
+}
+
+fn chars_of(u: Unit) -> u64 {
+    let n: u64 = 0
+    for row in u.rows { n += characters(row) + 1 }
+    n
+}
+
+/// The sections under their headings. When they do not all fit, the long ones share what the short
+/// ones leave, so that no step pushes out another, and each says how to ask for the rest of it.
+fn in_parts(sections: Vec<Section>, wanted: u64) -> str {
+    let room = wanted
+    let sizes: Vec<u64> = []
+    for s in sections {
+        let used = characters(heading(s.step)) + characters(s.note) + 4
+        room -= std.num.min(room, used)
+        let size: u64 = if left_over(s) { note_room(s.step) } else { 0 }
+        for u in s.units { size += chars_of(u) }
+        sizes.push(size)
+    }
+    let share = vein.output.fair_share(sizes, room) ?? std.u64.MAX
+    let out: Vec<str> = []
+    for i in 0..sections.len() {
+        out.push(shown(sections[i], if sizes[i] <= share { std.u64.MAX } else { std.num.max(share, note_room(sections[i].step) + PART_MIN_CHARS) - note_room(sections[i].step) }))
+    }
+    std.text.join(out, "\n\n")
+}
+
+/// The note about what is left repeats the step, and may name a range of lines in a file.
+fn note_room(s: Step) -> u64 { characters(s.raw) + 250 }
+
+/// Whether a step found more than it kept.
+fn left_over(s: Section) -> bool {
+    let held: u64 = 0
+    for u in s.units { held += u.count }
+    s.more || held < s.total
+}
+
+fn shown(s: Section, room: u64) -> str {
+    let out: Vec<str> = [heading(s.step)]
+    if !s.note.is_empty() { out.push(if s.note.starts_with("failed") { s.note.clone() } else { "[vein: ${s.note}]" }) }
+    if s.units.is_empty() && s.note.is_empty() && s.total == 0 { out.push("no ${s.noun}") }
+    let used: u64 = 0
+    let count: u64 = 0
+    for i in 0..s.units.len() {
+        let u = s.units[i].clone()
+        let size = chars_of(u)
+        if used + size <= room {
+            for row in u.rows { out.push(row.clone()) }
+            used += size
+            count += u.count
+            continue
+        }
+        // The first is shown as far as it goes; otherwise a long one could never be reached.
+        if i == 0 {
+            let rows: u64 = 0
+            for row in u.rows {
+                let length = characters(row) + 1
+                if used + length > room { break }
+                out.push(row.clone())
+                used += length
+                rows += 1
+            }
+            if rows == 0 { out.push(narrowed(u.rows[0], room)) }
+            if u.file.is_empty() { count += u.count } else {
+                let from = u.first + std.num.max(rows, 1) - 1
+                out.push("[vein: lines $from-${u.first + u.rows.len() - 2} not shown; ask {\"read\": ${std.json.encode(u.file)}, \"lines\": \"$from-${u.first + u.rows.len() - 2}\"}]")
+                count += u.count
+            }
+        }
+        break
+    }
+    if count >= s.total && !s.more { return std.text.join(out, "\n") }
+    if s.step.kind == "read" {
+        let rest = lines_left(s.ranges, count)
+        out.push("[vein: lines $rest not shown; ask ${asked_again(s.step.raw, ["lines", "from", "to"], "\"lines\": \"$rest\"")}]")
+    } else {
+        let next = "\"skip\": ${number_arg(s.step.raw, "skip") + count}"
+        let many = if s.more { "older" } else { "${s.total - count} more" }
+        out.push("[vein: $many ${s.noun} not shown; ask ${asked_again(s.step.raw, ["skip"], next)}]")
+    }
+    std.text.join(out, "\n")
+}

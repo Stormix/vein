@@ -42,10 +42,11 @@ fn check_value(p: Param, v: std.json.Cursor) fails { BadInput, std.json.Bad } {
         .Text => kind is .Str,
         .Number | .Count => kind is .Number,
         .Flag => kind is .Bool,
-        .List | .Records => kind is .Array,
+        .List | .Records | .Steps => kind is .Array,
     }
     if !fits { fail BadInput { why: "${p.name} has the wrong type" } }
     if p.kind == .Number && v.as_u64()? == 0 { fail BadInput { why: "${p.name} must be 1 or more" } }
+    if p.kind == .Steps { check_steps(p, v)? }
     if !p.choices.is_empty() {
         let text = v.as_str()?
         for choice in p.choices.split("|") {
@@ -53,6 +54,40 @@ fn check_value(p: Param, v: std.json.Cursor) fails { BadInput, std.json.Bad } {
         }
         fail BadInput { why: "${p.name} must be one of ${p.choices}" }
     }
+}
+
+fn check_steps(p: Param, v: std.json.Cursor) fails { BadInput, std.json.Bad } {
+    let steps = elements(std.json.Cursor.new(vein.harness.raw_text(v)?))?
+    for i in 0..steps.len() {
+        let one = try validate(step_params(), steps[i])
+        if one is .Err(e) { fail BadInput { why: "step ${i + 1}: ${e.why}" } }
+    }
+    if steps.is_empty() || steps.len() > vein.protocol.LOOK_STEPS_MAX { fail BadInput { why: "${p.name} takes 1 to ${vein.protocol.LOOK_STEPS_MAX} entries" } }
+}
+
+fn has_arg(arguments: str, name: str) -> bool {
+    let found: Option<Option<std.json.Cursor>> = try std.json.Cursor.new(arguments).opt_field(name)
+    if found is .Some(field) { field.is_some() } else { false }
+}
+
+/// Each entry of a list input, as its own JSON.
+fn entries_arg(arguments: str, name: str) -> Vec<str> {
+    let found: Option<Vec<str>> = try entries(arguments, name)
+    found ?? []
+}
+
+fn entries(arguments: str, name: str) -> Vec<str> fails { std.json.Bad } {
+    let .Some(list) = std.json.Cursor.new(arguments).opt_field(name)? else { return [] }
+    elements(list)?
+}
+
+fn elements(move list: std.json.Cursor) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    loop {
+        let .Some(item) = list.next_elem()? else { break }
+        out.push(vein.harness.raw_text(item)?)
+    }
+    out
 }
 
 /// A text input of an already validated call; empty when it was left out.

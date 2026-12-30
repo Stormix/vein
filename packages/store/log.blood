@@ -67,7 +67,7 @@ pub fn trim_log(mut s: Store, session: str, keep: u64, spare: str) needs { std.s
     add_log_dropped(mut s, session, over)?
 }
 
-pub fn add_log_dropped(mut s: Store, session: str, count: u64) needs { std.sys.Fs } fails { bsqlite.Error } {
+fn add_log_dropped(mut s: Store, session: str, count: u64) needs { std.sys.Fs } fails { bsqlite.Error } {
     let v: Vec<bsqlite.OwnedVal> = [int(count), text(session)]
     let _ = s.db.exec_params("update log_session set dropped = dropped + ? where session = ?", v.view_of())?
 }
@@ -77,17 +77,6 @@ pub fn log_dropped(mut s: Store, session: str) -> u64 needs { std.sys.Fs } fails
     let which: Vec<bsqlite.OwnedVal> = [text(session)]
     let rows = s.db.query_params("select dropped from log_session where session = ?", which.view_of())?
     cell_int(rows, 0, 0)
-}
-
-/// The sessions of other agents in the project active since `since_ms`, most recent first.
-pub fn other_agent_sessions(mut s: Store, project: str, agent: str, since_ms: u64) -> Vec<LogSession> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let which: Vec<bsqlite.OwnedVal> = [text(project), text(agent), int(since_ms)]
-    let rows = s.db.query_params("select session, agent from log_session where project = ? and agent <> ? and last_ms >= ? order by last_ms desc", which.view_of())?
-    let out: Vec<LogSession> = []
-    for i in 0..rows.len() {
-        out.push(LogSession { session: cell_text(rows, i, 0), project: project.clone(), agent: cell_text(rows, i, 1) })
-    }
-    out
 }
 
 /// Drops the logs of sessions not active for 30 days.

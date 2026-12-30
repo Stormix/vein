@@ -1,0 +1,212 @@
+namespace vein.hooks
+
+/// The end of a range that goes to the end of the file.
+const TO_END: u64 = 1000000000
+
+/// Lines of a file that a command printed. `folder` is where it ran, as a full path.
+@derive(Eq, Show)
+struct FileLines {
+    file: str
+    folder: str
+    ranges: Vec<Range>
+    /// The most characters of a line, 0 for all.
+    width: u64
+}
+
+/// The files a command names and the lines it takes of them, or of what is piped to it.
+struct Taken {
+    files: Vec<str>
+    ranges: Vec<Range>
+    width: u64
+}
+
+/// Whether a command prints files. `cat` alone passes on what it is given.
+fn prints_files(words: Vec<str>) -> bool {
+    let program = vein.output.program_name(words[0])
+    if words.len() < 2 { return false }
+    if program == "sed" { return words.contains("-n") && !words.contains("-i") }
+    if program == "awk" { return true }
+    one_of(program, ["cat", "bat", "nl", "head", "tail", "type", "get-content", "gc"])
+}
+
+/// What `cat`, `nl`, `head`, `tail`, `sed -n` and their PowerShell forms print of their files, through
+/// pipes that only pick lines by number. Nothing when any part picks them otherwise.
+fn file_reads(stages: Vec<Vec<str>>, folder: str) -> Option<Vec<FileLines>> {
+    let .Some(first) = taken(stages[0]) else { return .None }
+    if first.files.is_empty() { return .None }
+    let ranges = first.ranges.clone()
+    let width = first.width
+    for i in 1..stages.len() {
+        let .Some(next) = taken(stages[i]) else { return .None }
+        if !next.files.is_empty() { return .None }
+        if next.width > 0 { width = if width == 0 { next.width } else { std.num.min(width, next.width) } }
+        if next.ranges == [all_lines()] { continue }
+        // Lines counted over several files or ranges are not lines of one file.
+        if first.files.len() != 1 || ranges.len() != 1 { return .None }
+        let of = ranges[0]
+        ranges = []
+        for r in next.ranges {
+            let from = of.from + r.from - 1
+            if from > of.to { return .None }
+            ranges.push(Range { from, to: std.num.min(of.to, of.from + r.to - 1) })
+        }
+    }
+    let out: Vec<FileLines> = []
+    for file in first.files {
+        if has_wildcard(file) || file.contains("{") || file.starts_with("~") { return .None }
+        out.push(FileLines { file: file.clone(), folder: folder.clone(), ranges: ranges.clone(), width })
+    }
+    .Some(out)
+}
+
+fn all_lines() -> Range { Range { from: 1, to: TO_END } }
+
+fn taken(words: Vec<str>) -> Option<Taken> {
+    let program = vein.output.program_name(words[0])
+    let out = Taken { files: [], ranges: [all_lines()], width: 0 }
+    if program == "cut" {
+        let .Some(n) = cut_width(words) else { return .None }
+        out.width = n
+        return .Some(out)
+    }
+    if program == "awk" {
+        if words.len() < 2 || words[1].starts_with("-") { return .None }
+        let .Some(picked) = awk_lines(words[1]) else { return .None }
+        picked.files = words.slice(2, words.len())
+        return .Some(picked)
+    }
+    // A mark before every line, such as `s/^/+504 /`.
+    if program == "sed" && words.len() == 2 && words[1].starts_with("s/^/") && words[1].ends_with("/") { return .Some(out) }
+    if program == "sed" {
+        if words.len() < 3 || words.len() > 4 || words[1] != "-n" { return .None }
+        let .Some(ranges) = sed_ranges(words[2]) else { return .None }
+        out.ranges = ranges
+        if words.len() == 4 { out.files.push(words[3].clone()) }
+        return .Some(out)
+    }
+    let powershell = one_of(program, ["get-content", "gc", "select-object", "select"])
+    let picks = program == "select-object" || program == "select"
+    let ends = program == "head" || program == "tail"
+    if !(powershell || ends || one_of(program, ["cat", "bat", "nl", "type"])) { return .None }
+    let skip: u64 = 0
+    let first = TO_END
+    if program == "head" { first = 10 }
+    let counted = program != "tail"
+    let i: u64 = 1
+    while i < words.len() {
+        let w = words[i].clone()
+        i += 1
+        if powershell {
+            let name = std.text.ascii_lower_str(w)
+            if name == "-raw" { continue }
+            if !name.starts_with("-") {
+                if picks { return .None }
+                out.files.push(w)
+                continue
+            }
+            if i >= words.len() { return .None }
+            let value = words[i].clone()
+            i += 1
+            if !picks && (name == "-literalpath" || name == "-path") { out.files.push(value) }
+            else if !picks && name == "-encoding" { continue }
+            else if (picks && (name == "-skip" || name == "-first")) || (!picks && (name == "-totalcount" || name == "-head")) {
+                let .Some(n) = number(value) else { return .None }
+                if name == "-skip" { skip = n } else { first = n }
+            } else { return .None }
+        } else if ends && w.starts_with("-") {
+            let text = if w == "-n" && i < words.len() { words[i].clone() } else if w.starts_with("-n") { w[2..w.len()].clone() } else { w[1..w.len()].clone() }
+            if w == "-n" { i += 1 }
+            if program == "tail" {
+                if !text.starts_with("+") { return .None }
+                let .Some(n) = number(text[1..text.len()]) else { return .None }
+                skip = std.num.max(n, 1) - 1
+                counted = true
+            } else {
+                let .Some(n) = number(text) else { return .None }
+                first = n
+            }
+        } else if w.starts_with("-") {
+            if !(w == "-n" || w == "-ba") { return .None }
+        } else {
+            out.files.push(w)
+        }
+    }
+    if !counted || first == 0 { return .None }
+    out.ranges = [Range { from: skip + 1, to: std.num.min(skip + first, TO_END) }]
+    .Some(out)
+}
+
+fn number(text: str) -> Option<u64> {
+    let n: Option<u64> = try std.num.parse_u64(text)
+    if n is .Some(v) { if v < TO_END { .Some(v) } else { .None } } else { .None }
+}
+
+/// `445,500p`, `7p` and `10,$p`, one or several with `;` between them.
+fn sed_ranges(script: str) -> Option<Vec<Range>> {
+    let out: Vec<Range> = []
+    for part in script.split(";") {
+        let p = part.trim()
+        if p.is_empty() { continue }
+        if !p.ends_with("p") { return .None }
+        let ends = p[0..p.len() - 1].clone().split(",")
+        if ends.len() > 2 { return .None }
+        let .Some(from) = number(ends[0].trim()) else { return .None }
+        let last = ends[ends.len() - 1].trim().clone()
+        let to = if last == "$$" && ends.len() == 2 { TO_END } else { number(last) ?? 0 }
+        if from == 0 || to < from { return .None }
+        out.push(Range { from, to })
+    }
+    if out.is_empty() { return .None }
+    .Some(out)
+}
+
+/// The lines an awk program prints, when it picks them by number and prints them whole or from
+/// their start, with or without a number before them.
+fn awk_lines(program: str) -> Option<Taken> {
+    let text = program.replace(" ", "")
+    let opens: Option<u64> = try text.find("{")
+    let .Some(at) = opens else { return .None }
+    if !text.ends_with("}") { return .None }
+    let body = text[at + 1..text.len() - 1].clone()
+    let out = Taken { files: [], ranges: [], width: 0 }
+    let adds = body.starts_with("$$1=$$1+") && body.ends_with(";print") && number(body[7..body.len() - 6]).is_some()
+    let cut: Option<u64> = try body.find("substr($$0,1,")
+    if cut is .Some(from) {
+        if !body.ends_with(")") { return .None }
+        let .Some(n) = number(body[from + 12..body.len() - 1]) else { return .None }
+        out.width = n
+    } else if !(adds || body == "print" || (body.starts_with("print") && body.ends_with("$$0"))) { return .None }
+    if !adds && (body.contains(";") || body.contains("{") || body.contains("if(")) { return .None }
+    let condition = text[0..at].clone()
+    if condition.is_empty() {
+        out.ranges = [all_lines()]
+        return .Some(out)
+    }
+    for either in condition.split("||") {
+        let range = all_lines()
+        for part in either.split("&&") {
+            let from = part.starts_with("NR>=")
+            let only = part.starts_with("NR==")
+            if !from && !only && !part.starts_with("NR<=") { return .None }
+            let .Some(n) = number(part[4..part.len()]) else { return .None }
+            if from || only { range.from = std.num.max(n, 1) }
+            if !from { range.to = n }
+        }
+        if range.from > range.to { return .None }
+        out.ranges.push(range)
+    }
+    .Some(out)
+}
+
+/// Ranges as a step takes them.
+fn range_args(ranges: Vec<Range>) -> Vec<Arg> {
+    if ranges.len() == 1 {
+        let out: Vec<Arg> = []
+        if ranges[0].from > 1 || ranges[0].to < TO_END { out.push(Arg.number("from", ranges[0].from)) }
+        if ranges[0].to < TO_END { out.push(Arg.number("to", ranges[0].to)) }
+        return out
+    }
+    let parts: Vec<str> = []
+    for r in ranges { parts.push(if r.to < TO_END { "${r.from}-${r.to}" } else { "${r.from}-" }) }
+    [Arg.text("lines", std.text.join(parts, ","))]
+}

@@ -1,0 +1,225 @@
+namespace vein.tools
+
+/// Matches a script gets when it names no limit.
+const SCRIPT_MATCHES: u64 = 500
+/// More of one line than this is no use to a script, and one file of a single line would fill it.
+const SCRIPT_LINE_BYTES: u64 = 2000
+const AROUND_LINES: u64 = 10
+
+/// The tool's name, and the one it had before.
+pub const SCRIPT_TOOL: str = "explore_code"
+const SCRIPT_TOOL_WAS: str = "run_script"
+
+/// Tools a script may call that answer in text. A script only reads: an agent can then run one
+/// without thinking about what it might change, and a check would outlast it.
+const SCRIPT_TEXT_TOOLS: str = "look,map,references,definition,graph_query,find_symbol,list_folder,duplicates,dead_code,detect_checks,recall,list_notes,status"
+
+/// The helpers that answer in data, as the description shows them.
+fn helper_takes(name: str) -> str {
+    if name == "search" { "{pattern, paths?, regex?, ignore_case?, not?, and?, limit?}" }
+    else if name == "read" { "{file, from?, to?}" }
+    else if name == "read_around" { "a hit or {file, line}, and a radius" }
+    else if name == "find" { "{name, file?, partial?}" }
+    else if name == "outline" { "{file}" }
+    else if name == "callers" { "a symbol or {name, file?}" }
+    else { "" }
+}
+
+fn helper_params(name: str) -> Vec<Param> {
+    if name == "search" {
+        let out = query_params()
+        for p in [may("and", .Text, ""), may("not", .Text, ""), may("limit", .Number, "")] { out.push(p.clone()) }
+        return out
+    }
+    if name == "read" { return [file(), may("from", .Number, ""), may("to", .Number, "")] }
+    if name == "read_around" { return [file(), line(), may("radius", .Count, "")] }
+    if name == "outline" { return [file()] }
+    if name == "find" { return [symbol(), may("file", .Text, ""), may("partial", .Flag, "")] }
+    [symbol(), may("file", .Text, "")]
+}
+
+@derive(std.Json)
+struct Hit {
+    file: str
+    line: u64
+    text: str
+}
+
+@derive(std.Json)
+struct Hits {
+    items: Vec<Hit>
+    total: u64
+    /// Said in the output, since a script would take an empty list for an answer.
+    note: str
+}
+
+@derive(std.Json)
+struct Use {
+    file: str
+    line: u64
+    text: str
+    confirmed: bool
+}
+
+@derive(std.Json)
+struct Uses {
+    items: Vec<Use>
+    total: u64
+}
+
+@derive(std.Json)
+struct Definition {
+    name: str
+    kind: str
+    file: str
+    from: u64
+    to: u64
+}
+
+@derive(std.Json)
+struct Definitions {
+    items: Vec<Definition>
+    total: u64
+}
+
+@derive(std.Json)
+struct Lines {
+    file: str
+    from: u64
+    to: u64
+    /// Lines in the whole file.
+    total: u64
+    text: str
+}
+
+@derive(std.Json)
+struct LinesAround {
+    file: str
+    from: u64
+    to: u64
+    total: u64
+    text: str
+    symbol: Option<Definition>
+}
+
+/// Which names a script gets: those that answer in text, and with a `!` those it may not call.
+fn script_names() -> Vec<str> {
+    let allowed = SCRIPT_TEXT_TOOLS.split(",")
+    let out = allowed.clone()
+    for t in list() {
+        if !allowed.contains(t.name) && helper_takes(t.name).is_empty() && t.name != SCRIPT_TOOL { out.push("!${t.name}") }
+    }
+    out
+}
+
+/// One call of a script. The helpers that read code answer in JSON, the other tools in text.
+fn script_call(host: Host, store: std.sync.Mutex<vein.store.Store>, servers: std.sync.Mutex<vein.lsp.Pool>, ctx: Context, ranked: Vec<vein.graph.RankedFile>, name: str, arguments: str, until: Until) -> vein.protocol.ToolReply needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, vein.grammars.TreeSitter } {
+    if !helper_takes(name).is_empty() {
+        return try {
+            validate(helper_params(name), arguments)?
+            done(data(host, servers, ctx, ranked, name, arguments, until)?)
+        } catch {
+            BadInput { why } => failed(if why.starts_with("there is no ") && why.ends_with("in the project") { why } else { "$why; it takes ${helper_takes(name)}" })
+            Failure { why } => failed(why)
+        }
+    }
+    let found: Option<Tool> = if SCRIPT_TEXT_TOOLS.split(",").contains(name) { find_tool(name) } else { .None }
+    let .Some(t) = found else { return failed("a script has no $name") }
+    direct(host, store, servers, ctx, t.params, name, arguments, NO_LIMIT, until)
+}
+
+fn data(host: Host, servers: std.sync.Mutex<vein.lsp.Pool>, ctx: Context, ranked: Vec<vein.graph.RankedFile>, name: str, arguments: str, until: Until) -> str needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, vein.grammars.TreeSitter } fails { BadInput, Failure } {
+    if name == "search" { return std.json.encode(hits_for(host, ctx.root, ranked, arguments, until)?) }
+    let given = text_arg(arguments, "file")
+    if name == "read" {
+        let lines = file_lines(ctx.root, given)?
+        let from = std.num.max(number_arg(arguments, "from"), 1)
+        let to = if has_arg(arguments, "to") { std.num.min(number_arg(arguments, "to"), lines.len()) } else { lines.len() }
+        if lines.is_empty() { return std.json.encode(Lines { file: project_path(ctx.root, given)?, from: 1, to: 0, total: 0, text: "" }) }
+        if from > lines.len() { fail Failure { why: "$given has ${lines.len()} lines" } }
+        if from > to { fail BadInput { why: "from is after to" } }
+        return std.json.encode(Lines { file: project_path(ctx.root, given)?, from, to, total: lines.len(), text: text_of(lines, from, to) })
+    }
+    if name == "read_around" {
+        let lines = file_lines(ctx.root, given)?
+        let at = number_arg(arguments, "line")
+        if at > lines.len() { fail Failure { why: "$given has ${lines.len()} lines" } }
+        let radius = if has_arg(arguments, "radius") { number_arg(arguments, "radius") } else { AROUND_LINES }
+        let from = at - std.num.min(radius, at - 1)
+        let to = std.num.min(at + std.num.min(radius, lines.len()), lines.len())
+        let path = project_path(ctx.root, given)?
+        let around: Option<Definition> = if smallest_around(outline_in(path, lines), at) is .Some(p) { .Some(definition_of(path, p)) } else { .None }
+        return std.json.encode(LinesAround { file: path, from, to, total: lines.len(), text: text_of(lines, from, to), symbol: around })
+    }
+    if name == "outline" {
+        let path = project_path(ctx.root, given)?
+        let lines = file_lines(ctx.root, given)?
+        if vein.grammars.language_for(path).is_none() { fail Failure { why: "there is no grammar for $path" } }
+        let items: Vec<Definition> = []
+        for p in outline_in(path, lines) { items.push(definition_of(path, p)) }
+        let total = items.len()
+        return std.json.encode(Definitions { items, total })
+    }
+    let file = if given.is_empty() { "." } else { project_path(ctx.root, given)? }
+    let wanted = text_arg(arguments, "name")
+    let .Some(g) = ctx.graph else { fail building() }
+    let symbols = if flag_arg(arguments, "partial") { vein.graph.find_containing(g, wanted, SCRIPT_MATCHES).symbols } else { vein.graph.find(g, wanted).symbols }
+    if file != "." { symbols = symbols.filter { s => s.file == file } }
+    if name == "find" {
+        let items: Vec<Definition> = []
+        for s in symbols { items.push(as_it_is(ctx.root, s)) }
+        let total = items.len()
+        return std.json.encode(Definitions { items, total })
+    }
+    let items: Vec<Use> = []
+    let read: Map<str, Vec<str>> = Map.new()
+    // Two definitions of one name in a file are matched to the same calls.
+    let told: Set<str> = Set.new()
+    for s in symbols {
+        for r in callers_of(servers, ctx, g, s).found {
+            if !told.insert("${r.file}:${r.line}") { continue }
+            if !read.contains(r.file) {
+                let lines: Option<Vec<str>> = try file_lines(ctx.root, r.file)
+                read.insert(r.file.clone(), lines ?? [])
+            }
+            let text = ""
+            if read.get_view(r.file) is .Some(lines) {
+                if r.line > 0 && r.line <= lines.len() { text = narrowed(lines[r.line - 1], SCRIPT_LINE_BYTES) }
+            }
+            items.push(Use { file: r.file.clone(), line: r.line, text, confirmed: r.certainty == .Confirmed })
+        }
+    }
+    let total = items.len()
+    std.json.encode(Uses { items, total })
+}
+
+fn text_of(lines: Vec<str>, from: u64, to: u64) -> str { std.text.join(lines.slice(from - 1, to), "\n") }
+
+fn definition_of(file: str, p: vein.grammars.Outline) -> Definition {
+    Definition { name: p.name.clone(), kind: p.kind.clone(), file: file.clone(), from: p.first_line, to: p.last_line }
+}
+
+/// A definition of the graph with its lines as the file has them now.
+fn as_it_is(root: str, s: vein.graph.Symbol) -> Definition needs { std.sys.Fs, vein.grammars.TreeSitter } {
+    let lines: Option<Vec<str>> = try file_lines(root, s.file)
+    if nearest_of(outline_in(s.file, lines ?? []), s) is .Some(p) { return definition_of(s.file, p) }
+    Definition { name: s.name.clone(), kind: "", file: s.file.clone(), from: s.line, to: std.num.max(s.end_line, s.line) }
+}
+
+fn hits_for(host: Host, root: str, ranked: Vec<vein.graph.RankedFile>, arguments: str, until: Until) -> Hits needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { BadInput, Failure } {
+    let step = Step { kind: "search", subject: text_arg(arguments, "pattern"), raw: arguments.clone() }
+    if step.subject.is_empty() { fail BadInput { why: "pattern is empty" } }
+    let found = grep(host, root, step, ranked, NO_LIMIT, until)?
+    // A script goes on with what it gets, so a path that is not there must not pass for no matches.
+    if !found.missing.is_empty() { fail Failure { why: "there is no ${std.text.join(found.missing, " or ")} in the project" } }
+    let limit = if has_arg(arguments, "limit") { number_arg(arguments, "limit") } else { SCRIPT_MATCHES }
+    let out = Hits { items: [], total: 0, note: "" }
+    if found.files.is_empty() && !flag_arg(arguments, "regex") && step.subject.contains("|") { out.note = "no line holds ${step.subject} as plain text; for | to mean or, set regex: true" }
+    for f in found.files {
+        for m in f.matches {
+            out.total += 1
+            if out.items.len() < limit { out.items.push(Hit { file: f.file.clone(), line: m.line, text: narrowed(m.text, SCRIPT_LINE_BYTES) }) }
+        }
+    }
+    out
+}

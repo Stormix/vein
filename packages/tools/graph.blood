@@ -90,30 +90,41 @@ fn located(servers: std.sync.Mutex<vein.lsp.Pool>, ctx: Context, file: str, line
     found
 }
 
+/// What calls a symbol. `note` says why no language server confirmed it.
+struct Called {
+    found: Vec<vein.graph.Reference>
+    note: str
+}
+
+fn callers_of(servers: std.sync.Mutex<vein.lsp.Pool>, ctx: Context, g: vein.graph.Graph, symbol: vein.graph.Symbol) -> Called needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let found = vein.graph.callers(g, symbol)
+    let note = ""
+    let at: Option<vein.lsp.Location> = try place(ctx.root, symbol.file, symbol.line, symbol.name)
+    if at is .Some(here) {
+        servers.with { mut pool =>
+            match vein.lsp.confirm_callers(mut pool, ctx.root, here, [], LSP_MS) {
+                .Confirmed(list) => {
+                    let sure: Vec<vein.graph.Reference> = []
+                    for u in list {
+                        let path = vein.lsp.short_path(ctx.root, vein.lsp.full_path(ctx.root, u.file))
+                        if path == symbol.file && u.line == symbol.line { continue }
+                        sure.push(vein.graph.Reference { file: path, line: u.line, certainty: .Confirmed })
+                    }
+                    found = vein.graph.confirmed_over(found.clone(), sure)
+                }
+                .Unconfirmed(why) => note = " (no language server to confirm: $why)",
+            }
+        }
+    }
+    Called { found, note }
+}
+
 fn callers(servers: std.sync.Mutex<vein.lsp.Pool>, ctx: Context, name: str, file: str) -> str needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { Failure } {
     let .Some(g) = ctx.graph else { fail building() }
     let out: Vec<str> = []
     for symbol in definitions(g, name, file)? {
-        let found = vein.graph.callers(g, symbol)
-        let note = ""
-        let at: Option<vein.lsp.Location> = try place(ctx.root, symbol.file, symbol.line, symbol.name)
-        if at is .Some(here) {
-            servers.with { mut pool =>
-                match vein.lsp.confirm_callers(mut pool, ctx.root, here, [], LSP_MS) {
-                    .Confirmed(list) => {
-                        let sure: Vec<vein.graph.Reference> = []
-                        for u in list {
-                            let path = vein.lsp.short_path(ctx.root, vein.lsp.full_path(ctx.root, u.file))
-                            if path == symbol.file && u.line == symbol.line { continue }
-                            sure.push(vein.graph.Reference { file: path, line: u.line, certainty: .Confirmed })
-                        }
-                        found = vein.graph.confirmed_over(found.clone(), sure)
-                    }
-                    .Unconfirmed(why) => note = " (no language server to confirm: $why)",
-                }
-            }
-        }
-        out.push("callers of ${symbol.name} at ${symbol.file}:${symbol.line}$note\n${render_references(found)}")
+        let called = callers_of(servers, ctx, g, symbol)
+        out.push("callers of ${symbol.name} at ${symbol.file}:${symbol.line}${called.note}\n${render_references(called.found)}")
     }
     std.text.join(out, "\n\n")
 }

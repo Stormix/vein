@@ -38,8 +38,10 @@ pub struct Facts {
     /// Symbols with exactly the searched name, and symbols whose names contain it.
     pub exact: Vec<Found>
     pub similar: Vec<Found>
-    /// How the graph orders the files in the output of a search made by hand.
-    pub ranking: Option<Ranking> = .None
+    /// The project's folder, when Vein knows the project.
+    pub root: str = ""
+    /// The files in the output of a search made by hand, as it printed them, in the graph's order.
+    pub file_order: Vec<str> = []
     /// The whole of the file being read, when a range of it cuts a definition, and its outline.
     pub file_text: Option<str>
     pub outline: Vec<Span>
@@ -55,7 +57,7 @@ pub struct Facts {
     pub map: Vec<vein.context.MapFile>
     pub folders: Vec<str>
     pub map_delta: Vec<vein.context.MapFile>
-    /// The running log, for a session that starts after compaction or takes over from the other agent.
+    /// This conversation's own running log, when it goes on after a compaction.
     pub log: Option<str>
     /// The note that asks for a scout before the first task.
     pub scout: Option<str>

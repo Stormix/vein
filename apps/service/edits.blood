@@ -19,7 +19,7 @@ fn undo_session(root: str) -> str { "project-${root_hash(root)}" }
 
 fn changes_files(tool: str) -> bool {
     tool == "edit_symbol" || tool == "edit_pattern" || tool == "rename" || tool == "move_symbol" || tool == "extract"
-        || tool == "safe_delete" || tool == "organize_imports" || tool == "undo" || tool == "run_script"
+        || tool == "safe_delete" || tool == "organize_imports" || tool == "undo"
 }
 
 fn is_edit(event: vein.protocol.HookEvent) -> bool {

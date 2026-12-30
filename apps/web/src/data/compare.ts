@@ -90,7 +90,7 @@ export const COMPARISONS: Comparison[] = [
       ['Changes you haven’t committed', 'In the graph. A service watches your project', 'Not in the graph. It shows the last commit that was indexed'],
       ['Questions across repos', 'No, one project at a time', 'Yes, also for repos you haven’t cloned'],
       ['How sure it is', 'Callers are confirmed by a language server, or marked as a guess', 'Exact with an index from your build, matched by name without one'],
-      ['What the agent gets', 'A map with your first message, and 33 tools', 'One tool that returns code, call paths and what depends on them, and one that lists repos'],
+      ['What the agent gets', 'A map with your first message, and 34 tools', 'One tool that returns code, call paths and what depends on them, and one that lists repos'],
       ['Edits, renames and undo', 'Yes', 'Not among its listed tools'],
       ['New errors after an edit', 'Yes', 'Not among its listed tools'],
       ['Shared notes', 'Yes, between Claude Code and Codex', 'Not among its listed tools'],

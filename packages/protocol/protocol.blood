@@ -6,6 +6,12 @@ pub const METHOD_PING: str = "ping"
 pub const METHOD_HOOK: str = "hook"
 pub const METHOD_SHUTDOWN: str = "shutdown"
 
+/// The longest answer of `look` and `explore_code`, in characters: about 10,000 tokens, where Claude
+/// Code starts to warn of a large result. One such call stands in for several shell calls of 14,000.
+pub const READING_CAP: u64 = 36000
+/// How many steps one call of `look` may hold.
+pub const LOOK_STEPS_MAX: u64 = 20
+
 /// A part that exists as an interface but has no behavior yet.
 @derive(Eq, Show)
 pub struct NotReady { pub what: str }

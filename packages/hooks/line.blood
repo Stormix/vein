@@ -1,0 +1,752 @@
+namespace vein.hooks
+
+/// A file, folder or glob that a search was limited to, or that it left out.
+@derive(Eq, Show)
+struct Place {
+    text: str
+    glob: bool
+    left_out: bool
+}
+
+fn Place.path(text: str) -> Place { Place { text: text.clone(), glob: false, left_out: false } }
+
+/// A search as it was asked for. Its places are relative to `folder`, a full path.
+@derive(Eq, Show)
+struct Asked {
+    pattern: str
+    syntax: vein.output.Syntax
+    ignore_case: bool
+    places: Vec<Place>
+    folder: str
+    /// What else it asked for, as a step of Vein's `look` takes it.
+    more: Vec<Arg>
+}
+
+/// A listing or a question to Git.
+@derive(Eq, Show)
+struct Ask {
+    kind: str
+    subject: str
+    /// The subject is a file or a folder, relative to `folder`.
+    at_path: bool
+    places: Vec<Place>
+    folder: str
+    more: Vec<Arg>
+}
+
+/// One thing a command line does that a step of Vein's `look` does too.
+@derive(Eq, Show)
+enum LineStep { Search(Asked), Read(FileLines), Look(Ask) }
+
+/// The searches and reads of a command line, in order.
+struct Line {
+    steps: Vec<LineStep>
+    /// Searches and reads that are not understood in full, and so are not in `steps`.
+    missed: u64
+    /// The line is one search. Nothing else on it prints anything or picks or sorts the lines.
+    alone: bool
+    /// A search on the line that the commands after it work on.
+    chain: Option<Chain>
+}
+
+/// The search, when the line is nothing else and it is understood.
+fn Line.only_search(line: Line) -> Option<Asked> {
+    if !line.alone || line.steps.is_empty() { return .None }
+    if line.steps[0] is .Search(asked) { .Some(asked.clone()) } else { .None }
+}
+
+/// More places than this are not written out in a call.
+const PLACES_MAX: u64 = 24
+
+/// What a command line searches and reads, or nothing when where it does so is not certain. A search
+/// that filters what another command prints is not one of the project.
+fn read_line(cwd: str, command: str) -> Option<Line> {
+    let line = vein.output.unwrap_shell(command.trim())
+    // The text of a heredoc would be read as commands.
+    if line.contains("<<") { return .None }
+    let folder = cwd.clone()
+    let out = Line { steps: [], missed: 0, alone: true, chain: .None }
+    let all = statements(line)
+    for at in 0..all.len() {
+        let statement = all[at].clone()
+        if statement.starts_with("for ") && at + 1 < all.len() && out.chain.is_none() { out.chain = loop_chain(statement, all[at + 1], folder) }
+        let stages = vein.history.sessions.commands(statement)
+        if stages.is_empty() || stages[0].is_empty() { continue }
+        let words = stages[0].clone()
+        let program = vein.output.program_name(words[0])
+        let plain = reads_plainly(statement)
+        if program == "cd" {
+            if !plain || stages.len() != 1 || words.len() != 2 || words[1].starts_with("-") { return .None }
+            folder = vein.history.sessions.full_path(folder, words[1])
+        } else if searches(program, words) {
+            if out.chain.is_none() && plain { out.chain = piped_chain(statement, stages, folder) }
+            let whole = true
+            let asked: Option<Asked> = if plain { one_search(statement, stages, folder, mut whole) } else { .None }
+            if asked is .Some(found) { out.steps.push(.Search(found)) } else { out.missed += 1 }
+            if !whole { out.alone = false }
+        } else {
+            out.alone = false
+            if !looks(program, words) {
+                // The body of a loop or a function, where the words are not known.
+                if in_a_body(words) { out.missed += 1 }
+                continue
+            }
+            let found: Option<Vec<LineStep>> = if !plain { .None } else if prints_files(words) { printed(statement, stages, folder) } else { asks(statement, stages, folder) }
+            if found is .Some(list) {
+                for step in list { out.steps.push(step.clone()) }
+            } else {
+                out.missed += 1
+            }
+        }
+    }
+    if out.steps.len() + out.missed != 1 { out.alone = false }
+    .Some(out)
+}
+
+fn searches(program: str, words: Vec<str>) -> bool {
+    (program == "rg" || program == "grep" || (program == "git" && words.contains("grep"))) && !words.contains("--files")
+}
+
+fn looks(program: str, words: Vec<str>) -> bool {
+    if prints_files(words) || one_of(program, ["ls", "fd", "rg"]) { return true }
+    if program == "wc" { return words.contains("-l") }
+    program == "git" && words.len() > 1 && one_of(words[1], ["ls-files", "status", "log", "diff", "show"])
+}
+
+fn in_a_body(words: Vec<str>) -> bool {
+    if !one_of(words[0], ["do", "then", "else"]) && !words[0].ends_with("(){") { return false }
+    for i in 1..words.len() {
+        if one_of(vein.output.program_name(words[i]), ["rg", "grep", "sed", "cat", "awk", "head"]) { return true }
+    }
+    false
+}
+
+/// `whole` turns false when the search's lines do not all come through in order.
+fn one_search(statement: str, stages: Vec<Vec<str>>, folder: str, mut whole: bool) -> Option<Asked> {
+    let .Some(asked) = asked_by(statement, stages[0], folder) else { return .None }
+    // A shell may drop a `\` or expand a brace outside quotes, so what was asked is not certain.
+    if asked.pattern.contains("\\") && bare(statement, '\\') { return .None }
+    if asked.pattern.contains("{") && !quoted(statement, asked.pattern) && bare(statement, '{') { return .None }
+    let .Some(more) = passed_on(stages, 1, mut whole) else { return .None }
+    for a in more { asked.more.push(a.clone()) }
+    .Some(asked)
+}
+
+/// What the commands after a search or a listing do to its lines, as options of a step. Nothing
+/// when one of them does what no option does.
+fn passed_on(stages: Vec<Vec<str>>, first: u64, mut whole: bool) -> Option<Vec<Arg>> {
+    let out: Vec<Arg> = []
+    let keep: Vec<str> = []
+    let drop: Vec<str> = []
+    let limit: Option<u64> = .None
+    let width: Option<u64> = .None
+    for i in first..stages.len() {
+        let words = stages[i].clone()
+        let program = vein.output.program_name(words[0])
+        if program == "rg" || program == "grep" {
+            // What comes after a cut to the first lines only sees those.
+            if limit.is_some() { return .None }
+            let .Some(f) = filter_of(words) else { return .None }
+            if f.numbers { whole = false }
+            if f.drops { drop.push(f.expression) } else { keep.push(f.expression) }
+        } else if program == "head" {
+            if !only_counts(words) { return .None }
+            if lines_of_head(words) is .Some(n) { limit = .Some(std.num.min(limit ?? n, n)) }
+        } else if program == "cut" {
+            if cut_width(words) is .Some(n) { width = .Some(n) } else { whole = false }
+        } else if program == "tail" || program == "sort" {
+            if program == "tail" && !only_counts(words) { return .None }
+            whole = false
+        } else if !(program == "cat" && words.len() == 1) { return .None }
+    }
+    if keep.len() > 1 { return .None }
+    if !keep.is_empty() { out.push(Arg.text("and", keep[0])) }
+    if !drop.is_empty() {
+        // One sign for ignoring case counts for the whole expression.
+        let folded = drop.filter { d => d.starts_with("(?i)") }
+        if !folded.is_empty() && folded.len() != drop.len() { return .None }
+        out.push(Arg.text("not", if folded.is_empty() { std.text.join(drop, "|") } else { "(?i)${std.text.join(drop, "|").replace("(?i)", "")}" }))
+    }
+    if limit is .Some(n) { out.push(Arg.number("limit", n)) }
+    if width is .Some(n) { out.push(Arg.number("width", n)) }
+    .Some(out)
+}
+
+struct Filter {
+    expression: str
+    drops: bool
+    /// It puts numbers of its own before the lines.
+    numbers: bool
+}
+
+/// `grep -v x` and its kind, given lines by a pipe.
+fn filter_of(words: Vec<str>) -> Option<Filter> {
+    let rg = vein.output.program_name(words[0]) == "rg"
+    let syntax: vein.output.Syntax = if rg { .Ripgrep } else { .Basic }
+    let out = Filter { expression: "", drops: false, numbers: false }
+    let folds = false
+    let patterns: Vec<str> = []
+    for i in 1..words.len() {
+        let w = words[i].clone()
+        if !w.starts_with("-") || w.len() < 2 {
+            patterns.push(w)
+            continue
+        }
+        if w.starts_with("--") { return .None }
+        for at in 1..w.len() {
+            let b = w.byte(at)
+            if b == 'v' { out.drops = true }
+            else if b == 'i' { folds = true }
+            else if b == 'n' { out.numbers = true }
+            else if b == 'E' && !rg { syntax = .Extended }
+            else if b == 'F' { syntax = .Plain }
+            else { return .None }
+        }
+    }
+    if patterns.len() != 1 { return .None }
+    let .Some(own) = vein.output.own_pattern(patterns[0], syntax) else { return .None }
+    out.expression = "${if folds { "(?i)" } else { "" }}${vein.output.as_expression(own)}"
+    .Some(out)
+}
+
+fn lines_of_head(words: Vec<str>) -> Option<u64> {
+    if words.len() == 1 { return .Some(10) }
+    if words.contains("-c") { return .None }
+    let last = words[words.len() - 1].clone()
+    let text = if last.starts_with("-n") { last[2..last.len()].clone() } else if last.starts_with("-") { last[1..last.len()].clone() } else { last }
+    number(text)
+}
+
+/// The N of `cut -c1-N`.
+fn cut_width(words: Vec<str>) -> Option<u64> {
+    let range = if words.len() == 3 && (words[1] == "-c" || words[1] == "-b") { words[2].clone() }
+        else if words.len() == 2 && (words[1].starts_with("-c") || words[1].starts_with("-b")) { words[1][2..words[1].len()].clone() }
+        else { "" }
+    if range.starts_with("1-") { number(range[2..range.len()]) } else if range.starts_with("-") { number(range[1..range.len()]) } else { .None }
+}
+
+/// Files that a command prints, or a search in them.
+fn printed(statement: str, stages: Vec<Vec<str>>, folder: str) -> Option<Vec<LineStep>> {
+    let search = stages.len()
+    for i in 1..stages.len() {
+        let program = vein.output.program_name(stages[i][0])
+        if search == stages.len() && (program == "rg" || program == "grep") { search = i }
+    }
+    let .Some(reads) = file_reads(stages.slice(0, search), folder) else { return .None }
+    let out: Vec<LineStep> = []
+    if search == stages.len() {
+        for r in reads { out.push(.Read(r.clone())) }
+        return .Some(out)
+    }
+    if reads.len() != 1 { return .None }
+    // The same search of the file itself.
+    let words = stages[search].clone()
+    words.push(reads[0].file.clone())
+    let .Some(asked) = asked_by(statement, words, folder) else { return .None }
+    if asked.pattern.starts_with("^") && numbers_lines(stages, search) { return .None }
+    if !quoted(statement, asked.pattern) && (asked.pattern.contains("\\") || asked.pattern.contains("{")) { return .None }
+    if reads[0].ranges != [all_lines()] { for a in range_args(reads[0].ranges) { asked.more.push(a.clone()) } }
+    let whole = true
+    let .Some(more) = passed_on(stages, search + 1, mut whole) else { return .None }
+    for a in more { asked.more.push(a.clone()) }
+    out.push(.Search(asked))
+    .Some(out)
+}
+
+fn numbers_lines(stages: Vec<Vec<str>>, before: u64) -> bool {
+    for i in 0..before {
+        if stages[i].contains("-n") && vein.output.program_name(stages[i][0]) == "cat" { return true }
+        if one_of(vein.output.program_name(stages[i][0]), ["nl", "awk"]) { return true }
+    }
+    false
+}
+
+/// `ls`, `fd`, `wc -l`, `git ls-files`, `git status`, `git log`, `git diff` and `git show`.
+fn asks(statement: str, stages: Vec<Vec<str>>, folder: str) -> Option<Vec<LineStep>> {
+    let words = stages[0].clone()
+    let program = vein.output.program_name(words[0])
+    let whole = true
+    let .Some(more) = passed_on(stages, 1, mut whole) else { return .None }
+    let ask = Ask { kind: "", subject: ".", at_path: false, places: [], folder: folder.clone(), more: more.clone() }
+    let named: Vec<str> = []
+    let flags: Vec<str> = []
+    let git = program == "git"
+    let i: u64 = if git { 2 } else { 1 }
+    let after_dashes = false
+    let revisions: Vec<str> = []
+    while i < words.len() {
+        let w = words[i].clone()
+        i += 1
+        if w == "--" { after_dashes = true }
+        else if w.starts_with("-") && !after_dashes {
+            if (w == "-S" || w == "-n" || w == "-e") && i < words.len() {
+                flags.push("$w${words[i]}")
+                i += 1
+            } else { flags.push(w) }
+        }
+        else if git && !after_dashes && (words[1] == "diff" || words[1] == "show") && like_revision(w) { revisions.push(w) }
+        else { named.push(w) }
+    }
+    if program == "ls" {
+        if !(flags.filter { f => !one_of(f, ["-1", "-a", "-F", "-p"]) }).is_empty() { return .None }
+        let out: Vec<LineStep> = []
+        if named.is_empty() { named.push(".") }
+        for path in named {
+            if has_wildcard(path) || path.contains("{") || path.starts_with("~") { return .None }
+            let one = ask.clone()
+            one.kind = "list"
+            one.subject = path.clone()
+            one.at_path = true
+            one.more = without(more, ["width", "limit"])
+            out.push(.Look(one))
+        }
+        return .Some(out)
+    }
+    for path in named {
+        if program == "fd" && path == named[0] { continue }
+        if path.starts_with("~") { return .None }
+        if git && (bare(statement, '*') && !quoted(statement, path)) && has_wildcard(path) && !path.contains("/") { return .None }
+        if git && (quoted(statement, path) || !has_wildcard(path)) {
+            let .Some(place) = git_place(path) else { return .None }
+            ask.places.push(place)
+        } else {
+            for place in expanded(path) { ask.places.push(place.clone()) }
+        }
+    }
+    if ask.places.len() > PLACES_MAX { return .None }
+    if program == "wc" {
+        if flags != ["-l"] || named.is_empty() { return .None }
+        ask.kind = "files"
+        ask.more.push(Arg.text("show", "count"))
+        return .Some([.Look(ask)])
+    }
+    ask.more = without(more, ["width"])
+    if program == "fd" {
+        if named.is_empty() || !(flags.filter { f => !one_of(f, ["-i", "-tf", "-H"]) }).is_empty() { return .None }
+        let .Some(own) = vein.output.own_pattern(named[0], .Ripgrep) else { return .None }
+        ask.kind = "files"
+        // It looks at the name alone.
+        ask.subject = "(${vein.output.as_expression(own)})[^/]*$$"
+        ask.more.push(Arg.on("regex"))
+        // Without a capital it ignores case by itself.
+        if flags.contains("-i") || std.text.ascii_lower_str(named[0]) == named[0] { ask.more.push(Arg.on("ignore_case")) }
+        return .Some([.Look(ask)])
+    }
+    if program == "rg" || (git && words[1] == "ls-files") {
+        if !(flags.filter { f => f != "--files" }).is_empty() { return .None }
+        ask.kind = "files"
+        // The first filter is what was looked for.
+        for a in ask.more {
+            if a.name != "and" { continue }
+            let text: str = std.json.decode(a.value) ?? ""
+            let folded = text.starts_with("(?i)")
+            ask.subject = if folded { text[4..text.len()].clone() } else { text }
+            if folded { ask.more.push(Arg.on("ignore_case")) }
+            ask.more.push(Arg.on("regex"))
+            break
+        }
+        ask.more = without(ask.more, ["and"])
+        return .Some([.Look(ask)])
+    }
+    if words[1] == "status" {
+        if !(flags.filter { f => !one_of(f, ["--short", "-s", "--porcelain"]) }).is_empty() || flags.is_empty() { return .None }
+        ask.kind = "changes"
+        ask.subject = "working"
+        ask.more = without(ask.more, ["limit"])
+        return .Some([.Look(ask)])
+    }
+    if words[1] == "log" { return log_step(ask, flags) }
+    if !(flags.filter { f => !(f == "--stat" || f.starts_with("--format=") || f.starts_with("--date=") || f == "--no-color") }).is_empty() || revisions.len() > 1 { return .None }
+    ask.kind = "changes"
+    ask.subject = revisions.get_cloned(0) ?? (if words[1] == "show" { "HEAD" } else { "working" })
+    // `git diff X` compares with the files as they are, which only `working` does here.
+    if words[1] == "diff" && !ask.subject.contains("..") {
+        if revisions.len() == 1 && revisions[0] != "HEAD" { return .None }
+        ask.subject = "working"
+    }
+    if !flags.contains("--stat") { ask.more.push(Arg.on("whole")) }
+    ask.more = without(ask.more, ["limit"])
+    .Some([.Look(ask)])
+}
+
+fn without(args: Vec<Arg>, names: Vec<str>) -> Vec<Arg> { args.filter { a => !names.contains(a.name) } }
+
+/// A log without a number shows every commit.
+const LOG_LIMIT: u64 = 50
+
+fn log_step(move ask: Ask, flags: Vec<str>) -> Option<Vec<LineStep>> {
+    ask.kind = "log"
+    let limit: Option<u64> = .None
+    for f in flags {
+        if f == "--oneline" || f.starts_with("--format=") || f.starts_with("--pretty=") || f.starts_with("--date=") || f == "--no-color" { continue }
+        if f.starts_with("-S") && f.len() > 2 {
+            ask.more.push(Arg.text("text", f[2..f.len()]))
+            continue
+        }
+        let .Some(n) = number(if f.starts_with("-n") { f[2..f.len()].clone() } else { f[1..f.len()].clone() }) else { return .None }
+        limit = .Some(n)
+    }
+    if without(ask.more, ["limit"]).len() == ask.more.len() { ask.more.push(Arg.number("limit", limit ?? LOG_LIMIT)) }
+    if ask.places.len() == 1 && !ask.places[0].glob && !ask.places[0].left_out {
+        ask.subject = ask.places[0].text.clone()
+        ask.at_path = true
+        ask.places = []
+    }
+    .Some([.Look(ask)])
+}
+
+fn like_revision(word: str) -> bool {
+    if word.starts_with("HEAD") || word.contains("..") || word.contains("~") || word.contains("^") { return true }
+    if word.len() < 7 || word.len() > 40 { return false }
+    for i in 0..word.len() {
+        let b = word.byte(i)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false }
+    }
+    true
+}
+
+/// The parts of a line that run one after the other: split at `;`, `&&`, `||` and new lines outside quotes.
+fn statements(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let quote: u8 = 0
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < line.len() {
+        let b = line.byte(i)
+        let next: u8 = if i + 1 < line.len() { line.byte(i + 1) } else { 0 }
+        let size: u64 = 1
+        if b == '\\' && quote != '\'' && (next == '"' || next == '\\' || (quote == 0 && next != 0)) {
+            size = 2
+        } else if quote != 0 {
+            if b == quote { quote = 0 }
+        } else if b == '"' || b == '\'' {
+            quote = b
+        } else if b == ';' || b == '\n' || ((b == '&' || b == '|') && next == b) {
+            out.push(line[from..i].trim().clone())
+            size = if b == '&' || b == '|' { 2 } else { 1 }
+            from = i + size
+        }
+        i += size
+    }
+    out.push(line[from..line.len()].trim().clone())
+    out.filter { s => !s.is_empty() }
+}
+
+/// `head` with a file reads that file and not the search.
+fn only_counts(words: Vec<str>) -> bool {
+    for i in 1..words.len() {
+        let count: Option<u64> = try std.num.parse_u64(words[i])
+        if !words[i].starts_with("-") && count.is_none() { return false }
+    }
+    true
+}
+
+/// False when the shell changes the words of a line in a way that is not followed here.
+fn reads_plainly(line: str) -> bool {
+    let quote: u8 = 0
+    // Where a `{a,b}` ends, which Vein's search spells out the same way.
+    let brace_end: u64 = 0
+    for i in 0..line.len() {
+        let b = line.byte(i)
+        let next: u8 = if i + 1 < line.len() { line.byte(i + 1) } else { 0 }
+        if quote == '\'' {
+            if b == '\'' { quote = 0 }
+            continue
+        }
+        if b == '`' { return false }
+        if b == '$' && (vein.output.is_letter_or_digit(next) || vein.output.one_byte_of("_{(", next) || (quote == 0 && vein.output.one_byte_of("'\"", next))) { return false }
+        if quote == '"' {
+            if b == '\\' && vein.output.one_byte_of("\\$", next) { return false }
+            if b == '"' && !(i > 0 && line.byte(i - 1) == '\\') { quote = 0 }
+        } else if b == '"' || b == '\'' {
+            quote = b
+        } else if b == '{' && choices_end(line, i) > i {
+            brace_end = choices_end(line, i)
+        } else if b == '}' && i == brace_end && i > 0 {
+            continue
+        } else if vein.output.one_byte_of("(){}<", b) || (b == '\\' && vein.output.one_byte_of("\"'\\\n\r ", next)) {
+            return false
+        }
+    }
+    quote == 0
+}
+
+/// Where the `{a,b}` that starts at `from` ends, or 0 when it is something else.
+fn choices_end(line: str, from: u64) -> u64 {
+    let comma = false
+    for i in from + 1..line.len() {
+        let b = line.byte(i)
+        if b == '}' { return if comma { i } else { 0 } }
+        if b == ',' { comma = true }
+        if vein.output.one_byte_of(" \t\"'{;|&$$", b) { return 0 }
+    }
+    0
+}
+
+/// Whether a word stands between quotes of its own.
+fn quoted(line: str, word: str) -> bool { line.contains("'$word'") || line.contains("\"$word\"") }
+
+/// Whether `mark` stands outside quotes, other than in a `--name=value`, which a shell leaves alone.
+fn bare(line: str, mark: u8) -> bool {
+    let quote: u8 = 0
+    let word: u64 = 0
+    for i in 0..line.len() {
+        let b = line.byte(i)
+        if quote != 0 {
+            if b == quote && !(quote == '"' && line.byte(i - 1) == '\\') { quote = 0 }
+        } else if b == '"' || b == '\'' {
+            quote = b
+        } else if b == ' ' || b == '\t' {
+            word = i + 1
+        } else if b == mark && (mark == '\\' || !line[word..i].starts_with("--")) {
+            return true
+        }
+    }
+    false
+}
+
+fn has_wildcard(text: str) -> bool { text.contains("*") || text.contains("?") || text.contains("[") }
+
+/// The places that ripgrep's `-g` and grep's `--include` mean. A name without a folder counts at any
+/// depth; `*` in a folder's place stays in that folder, which only a glob with `**` says to Vein.
+fn name_glob(glob: str) -> Option<Place> {
+    let left_out = glob.starts_with("!")
+    let text = if left_out { glob[1..glob.len()].clone() } else { glob.clone() }
+    if text.is_empty() || text.starts_with("/") || text.contains("\\") || text.contains("..") || text.contains("!") { return .None }
+    if text.ends_with("/") { return if left_out && !text[0..text.len() - 1].contains("/") { .Some(any_folder(text[0..text.len() - 1])) } else { .None } }
+    if text.contains("/") { return if text.contains("**") { .Some(Place { text, glob: true, left_out }) } else { .None } }
+    if text.starts_with("*.") { return .Some(Place { text, glob: true, left_out }) }
+    if left_out && !has_wildcard(text) && !text.contains(".") { return .Some(any_folder(text)) }
+    .Some(Place { text: "**/$text", glob: true, left_out })
+}
+
+fn any_folder(name: str) -> Place { Place { text: "**/$name/**", glob: true, left_out: true } }
+
+/// A path in which the shell put file names for a wildcard: there `*` stays in its folder.
+fn expanded(text: str) -> Vec<Place> {
+    if !has_wildcard(text) { return [Place.path(text)] }
+    if text.ends_with("/") { return [Place { text: "$text**", glob: true, left_out: false }] }
+    let out: Vec<Place> = [Place { text: text.clone(), glob: true, left_out: false }]
+    let parts = text.split("/")
+    // A last part such as `film*` may be a folder, all of which is meant.
+    if has_wildcard(parts[parts.len() - 1]) && !parts[parts.len() - 1].contains(".") { return out }
+    parts[parts.len() - 1] = "*/**"
+    out.push(Place { text: std.text.join(parts, "/"), glob: true, left_out: true })
+    out
+}
+
+/// The files of a ripgrep file type, for the types that are only an ending.
+fn type_globs(name: str) -> Vec<Place> {
+    let endings: Vec<str> = if name == "rust" || name == "rs" { ["*.rs"] }
+        else if name == "go" { ["*.go"] }
+        else if name == "py" || name == "python" { ["*.py", "*.pyi"] }
+        else if name == "ts" || name == "typescript" { ["*.ts", "*.tsx", "*.cts", "*.mts"] }
+        else { [] }
+    let out: Vec<Place> = []
+    for text in endings { out.push(Place { text: text.clone(), glob: true, left_out: false }) }
+    out
+}
+
+/// One of `git grep`'s own places.
+fn git_place(text: str) -> Option<Place> {
+    let rest = text.clone()
+    let left_out = false
+    for mark in [":!", ":^", ":(exclude)"] {
+        if !left_out && text.starts_with(mark) {
+            left_out = true
+            rest = text[mark.len()..text.len()].clone()
+        }
+    }
+    if rest.is_empty() || rest.starts_with(":") { return .None }
+    if !has_wildcard(rest) { return .Some(Place { text: rest, glob: false, left_out }) }
+    // Git's `**` is a plain `*` unless told otherwise. The two agree only at the end of a path.
+    let body = if rest.ends_with("/**") { rest[0..rest.len() - 3].clone() } else { rest.clone() }
+    if body.contains("**") || rest.contains("..") || rest.contains("\\") || rest.starts_with("/") || rest.starts_with(".") { return .None }
+    .Some(Place { text: rest, glob: true, left_out })
+}
+
+/// The places of a search that names both folders and globs, which has to match one of each.
+fn both(paths: Vec<Place>, globs: Vec<Place>) -> Option<Vec<Place>> {
+    let wanted = endings_as_one(globs.filter { g => !g.left_out })
+    let out: Vec<Place> = []
+    if wanted.is_empty() || paths.is_empty() {
+        for p in if wanted.is_empty() { paths } else { wanted } { out.push(p.clone()) }
+    } else {
+        for p in paths {
+            let base = p.text.replace("\\", "/")
+            while base.ends_with("/") { base = base[0..base.len() - 1].clone() }
+            while base.starts_with("./") { base = base[2..base.len()].clone() }
+            let parts = base.split("/")
+            let last = parts[parts.len() - 1].clone()
+            // A file that is named counts whatever the globs say.
+            if p.left_out || p.glob || (last.contains(".") && !last.starts_with(".")) {
+                out.push(p.clone())
+                continue
+            }
+            for g in wanted {
+                if g.text.contains("/") && !g.text.starts_with("**/") { return .None }
+                let text = if base == "." || base.is_empty() { g.text.clone() } else { "$base/${g.text}" }
+                out.push(Place { text, glob: true, left_out: false })
+            }
+        }
+    }
+    for g in globs {
+        if g.left_out { out.push(g.clone()) }
+    }
+    if out.len() > PLACES_MAX { return .None }
+    .Some(out)
+}
+
+/// `*.md` and `*.js` as `*.{md,js}`.
+fn endings_as_one(globs: Vec<Place>) -> Vec<Place> {
+    let endings: Vec<str> = []
+    for g in globs {
+        if !g.text.starts_with("*.") || g.text.contains("{") || g.text.contains("/") { return globs.clone() }
+        endings.push(g.text[2..g.text.len()].clone())
+    }
+    if endings.len() < 2 { return globs.clone() }
+    let text = "*.{"
+    text.push(std.text.join(endings, ","))
+    text.push("}")
+    [Place { text, glob: true, left_out: false }]
+}
+
+/// What `rg`, `grep` or `git grep` was asked for. An option that is not known here to leave the
+/// matching lines alone means nothing is.
+fn asked_by(statement: str, words: Vec<str>, folder: str) -> Option<Asked> {
+    let program = vein.output.program_name(words[0])
+    let rg = program == "rg"
+    let git = program == "git"
+    if git && (words.len() < 2 || words[1] != "grep") { return .None }
+    let syntax: vein.output.Syntax = if rg { .Ripgrep } else { .Basic }
+    let recursive = rg || git
+    let ignore_case = false
+    let smart = false
+    let word = false
+    let before: u64 = 0
+    let after: u64 = 0
+    let show = ""
+    let patterns: Vec<str> = []
+    let named: Vec<str> = []
+    let globs: Vec<Place> = []
+    let i: u64 = if git { 2 } else { 1 }
+    while i < words.len() {
+        let w = words[i].clone()
+        i += 1
+        if !w.starts_with("-") {
+            named.push(w)
+        } else if w == "--" {
+            while i < words.len() {
+                named.push(words[i].clone())
+                i += 1
+            }
+        } else if w == "-e" || (rg && one_of(w, ["--color", "-g", "--glob", "-t", "--type", "-r"])) {
+            if i >= words.len() { return .None }
+            let value = words[i].clone()
+            i += 1
+            if w == "-e" { patterns.push(value) }
+            // The whole match in place of itself.
+            else if w == "-r" { if value != "$$0" { return .None } }
+            else if w == "--color" { if value != "never" { return .None } }
+            else if w == "-g" || w == "--glob" {
+                let .Some(place) = name_glob(value) else { return .None }
+                globs.push(place)
+            } else {
+                let endings = type_globs(value)
+                if endings.is_empty() { return .None }
+                for place in endings { globs.push(place.clone()) }
+            }
+        } else if (rg && w.starts_with("--glob=")) || (!rg && !git && (w.starts_with("--include=") || w.starts_with("--exclude=") || w.starts_with("--exclude-dir="))) {
+            let parts = w.split("=")
+            if parts.len() != 2 { return .None }
+            let given = if parts[0] == "--exclude" { "!${parts[1]}" } else if parts[0] == "--exclude-dir" { "!${parts[1]}/" } else { parts[1].clone() }
+            let .Some(place) = name_glob(given) else { return .None }
+            globs.push(place)
+        } else if w.starts_with("--") {
+            if w == "--ignore-case" { ignore_case = true }
+            else if w == "--fixed-strings" { syntax = .Plain }
+            else if w == "--word-regexp" { word = true }
+            else if w == "--smart-case" && rg { smart = true }
+            else if w == "--extended-regexp" && !rg { syntax = .Extended }
+            else if w == "--recursive" && !rg { recursive = true }
+            else if !one_of(w, ["--line-number", "--no-heading", "--with-filename", "--color=never"])
+                && !(rg && one_of(w, ["--hidden", "--no-messages"])) && !(git && w == "--untracked") { return .None }
+        } else {
+            for at in 1..w.len() {
+                let b = w.byte(at)
+                if vein.output.one_byte_of("ABC", b) {
+                    // The number is the rest of the word, or the next word.
+                    let joined = at + 1 < w.len()
+                    if !joined && i >= words.len() { return .None }
+                    let .Some(n) = number(if joined { w[at + 1..w.len()].clone() } else { words[i].clone() }) else { return .None }
+                    if !joined { i += 1 }
+                    if b != 'A' { before = n }
+                    if b != 'B' { after = n }
+                    break
+                }
+                if b == 'i' { ignore_case = true }
+                else if b == 'l' { show = "files" }
+                else if b == 'c' { show = "count" }
+                else if b == 'F' { syntax = .Plain }
+                else if b == 'w' { word = true }
+                else if b == 'S' && rg { smart = true }
+                else if b == 'E' && !rg { syntax = .Extended }
+                else if b == 'P' { syntax = .Ripgrep }
+                else if (b == 'r' || b == 'R') && !rg { recursive = true }
+                else if !(b == 'n' || b == 'H' || (b == 's' && !git) || (b == 'I' && !rg)) { return .None }
+            }
+            if w.len() == 1 { return .None }
+        }
+    }
+    if patterns.is_empty() && !named.is_empty() {
+        patterns.push(named[0].clone())
+        named = named.slice(1, named.len())
+    }
+    // `grep` without -r or a file reads what is piped to it, not the project.
+    if patterns.len() != 1 || (!recursive && named.is_empty()) { return .None }
+    let pattern = patterns[0].clone()
+    if word {
+        if !vein.context.is_identifier(pattern) || pattern.contains("$$") { return .None }
+        pattern = "\\b$pattern\\b"
+        syntax = .Extended
+    }
+    if syntax == .Ripgrep && pattern.starts_with("(?i)") {
+        pattern = pattern[4..pattern.len()].clone()
+        ignore_case = true
+    }
+    if smart && std.text.ascii_lower_str(patterns[0]) == patterns[0] { ignore_case = true }
+    if (globs.filter { g => !g.left_out || has_wildcard(g.text) }).len() > 0 && !rg && !git && bare(statement, '*') { return .None }
+    let paths: Vec<Place> = []
+    for text in named {
+        if text.starts_with("~") || text.contains("$$") { return .None }
+        if git && (quoted(statement, text) || !has_wildcard(text)) {
+            let .Some(place) = git_place(text) else { return .None }
+            paths.push(place)
+        } else if git && !text.contains("/") {
+            // The shell expands this one only when a file here fits it.
+            return .None
+        } else {
+            for place in expanded(text) { paths.push(place.clone()) }
+        }
+    }
+    for g in globs {
+        // An unquoted glob after `-g` may have been expanded too.
+        if rg && bare(statement, '*') && has_wildcard(g.text) && !unexpanded(statement, g.text) { return .None }
+    }
+    let .Some(places) = both(paths, globs) else { return .None }
+    let more: Vec<Arg> = []
+    if before == after && after > 0 { more.push(Arg.number("context", after)) } else {
+        if before > 0 { more.push(Arg.number("before", before)) }
+        if after > 0 { more.push(Arg.number("after", after)) }
+    }
+    if !show.is_empty() { more.push(Arg.text("show", show)) }
+    .Some(Asked { pattern, syntax, ignore_case, places, folder: folder.clone(), more })
+}
+
+/// Whether a glob, as it was taken over from an option, was quoted there.
+fn unexpanded(line: str, glob: str) -> bool {
+    let name = glob.clone()
+    if name.starts_with("**/") { name = name[3..name.len()].clone() }
+    if name.ends_with("/**") { name = name[0..name.len() - 3].clone() }
+    line.contains("$name'") || line.contains("$name\"") || line.contains("$name/'") || line.contains("$name/**'") || !has_wildcard(name)
+}

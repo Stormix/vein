@@ -41,9 +41,16 @@ pub fn strip_images(text: str) -> str {
     out
 }
 
-/// A path with `/` separators, made absolute against `cwd` when it is relative.
+/// A path with `/` separators, made absolute against `cwd` when it is relative. Git Bash writes
+/// `V:/dev` as `/v/dev`, which is read that way when `cwd` is on a drive.
 pub fn full_path(cwd: str, path: str) -> str {
     let p = path.replace("\\", "/")
+    let on_drive = cwd.len() > 1 && cwd.byte(1) == ':'
+    if on_drive && p.len() > 1 && p.byte(0) == '/' && is_letter(p.byte(1)) && (p.len() == 2 || p.byte(2) == '/') {
+        // In the letter case of `cwd`, so that the two compare equal.
+        let drive = if std.text.eq_ignore_ascii_case(p[1..2], cwd[0..1]) { cwd[0..1].clone() } else { p[1..2].clone() }
+        p = "$drive:${p[2..p.len()]}"
+    }
     let absolute = p.starts_with("/") || (p.len() > 1 && p.byte(1) == ':')
     let joined = if absolute {
         p
@@ -64,6 +71,8 @@ pub fn full_path(cwd: str, path: str) -> str {
     }
     std.text.join(parts, "/")
 }
+
+fn is_letter(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
 
 /// `path` relative to `root`, or `.None` when it is outside. Drive-letter paths ignore case.
 pub fn relative_to(root: str, path: str) -> Option<str> {

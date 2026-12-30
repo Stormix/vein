@@ -5,7 +5,7 @@
 
 [![Check](https://github.com/Stormix/vein/actions/workflows/check.yml/badge.svg)](https://github.com/Stormix/vein/actions/workflows/check.yml)
 [![License: AGPL v3](https://img.shields.io/badge/license-AGPL--3.0-df1f3a)](LICENSE)
-[![MCP server](https://img.shields.io/badge/MCP-33_tools-f4f0ee)](docs/tools.md)
+[![MCP server](https://img.shields.io/badge/MCP-34_tools-f4f0ee)](docs/tools.md)
 
 [Website](https://vein.stormix.dev) · [Install Vein](#install-vein) · [Try it](#try-it-with-an-agent) · [What works](tests/e2e/coverage.md) · [Documentation](#documentation)
 
@@ -71,7 +71,7 @@ Next, tell one agent “Remember in Vein that discounts are applied before tax.�
 - **Ask before you change.** Vein indexes your project in the background. Your agent can ask who calls a function, and your first message comes with a ranked map of the code.
 - **Hear about mistakes early.** New errors go back to the agent with the edit that caused them. `undo` takes the edit back.
 - **Read less.** Vein keeps the start and end of long output and saves the full text for 7 days. In a [replay](docs/measuring.md) of 14 days of one developer's Claude Code sessions, that cut tool output by 16.6%.
-- **Pick up where you left off.** Notes and a running log survive compaction and carry over between Claude Code and Codex.
+- **Pick up where you left off.** Notes are shared between Claude Code and Codex, and a running log of each chat survives compaction.
 - **Get a second opinion.** The `vein-goal` skill has a fresh agent review the work before it counts as done. Goals are saved, so you can pick one up after a restart.
 
 Vein also works when you run them in [T3 Code](https://t3.codes).

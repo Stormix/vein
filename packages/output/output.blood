@@ -2,7 +2,7 @@ namespace vein.output
 
 /// Which row of the cap table a result falls in.
 @derive(Eq, Show, Copy)
-pub enum Class { Read, Search, Git, Shell, GraphQuery, Script, Find, Navigate, Analyze, Folder, Mcp }
+pub enum Class { Read, Search, Git, Shell, GraphQuery, Find, Navigate, Analyze, Folder, Mcp, Look }
 
 /// A result longer than `cap` characters keeps its first `head` and last `tail` characters.
 @derive(Eq, Show, Copy)
@@ -30,9 +30,11 @@ pub fn limit_for(class: Class) -> Limit {
     match class {
         .Read => start_only(READ_CAP),
         .Search => start_only(SEARCH_CAP),
+        // They keep to it by themselves, so that they are not cut again.
+        .Look => start_only(vein.protocol.READING_CAP),
         .Git => Limit { cap: GIT_CAP, head: GIT_HEAD, tail: GIT_CAP - GIT_HEAD },
         .Shell => Limit { cap: SHELL_CAP, head: SHELL_HEAD, tail: SHELL_CAP - SHELL_HEAD },
-        .GraphQuery | .Script | .Mcp => start_only(GRAPH_CAP),
+        .GraphQuery | .Mcp => start_only(GRAPH_CAP),
         .Find | .Navigate | .Analyze => start_only(FIND_CAP),
         .Folder => start_only(FOLDER_CAP),
     }
@@ -67,8 +69,8 @@ fn shell_class(command: str) -> Class {
 /// Vein's own tools have their own rows; every other server's results share one.
 fn mcp_class(name: str) -> Class {
     if !name.starts_with("mcp__vein__") { return .Mcp }
-    if name.contains("graph") { .GraphQuery }
-    else if name.contains("script") { .Script }
+    if name == "mcp__vein__look" || name == "mcp__vein__explore_code" || name == "mcp__vein__run_script" { .Look }
+    else if name.contains("graph") { .GraphQuery }
     else if name.contains("search") { .Search }
     else if name.contains("find") { .Find }
     else if name.contains("navigate") { .Navigate }
@@ -84,12 +86,28 @@ fn tip(class: Class) -> str {
         .Git => "use -n, --stat or a path",
         .Shell => "filter the output or narrow the command",
         .Folder => "list a subfolder",
-        .GraphQuery | .Script | .Find | .Navigate | .Analyze | .Mcp => "ask the tool for less",
+        .GraphQuery | .Find | .Navigate | .Analyze | .Mcp | .Look => "ask the tool for less",
     }
 }
 
 fn char_width(c: u32) -> u64 {
     if c < 128 { 1 } else if c < 2048 { 2 } else if c < 65536 { 3 } else { 4 }
+}
+
+/// The most each of several texts may take of `room`, so that the long ones share what the short ones
+/// leave. Nothing when they all fit.
+pub fn fair_share(sizes: Vec<u64>, room: u64) -> Option<u64> {
+    let ascending = sizes.clone()
+    ascending.sort()
+    let left = room
+    let waiting = sizes.len()
+    for size in ascending {
+        let share = left / waiting
+        if size > share { return .Some(share) }
+        left -= size
+        waiting -= 1
+    }
+    .None
 }
 
 pub fn char_count(text: str) -> u64 {

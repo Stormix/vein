@@ -38,7 +38,9 @@ pub fn decide(event: vein.protocol.HookEvent, facts: Facts, switches: vein.proto
             // The log is the only copy of what was compacted away, so the map gets what it leaves.
             let used: u64 = if head.is_empty() { 0 } else { head.len() + 2 }
             let first: Vec<str> = if head.is_empty() { [] } else { [head] }
-            if fit(facts.log, event.agent, mut used) is .Some(log) { first.push(log) }
+            if source == .Compact {
+                if fit(facts.log, event.agent, mut used) is .Some(log) { first.push(log) }
+            }
             let shown: Option<str> = if source == .Compact && switches.map { map(facts, "", left(event.agent, used)) } else { .None }
             if shown.is_some() { session.map_due = false }
             out.decision.add_context = joined(std.text.join(first, "\n\n"), shown, [])
@@ -198,10 +200,19 @@ fn after_tool(agent: vein.protocol.Agent, folder: str, tool: vein.protocol.ToolC
     if switches.search {
         if fresh_answer(agent, folder, tool, facts, mut session) is .Some(found) { out.decision.add_context = .Some(found.text.clone()) }
     }
-    let found: Option<Ordered> = if switches.search { ordered(agent, folder, tool, facts) } else { .None }
+    let line: Option<Line> = if switches.search { line_of(folder, tool) } else { .None }
+    let said: Option<LineCall> = if line is .Some(l) { line_call(agent, facts.root, l) } else { .None }
+    let chained: Option<str> = if switches.search { chain_note(agent, folder, tool, line, facts.root, mut session) } else { .None }
+    let batched = if line is .Some(l) { !l.alone } else { false }
+    let call: Option<str> = if said is .Some(c) { if batched { .None } else { .Some(c.call.clone()) } } else { .None }
+    let found: Option<Ordered> = .None
+    if line is .Some(l) { if call is .Some(c) { found = ordered(l, tool, facts, c) } }
     if switches.hints {
-        let reminder = tools_reminder(agent, folder, tool, mut session)
-        if found.is_none() { add_context(mut out, reminder) }
+        let reminder = tools_reminder(agent, folder, tool, call, mut session)
+        if found.is_none() && chained.is_none() && !(batched && said.is_some()) { add_context(mut out, reminder) }
+    }
+    if chained.is_some() { add_context(mut out, chained) } else if batched {
+        if said is .Some(c) { add_context(mut out, .Some(line_note(c))) }
     }
     let shown: Option<Shown> = .None
     if found is .Some(o) {

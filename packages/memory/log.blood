@@ -4,8 +4,6 @@ namespace vein.memory
 pub const LOG_BYTES: u64 = 8000
 /// Entries kept per session, the task not counted.
 pub const LOG_KEEP: u64 = 400
-/// The other agent carries the log over when it starts this soon after.
-pub const CARRY_OVER_MS: u64 = 1800000
 
 const ENTRY_BYTES: u64 = 300
 /// The task and later requests are kept nearly whole: their last sentence is often a rule.
@@ -14,7 +12,7 @@ const PLAN_BYTES: u64 = 1500
 
 /// In the order the sections are written.
 @derive(Eq, Show, Copy)
-pub enum LogKind { Task, Requirement, Plan, Environment, FileEdited, FileRead, Decision, Fix, OpenFailure, Command, Discovery, Note, Background }
+pub enum LogKind { Task, Requirement, Plan, Environment, FileEdited, FileRead, Decision, Fix, OpenFailure, Command, Discovery, Note }
 
 pub fn LogKind.name(k: LogKind) -> str {
     match k {
@@ -30,7 +28,6 @@ pub fn LogKind.name(k: LogKind) -> str {
         .Command => "command",
         .Discovery => "discovery",
         .Note => "note",
-        .Background => "background",
     }
 }
 
@@ -48,12 +45,11 @@ fn LogKind.title(k: LogKind) -> str {
         .Command => "Commands",
         .Discovery => "Discoveries",
         .Note => "Notes",
-        .Background => "From the session before this one, which may be unrelated",
     }
 }
 
 fn all_kinds() -> Vec<LogKind> {
-    [.Task, .Requirement, .Plan, .Environment, .FileEdited, .FileRead, .Decision, .Fix, .OpenFailure, .Command, .Discovery, .Note, .Background]
+    [.Task, .Requirement, .Plan, .Environment, .FileEdited, .FileRead, .Decision, .Fix, .OpenFailure, .Command, .Discovery, .Note]
 }
 
 /// An entry with the same kind and key as an earlier one replaces it.
@@ -394,53 +390,16 @@ pub fn render_log(rows: Vec<vein.store.LogRow>, dropped: u64, budget: u64) -> st
 
 /// The current log of a session; empty when it has none.
 pub fn session_log(mut s: vein.store.Store, session: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
-    let rows = vein.store.log_rows(mut s, session)?
+    // A log kept by an earlier Vein can hold entries copied from another session.
+    let rows = vein.store.log_rows(mut s, session)?.filter { r => r.kind != "background" }
     let dropped = vein.store.log_dropped(mut s, session)?
     render_log(rows, dropped, LOG_BYTES)
 }
 
-/// Copies the other agent's recent log into a session that is just starting.
-fn carry_over(mut s: vein.store.Store, root: str, event: vein.protocol.HookEvent, now_ms: u64) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
-    if !vein.store.log_rows(mut s, event.session_id)?.is_empty() { return .None }
-    let since = if now_ms > CARRY_OVER_MS { now_ms - CARRY_OVER_MS } else { 0 }
-    for other in vein.store.other_agent_sessions(mut s, project_key(root), event.agent.name(), since)? {
-        // A session nobody asked anything of has nothing to hand over.
-        if vein.store.has_log_kind(mut s, other.session, LogKind.Task.name())? {
-            vein.store.begin(mut s)?
-            errdefer vein.store.rollback(mut s)
-            let text = copy_log(mut s, root, event, other, now_ms)?
-            vein.store.commit(mut s)?
-            return text
-        }
-    }
-    .None
-}
-
-fn copy_log(mut s: vein.store.Store, root: str, event: vein.protocol.HookEvent, other: vein.store.LogSession, now_ms: u64) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let rows = vein.store.log_rows(mut s, other.session)?
-    let who = vein.store.LogSession { session: event.session_id.clone(), project: project_key(root), agent: event.agent.name() }
-    vein.store.touch_log(mut s, who, now_ms)?
-    for r in rows {
-        // Only the other session's own work: not where it ran, nor what it was itself handed.
-        if r.kind == LogKind.Environment.name() || r.kind == LogKind.Background.name() { continue }
-        let body = "${r.kind}: ${r.body}"
-        vein.store.append_log(mut s, event.session_id, vein.store.LogRow { kind: LogKind.Background.name(), key: "${r.kind}/${r.key}", body, at_ms: r.at_ms })?
-    }
-    vein.store.add_log_dropped(mut s, event.session_id, vein.store.log_dropped(mut s, other.session)?)?
-    let from = other.agent.clone()
-    let text = "Carried over from a $from session in this project.\n"
-    text.push(session_log(mut s, event.session_id)?)
-    .Some(text)
-}
-
-/// The text to add to the agent's context when a session starts: the log after compaction, or what
-/// carries over from the other agent. `record` keeps the event itself.
-pub fn at_start(mut s: vein.store.Store, root: str, event: vein.protocol.HookEvent, now_ms: u64) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
-    if event.kind != .SessionStart || event.agent_id.is_some() { return .None }
-    if event.source == .Some(.Compact) {
-        let text = session_log(mut s, event.session_id)?
-        return if text.is_empty() { .None } else { .Some(text) }
-    }
-    if event.source == .Some(.Startup) { return carry_over(mut s, root, event, now_ms)? }
-    .None
+/// The text to add to the agent's context when a session starts: its own log, after a compaction.
+/// Work of any other session never goes in, since nothing says the two are related.
+pub fn at_start(mut s: vein.store.Store, event: vein.protocol.HookEvent) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if event.kind != .SessionStart || event.agent_id.is_some() || event.source != .Some(.Compact) { return .None }
+    let text = session_log(mut s, event.session_id)?
+    if text.is_empty() { .None } else { .Some(text) }
 }

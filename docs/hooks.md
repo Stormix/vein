@@ -2,7 +2,7 @@
 
 A hook runs when something happens in the agent. `vein.exe` reads the agent's message, asks the service what to do, and prints the reply. No reply means "carry on".
 
-![One chat from start to compaction, with what Vein adds at each hook: the last session's log at the start, the map and lookups with a message, a shorter result and hints after a tool call, the map for a subagent, and the map and running log after compaction.](media/one-chat.svg)
+![One chat from start to compaction, with what Vein adds at each hook: the notes on its tools at the start, the map and lookups with a message, a shorter result and hints after a tool call, the map for a subagent, and the map and running log after compaction.](media/one-chat.svg)
 
 ## Claude Code
 
@@ -10,7 +10,7 @@ Vein registers seven events. There is no matcher, so tool events fire for every 
 
 | Event | What Vein does |
 | --- | --- |
-| `SessionStart` | Adds the note that long results are cut (not on `resume`). On `compact` and `clear` it forgets what was read. After `compact` it adds the map and the running log. In a new session it adds the log of the last session in this project, also when that was the other agent. |
+| `SessionStart` | Adds the note that long results are cut (not on `resume`). On `compact` and `clear` it forgets what was read. After `compact` it adds the map and the running log. A new session gets nothing from an earlier one. |
 | `UserPromptSubmit` | Adds the map with the first message, then only what changed in it. Adds the files and names your message mentions, files changed since your last message, and matching notes. With `auto_scout` on, asks once for the `vein-scout` skill. Ignores background task notices. |
 | `PreToolUse` | Nothing by default. With `search_deny` on, denies a bare-name search and gives the answer as the reason. |
 | `PostToolUse` | Trims the result. Applies the [read rules](#reads). Adds the graph's answer beside a bare-name search, whose own matches stay. [Orders the matches](#searches) of a search made by hand. Names related files after a read or an edit. Reports [new errors](#new-errors-after-an-edit) after an edit. |
@@ -35,7 +35,7 @@ Vein registers six events: `SessionStart`, `UserPromptSubmit`, `PreToolUse`, `Po
 
 | Event | What Vein does |
 | --- | --- |
-| `SessionStart` | Forgets what was read on `compact` and `clear`. After `compact` it adds the map and the running log, and in a new session the log of the last one. |
+| `SessionStart` | Forgets what was read on `compact` and `clear`. After `compact` it adds the map and the running log. |
 | `UserPromptSubmit` | The same as on Claude Code. |
 | `PreToolUse` | Nothing by default. `search_deny` applies here too. |
 | `PostToolUse` | Trims `Bash` and MCP results for direct calls only. [Orders the matches](#searches) of a search made by hand, for direct calls only. Adds search answers, hints and new errors, also in code mode. |
@@ -50,7 +50,11 @@ Codex sends no exit code. A result that starts with `Exit code: ` or `Process ex
 
 When `Grep`, `rg`, `grep -r` or `git grep` prints `file:line:text` for more than one file, Vein puts the files the graph ranks highest first, as its own `search` does. Every match stays, and a long result is cut after it is put in order. The last line gives the call to Vein's `search` that does the same. Where the result can't be replaced, only that line is added.
 
-A search is left alone when Vein's `search` has no equal for it: several patterns or paths, a glob or file type, context lines, counts, or a pattern that an extended regular expression can't express.
+Paths, globs, `-t` for a few languages, a `grep -v` after the search, and `cut -c1-N` or `head` are understood. When a command line does other things too, its output stays as it is, and one line gives a single call to Vein's [`look`](tools.md#find-and-read) that does what the line does. It covers searches with context lines, counts or names only; `cat`, `sed -n`, `head`, `tail -n +N` and `awk` that pick lines by number; `ls`, `fd`, `wc -l` and `git ls-files`; and `git status --short`, `git log`, `git diff` and `git show`.
+
+When the reads depend on the search, one line gives a script for Vein's [`explore_code`](tools.md#scripts) instead: for `rg -l x | xargs sed`, for a loop over `$(rg -l x)`, for a lone search with context lines, and once after a search when two of the files it found are read.
+
+A command is left out of that call when `look` has no equal for it: a path outside the project, a shell variable, a loop, or a pattern that an extended regular expression can't express. So are steps past about 2,000 characters. The line then says how many it covers. `look` leaves out files that Git ignores, which `rg -g` can bring back.
 
 ## Trimming
 
@@ -65,8 +69,10 @@ Sizes are in characters. A long result keeps its start, its end, or both, and on
 | Git command | 10,000 | first 4,000 and last 6,000 |
 | Other shell command | 14,000 | first 5,000 and last 9,000 |
 | Folder listing | 6,000 | start |
-| Vein's `graph_query`, `run_script` | 12,000 | start |
+| Vein's `graph_query` | 12,000 | start |
+| Vein's `explore_code` | 36,000 | start of each long print |
 | Vein's `search` | 10,000 | start |
+| Vein's `look` | 36,000 | start of each long step |
 | Vein's `find_symbol` | 8,000 | start |
 | Vein's `list_folder`, `list_notes` | 6,000 | start |
 | Any other MCP result | 12,000 | start |
@@ -109,7 +115,7 @@ Edits by the agent's own tools also go in the undo journal, so the `undo` tool c
 | Claude Code | 10,000 characters |
 | Codex | 9,500 bytes |
 
-Each part has its own limit: 3 notes in 2,400 characters, 6 lookup items, 15 changed files, 14 hints per session, and a map of about 2,500 tokens that must also fit the cap above. After compaction the running log gets its room first and the map what is left.
+Each part has its own limit: 3 notes in 2,400 characters, 6 lookup items, 15 changed files, 14 hints per session, and a map of about 2,500 tokens that must also fit the cap above. After compaction the conversation's own running log gets its room first and the map what is left.
 
 The list of changed files leaves out what Git itself wrote since your last message, in a checkout, merge, pull, rebase, reset or stash. Edits stay in it, committed or not, by any thread. Vein asks Git in the background after such a move. A message waits at most 0.12 s for the answer; without it, one line says that Git changed many files, and the edits among them come with a later message.
 

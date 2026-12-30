@@ -1,7 +1,7 @@
 Package {
     name: "vein.script"
     version: "0.1.0"
-    deps: [Dep { name: "vein.protocol" }]
+    deps: [Dep { name: "vein.protocol" }, Dep { name: "vein.output" }]
     ffi: Ffi {
         symbols: ["vein_js_*"]
         common: Link {

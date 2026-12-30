@@ -92,9 +92,10 @@ fn budget(name: str) -> u64 {
 
 /// Runs one tool. The result is capped as the tool says.
 fn run_call(host: Host, store: std.sync.Mutex<vein.store.Store>, servers: std.sync.Mutex<vein.lsp.Pool>, ctx: Context, name: str, arguments: str, id: u64) -> vein.protocol.ToolReply needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, vein.grammars.TreeSitter } {
-    let found: Option<Tool> = find_tool(name)
+    // Clients keep a tool list for a while, and with it the old name.
+    let found: Option<Tool> = find_tool(if name == SCRIPT_TOOL_WAS { SCRIPT_TOOL } else { name })
     let .Some(t) = found else { return failed("there is no tool called $name") }
-    let reply = if name == "run_script" {
+    let reply = if t.name == SCRIPT_TOOL {
         script(host, store, servers, ctx, t.params, arguments, id)
     } else {
         let until = Until { call: id, deadline: std.sys.Clock.now() + budget(name) }
@@ -110,7 +111,7 @@ fn find_tool(name: str) -> Option<Tool> {
     .None
 }
 
-/// Every tool but `run_script`, not yet capped. `wanted` is how many characters the caller can use.
+/// Every tool but `explore_code`, not yet capped. `wanted` is how many characters the caller can use.
 fn direct(host: Host, store: std.sync.Mutex<vein.store.Store>, servers: std.sync.Mutex<vein.lsp.Pool>, ctx: Context, params: Vec<Param>, name: str, arguments: str, wanted: u64, until: Until) -> vein.protocol.ToolReply needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, vein.grammars.TreeSitter } {
     try {
         validate(params, arguments)?
@@ -132,15 +133,11 @@ fn handle(host: Host, store: std.sync.Mutex<vein.store.Store>, servers: std.sync
     let file = relative(ctx.root, arguments, "file")?
     let symbol = text_arg(arguments, "name")
     if name == "search" {
-        let query = Query {
-            pattern: text_arg(arguments, "pattern"),
-            path: path.clone(),
-            regex: flag_arg(arguments, "regex"),
-            ignore_case: flag_arg(arguments, "ignore_case"),
-        }
         let ranked: Vec<vein.graph.RankedFile> = []
         if ctx.graph is .Some(g) { ranked = vein.graph.ranked(g, vein.graph.Boost.none(), vein.graph.file_count(g)) }
-        search(host, ctx.root, query, ranked, wanted, until)?
+        search(host, ctx.root, arguments, ranked, wanted, until)?
+    } else if name == "look" {
+        look(host, store, servers, ctx, arguments, wanted, until)?
     } else if name == "list_folder" {
         list_folder(host.gate, ctx.root, path, until)?
     } else if name == "status" {
@@ -219,10 +216,6 @@ fn checked_paths(root: str, params: Vec<Param>, arguments: str) -> str needs { s
 fn script(host: Host, store: std.sync.Mutex<vein.store.Store>, servers: std.sync.Mutex<vein.lsp.Pool>, ctx: Context, params: Vec<Param>, arguments: str, id: u64) -> vein.protocol.ToolReply needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, vein.grammars.TreeSitter } {
     let checked: Option<BadInput> = (try validate(params, arguments)).err()
     if checked is .Some(bad) { return failed(bad.why) }
-    let names: Vec<str> = []
-    for t in list() {
-        if t.name != "run_script" { names.push(t.name.clone()) }
-    }
     let cmd = std.sys.command(host.gate.program)
     std.sys.arg(mut cmd, "script")
     // The child gets nothing of the service's environment.
@@ -233,7 +226,7 @@ fn script(host: Host, store: std.sync.Mutex<vein.store.Store>, servers: std.sync
         std.sys.IoError { .. } => return failed("the script process could not be started")
     }
     let until = Until { call: id, deadline: std.sys.Clock.now() + SCRIPT_DEADLINE_NS }
-    let start = std.json.encode(vein.script.ChildStart { names, source: text_arg(arguments, "script") })
+    let start = std.json.encode(vein.script.ChildStart { names: script_names(), source: text_arg(arguments, "script") })
     let reply = if put(mut child, start) { drive(host, store, servers, ctx, mut child, until) } else { stopped_unexpectedly() }
     std.sys.IoChild.abort(move child)
     reply
@@ -263,6 +256,8 @@ fn drive(host: Host, store: std.sync.Mutex<vein.store.Store>, servers: std.sync.
     // Time spent waiting on the child, which is the time the script itself has run.
     let ran_ns: u64 = 0
     let calls: u64 = 0
+    let ranked: Vec<vein.graph.RankedFile> = []
+    if ctx.graph is .Some(g) { ranked = vein.graph.ranked(g, vein.graph.Boost.none(), vein.graph.file_count(g)) }
     loop {
         if halted(host.gate, until.call) { break failed("the script was cancelled") }
         if std.sys.Clock.now() > until.deadline { break failed("the script was stopped: it ran for more than 2 minutes") }
@@ -292,16 +287,7 @@ fn drive(host: Host, store: std.sync.Mutex<vein.store.Store>, servers: std.sync.
             break failed("${printed}the script was stopped: it made more than ${vein.script.MAX_CALLS} tool calls")
         }
         // The same checks as any other call, in no more time than the script has left.
-        let found: Option<Tool> = find_tool(m.name)
-        let answer = if found is .Some(t) {
-            if t.name == "run_script" {
-                failed("there is no tool called run_script")
-            } else {
-                direct(host, store, servers, ctx, t.params, m.name, m.text, NO_LIMIT, within(until, std.sys.Clock.now()))
-            }
-        } else {
-            failed("there is no tool called ${m.name}")
-        }
+        let answer = script_call(host, store, servers, ctx, ranked, m.name, m.text, within(until, std.sys.Clock.now()))
         if !put(mut child, std.json.encode(vein.script.ChildAnswer { text: answer.text.clone(), failed: answer.is_error })) { break stopped_unexpectedly() }
     }
 }

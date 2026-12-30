@@ -64,9 +64,13 @@ fn escapes(command: str, i: u64, quote: u8, path: bool) -> bool {
 }
 
 fn like_path(word: [u8]) -> bool {
+    let split = false
     for b in word {
-        if b == '\\' { return true }
+        // No Windows path holds these, but a search pattern does.
+        if b == '|' || b == '*' || b == '?' || b == '"' { return false }
+        if b == '\\' { split = true }
     }
+    if split { return true }
     !word.is_empty() && word[word.len() - 1] == ':'
 }
 

@@ -9,7 +9,7 @@ fn tool(id: u64, name: str, arguments: str) -> str {
 }
 
 fn script(id: u64, source: str) -> str {
-    tool(id, "run_script", "{\"script\":${std.json.encode(source.clone())}}")
+    tool(id, "explore_code", "{\"script\":${std.json.encode(source.clone())}}")
 }
 
 /// The reply to message `id`, or nothing.
@@ -80,7 +80,7 @@ pub fn e2e_mcp() -> bool needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std
     let cut = whole[0..whole.floor_char_boundary(whole.len() / 2)].clone()
     let wrote = (try std.sys.write_text(cache, cut)).is_ok()
     let listed = client(env, rpc(1, "tools/list", "{}"), 0, "")
-    expect(mut failed, wrote && whole.len() > 100 && reply_to(listed.output, 1).contains("\"name\":\"status\"") && !listed.output.contains("run_script"), "a cut-off tool cache is not passed on")
+    expect(mut failed, wrote && whole.len() > 100 && reply_to(listed.output, 1).contains("\"name\":\"status\"") && !listed.output.contains("explore_code"), "a cut-off tool cache is not passed on")
 
     try { std.sys.Fs.remove_tree(home)? } catch { std.sys.IoError { path, .. } => say("could not remove $path") }
     if failed == 0 { say("mcp e2e passed") } else { say("mcp e2e FAILED: ${failed}") }
@@ -94,7 +94,7 @@ fn basics(mut failed: u64, env: Vec<str>) needs { std.sys.Process, std.sys.Stdio
     let input = "${rpc(1, "tools/list", "{}")}not json\n${tool(2, "search", "{\"pattern\":\"fn rpc(id\",\"path\":\"tools\"}")}${tool(4, "search", "{\"pattern\":\"$big\"}")}${rpc(5, "ping", "{}").trim()}"
     let up = client(env, input, 0, "")
     let listed = reply_to(up.output, 1)
-    expect(mut failed, listed.contains("\"name\":\"vein_hook\"") && listed.contains("\"name\":\"run_script\""), "tools/list has the service's tools and the hook tool")
+    expect(mut failed, listed.contains("\"name\":\"vein_hook\"") && listed.contains("\"name\":\"explore_code\""), "tools/list has the service's tools and the hook tool")
     expect(mut failed, up.output.contains("-32700"), "a line that is not JSON gets a parse error")
     expect(mut failed, reply_to(up.output, 2).contains("tools/veindev/e2e_mcp.blood:"), "a search call returns the line it found")
     expect(mut failed, reply_to(up.output, 4).contains("git could not be run"), "a 3 MB call reaches the service and is answered")
@@ -102,12 +102,12 @@ fn basics(mut failed: u64, env: Vec<str>) needs { std.sys.Process, std.sys.Stdio
 }
 
 fn scripts(mut failed: u64, env: Vec<str>) needs { std.sys.Process, std.sys.Stdio, std.sys.Clock } {
-    let quick = "${script(1, "return 6 * 7")}${script(2, "try { await vein.forget({ id: 'x' }) } catch (e) { print(e.message) } return (await vein.status()).includes('running')")}${script(3, "return typeof vein.run_script")}${script(4, "print('x'.repeat(30000))")}${script(5, "for (;;) await vein.status()")}${script(6, "const a = []; for (;;) a.push(new Array(100000).fill('x'))")}${script(7, "let a = []; for (;;) a = [a]")}${script(8, "return await vein.search({ pattern: 'core', path: 'GIT~1/config' })")}"
+    let quick = "${script(1, "return 6 * 7")}${script(2, "try { await vein.graph_query({ query: 'importers', file: 'no/such.ts' }) } catch (e) { print(e.message) } return (await vein.status()).includes('running')")}${script(3, "return typeof vein.explore_code")}${script(4, "print('x'.repeat(60000))")}${script(5, "for (;;) await vein.status()")}${script(6, "const a = []; for (;;) a.push(new Array(100000).fill('x'))")}${script(7, "let a = []; for (;;) a = [a]")}${script(8, "return await vein.search({ pattern: 'core', path: 'GIT~1/config' })")}"
     let up = client(env, quick, 0, "")
     expect(mut failed, reply_to(up.output, 1).contains("\"text\":\"42\""), "a script runs in its own process")
-    expect(mut failed, reply_to(up.output, 2).contains("a note's id is a number\\ntrue"), "a script calls tools and sees their errors")
+    expect(mut failed, reply_to(up.output, 2).contains("there is no no/such.ts in the project\\ntrue"), "a script calls tools and sees their errors")
     expect(mut failed, reply_to(up.output, 3).contains("\"text\":\"undefined\""), "a script cannot run another script")
-    expect(mut failed, reply_to(up.output, 4).contains("characters removed") && reply_to(up.output, 4).len() < 12300, "a script's output is capped")
+    expect(mut failed, reply_to(up.output, 4).contains("more characters of this print not shown") && reply_to(up.output, 4).len() < 36300, "a script's output is capped")
     expect(mut failed, reply_to(up.output, 5).contains("more than 500 tool calls"), "a script is stopped after 500 tool calls")
     expect(mut failed, reply_to(up.output, 6).contains("out of memory"), "a script that eats memory is told so")
     expect(mut failed, reply_to(up.output, 7).contains("out of memory"), "running out while nesting arrays says out of memory")
