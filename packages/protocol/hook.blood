@@ -25,6 +25,15 @@ pub enum ToolKind { Shell, Read, Search, List, Edit, Write, Patch, Mcp, Other }
 pub const CLAUDE_CONTEXT_MAX_CHARS: u64 = 10000
 pub const CODEX_TEXT_MAX_BYTES: u64 = 9500
 
+/// A search for lines of text, with its pattern in ripgrep's syntax.
+@derive(std.Json, Eq, Show)
+pub struct TextSearch {
+    pub pattern: str
+    pub ignore_case: bool
+    /// The file or folder as given, "" for the folder the agent is in.
+    pub path: str
+}
+
 /// A tool call as the agent reported it. `input` and `output` are the agent's own JSON,
 /// untouched. The other fields are the same facts in a form every agent shares.
 @derive(std.Json, Eq, Show)
@@ -47,6 +56,8 @@ pub struct ToolCall {
     pub pattern: Option<str>
     /// A search was limited by folder, glob, file type or an option that changes what it prints.
     pub narrowed: bool
+    /// The whole of what a search tool was asked, when it has no option that is not in here.
+    pub text_search: Option<TextSearch> = .None
     /// Full paths of the files the call reads or changes.
     pub files: Vec<str>
     /// The first line a read asked for.

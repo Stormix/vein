@@ -16,7 +16,10 @@ fn count(counted: std.sync.Mutex<vein.protocol.Stats>, event: vein.protocol.Hook
     let context: str = decision.add_context.clone() ?? ""
     let answered = context.contains("[vein] Answered from")
     let recalled: u64 = if context.contains("[vein] Notes from earlier work") { notes } else { 0 }
-    let trimmed = decision.replace_output.is_some()
+    // A result that was only put in order is not shorter.
+    let trimmed = if decision.replace_output is .Some(after) {
+        if event.tool is .Some(tool) { after.len() < (tool.text.clone() ?? tool.output.clone() ?? "").len() } else { false }
+    } else { false }
     if !answered && !trimmed && recalled == 0 { return false }
     counted.with { mut s =>
         if answered { s.searches_answered += 1 }

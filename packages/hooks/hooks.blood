@@ -34,7 +34,7 @@ pub fn decide(event: vein.protocol.HookEvent, facts: Facts, switches: vein.proto
             if source == .Compact || source == .Clear { session.forget_reads() }
             // A new conversation gets the map with its first message, which orders it.
             if source == .Startup || source == .Clear { session.map_due = true }
-            let head = if source != .Resume && noted(event.agent, switches) { note(store.dir) } else { "" }
+            let head = if source == .Resume { "" } else { opening(event.agent, switches, store.dir) }
             // The log is the only copy of what was compacted away, so the map gets what it leaves.
             let used: u64 = if head.is_empty() { 0 } else { head.len() + 2 }
             let first: Vec<str> = if head.is_empty() { [] } else { [head] }
@@ -44,7 +44,7 @@ pub fn decide(event: vein.protocol.HookEvent, facts: Facts, switches: vein.proto
             out.decision.add_context = joined(std.text.join(first, "\n\n"), shown, [])
         }
         .SubagentStart => {
-            let head = if noted(event.agent, switches) { note(store.dir) } else { "" }
+            let head = opening(event.agent, switches, store.dir)
             let shown: Option<str> = if switches.map { map(facts, "", left(event.agent, head.len())) } else { .None }
             out.decision.add_context = joined(head, shown, [])
         }
@@ -84,6 +84,14 @@ fn noted(agent: vein.protocol.Agent, switches: vein.protocol.Settings) -> bool {
 
 fn note(dir: str) -> str {
     "[vein] Long tool results are cut to keep the conversation small. Where one is cut, the full text is saved under ${vein.output.outputs_dir(dir)} and linked."
+}
+
+/// What a new conversation or subagent is told first.
+fn opening(agent: vein.protocol.Agent, switches: vein.protocol.Settings, dir: str) -> str {
+    let parts: Vec<str> = []
+    if switches.hints { parts.push(tools_note(agent)) }
+    if noted(agent, switches) { parts.push(note(dir)) }
+    std.text.join(parts, "\n")
 }
 
 /// The room left for more context once `used` is taken.
@@ -190,9 +198,22 @@ fn after_tool(agent: vein.protocol.Agent, folder: str, tool: vein.protocol.ToolC
     if switches.search {
         if fresh_answer(agent, folder, tool, facts, mut session) is .Some(found) { out.decision.add_context = .Some(found.text.clone()) }
     }
-    if tool.kind == .Read {
+    let found: Option<Ordered> = if switches.search { ordered(agent, folder, tool, facts) } else { .None }
+    if switches.hints {
+        let reminder = tools_reminder(agent, folder, tool, mut session)
+        if found.is_none() { add_context(mut out, reminder) }
+    }
+    let shown: Option<Shown> = .None
+    if found is .Some(o) {
+        if tool.replaceable { shown = ordered_output(agent, o, switches, store) }
+        if shown.is_none() { add_context(mut out, .Some("[vein] The same search with the most relevant files first: ${o.call}")) }
+    }
+    if shown is .Some(s) {
+        out.decision.replace_output = .Some(s.text.clone())
+        out.save = s.save.clone()
+    } else if tool.kind == .Read {
         if !tool.failed && tool.replaceable {
-            let result = read_rules(tool, facts, switches, store, mut session)
+            let result = read_rules(agent, tool, facts, switches, store, mut session)
             out.decision.replace_output = result.text
             out.decision.first_line = result.first_line
             out.save = result.save
@@ -219,7 +240,7 @@ fn after_tool(agent: vein.protocol.Agent, folder: str, tool: vein.protocol.ToolC
     }
     if touched.get_view(0) is .Some(file) {
         if switches.outline && tool.kind == .Shell {
-            add_context(mut out, outline_beside(file, facts, mut session))
+            add_context(mut out, outline_beside(agent, file, facts, mut session))
         }
         if switches.hints { add_context(mut out, hints(file, edits, facts, mut session, mut follow)) }
     }

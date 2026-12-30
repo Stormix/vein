@@ -44,6 +44,8 @@ pub struct Session {
     pub changed_from_ms: u64 = 0
     /// Saved notes shown here that name files and were not acted on yet.
     pub notes: Vec<ShownNote> = []
+    /// Shell and text searches since this conversation last called one of Vein's tools.
+    pub searches: u64 = 0
 }
 
 @derive(std.Json, Eq, Show)

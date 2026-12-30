@@ -150,6 +150,40 @@ fn plain_flag(program: str, flag: str) -> bool {
     flag.len() > 1
 }
 
+/// The pattern, when a call searches the project's text by hand.
+fn searched(folder: str, tool: vein.protocol.ToolCall) -> Option<str> {
+    if tool.kind == .Search { return tool.pattern.clone() }
+    if tool.kind != .Shell { return .None }
+    let .Some(command) = tool.command else { return .None }
+    for step in vein.history.sessions.shell_steps(folder, vein.output.unwrap_shell(command)) {
+        if step.kind == .Search { return .Some(step.value.clone()) }
+    }
+    .None
+}
+
+/// The search just made, written as the call to Vein that does the same.
+fn as_own_call(agent: vein.protocol.Agent, pattern: str) -> str {
+    if is_bare_name(pattern) {
+        let find = own_call(agent, "find_symbol", [Arg.text("name", pattern)])
+        let callers = own_call(agent, "callers", [Arg.text("name", pattern)])
+        let search = own_call(agent, "search", [Arg.text("pattern", pattern)])
+        return "[vein] The same from the code graph: $find for the definition, $callers for its uses, $search for the text."
+    }
+    "[vein] The same search with the most relevant files first: ${own_call(agent, "search", [Arg.text("pattern", pattern), Arg.on("regex")])}."
+}
+
+/// Shown on the 1st, 8th and 25th search in a row. A call to one of Vein's tools starts the
+/// count over.
+pub fn tools_reminder(agent: vein.protocol.Agent, folder: str, tool: vein.protocol.ToolCall, mut session: Session) -> Option<str> {
+    if tool.kind == .Mcp && tool.name.starts_with(OWN_TOOLS) {
+        if !tool.name.ends_with("vein_hook") { session.searches = 0 }
+        return .None
+    }
+    let .Some(pattern) = searched(folder, tool) else { return .None }
+    session.searches += 1
+    if session.searches == 1 || session.searches == 8 || session.searches == 25 { .Some(as_own_call(agent, pattern)) } else { .None }
+}
+
 fn read_call(agent: vein.protocol.Agent, found: Found) -> str {
     let lines = if found.end_line is .Some(end) { if end >= found.line { end - found.line + 1 } else { READ_LINES } } else { READ_LINES }
     match agent {
@@ -205,7 +239,9 @@ pub fn answer(agent: vein.protocol.Agent, name: str, folder: str, facts: Facts) 
     let exact = under(facts.exact, folder)
     if exact.len() == 1 {
         let s = exact[0].clone()
-        let text = "[vein] Answered from the code graph, under $folder. $name is a ${s.kind} in ${s.file}, line ${s.line}.\nRead it with: ${read_call(agent, s)}"
+        let find = own_tool(agent, "find_symbol", [Arg.text("name", name)])
+        let callers = own_tool(agent, "callers", [Arg.text("name", name)])
+        let text = "[vein] Answered from the code graph, under $folder. $name is a ${s.kind} in ${s.file}, line ${s.line}.\nRead it with: ${read_call(agent, s)}\n$find answers this directly, and $callers lists what uses it."
         return .Some(Answer { text, exact: true })
     }
     if exact.len() > 1 {

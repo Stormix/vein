@@ -13,7 +13,7 @@ Vein registers seven events. There is no matcher, so tool events fire for every 
 | `SessionStart` | Adds the note that long results are cut (not on `resume`). On `compact` and `clear` it forgets what was read. After `compact` it adds the map and the running log. In a new session it adds the log of the last session in this project, also when that was the other agent. |
 | `UserPromptSubmit` | Adds the map with the first message, then only what changed in it. Adds the files and names your message mentions, files changed since your last message, and matching notes. With `auto_scout` on, asks once for the `vein-scout` skill. Ignores background task notices. |
 | `PreToolUse` | Nothing by default. With `search_deny` on, denies a bare-name search and gives the answer as the reason. |
-| `PostToolUse` | Trims the result. Applies the [read rules](#reads). Adds the graph's answer beside a bare-name search, whose own matches stay. Names related files after a read or an edit. Reports [new errors](#new-errors-after-an-edit) after an edit. |
+| `PostToolUse` | Trims the result. Applies the [read rules](#reads). Adds the graph's answer beside a bare-name search, whose own matches stay. [Orders the matches](#searches) of a search made by hand. Names related files after a read or an edit. Reports [new errors](#new-errors-after-an-edit) after an edit. |
 | `PostToolUseFailure` | A failed result can't be replaced. May add a search answer. |
 | `SubagentStart` | Adds the note and the map. |
 | `PreCompact` | Forgets what was read. Adds nothing. |
@@ -38,13 +38,19 @@ Vein registers six events: `SessionStart`, `UserPromptSubmit`, `PreToolUse`, `Po
 | `SessionStart` | Forgets what was read on `compact` and `clear`. After `compact` it adds the map and the running log, and in a new session the log of the last one. |
 | `UserPromptSubmit` | The same as on Claude Code. |
 | `PreToolUse` | Nothing by default. `search_deny` applies here too. |
-| `PostToolUse` | Trims `Bash` and MCP results for direct calls only. Adds search answers, hints and new errors, also in code mode. |
+| `PostToolUse` | Trims `Bash` and MCP results for direct calls only. [Orders the matches](#searches) of a search made by hand, for direct calls only. Adds search answers, hints and new errors, also in code mode. |
 | `SubagentStart` | Adds the map. |
 | `PreCompact` | Forgets what was read. |
 
 A call whose `tool_use_id` starts with `exec-` was made from a script in code mode. A hook can't change its result, so Vein never tries. `apply_patch` results are never cut. Codex has no read tool, so the read rules don't apply. A shell command that reads a file counts as a read for hints and changed files.
 
 Codex sends no exit code. A result that starts with `Exit code: ` or `Process exited with code ` and a number other than 0 counts as failed.
+
+## Searches
+
+When `Grep`, `rg`, `grep -r` or `git grep` prints `file:line:text` for more than one file, Vein puts the files the graph ranks highest first, as its own `search` does. Every match stays, and a long result is cut after it is put in order. The last line gives the call to Vein's `search` that does the same. Where the result can't be replaced, only that line is added.
+
+A search is left alone when Vein's `search` has no equal for it: several patterns or paths, a glob or file type, context lines, counts, or a pattern that an extended regular expression can't express.
 
 ## Trimming
 
@@ -69,7 +75,7 @@ A shell command that only searches, lists files or reads one is cut like a searc
 
 - On Claude Code, lists of files are cut at whole entries.
 - On Codex, at most 9,000 bytes of a replaced result are kept, plus the line about the cut.
-- A replacement is only used when it is shorter than the original.
+- A cut is only used when it is shorter than the original.
 - If the full text can't be saved, nothing is cut.
 
 ### Noise removal

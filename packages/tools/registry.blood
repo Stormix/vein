@@ -54,22 +54,22 @@ fn symbol() -> Param { need("name", .Text, "The symbol's name") }
 
 pub fn list() -> Vec<Tool> {
     [
-        tool("find_symbol", FIND_CAP, "Find where a function, class, type or constant is defined, by name. Returns kind, file and line. Use this instead of text search when you know the name.", [
+        tool("find_symbol", FIND_CAP, "Find where a function, class, type or constant is defined, by name. Returns kind, file and line. Replaces a grep for the name followed by reading the hits.", [
             symbol(),
             may("partial", .Flag, "Also match names that only contain the text"),
         ]),
-        tool("callers", FIND_CAP, "List what calls a function, or what it calls. Each entry says whether a language server confirmed it or it is a guess from the name.", [
+        tool("callers", FIND_CAP, "List what calls a function, or what it calls. Replaces a grep for the name and reading each hit to see whether it is a call. Each entry says whether a language server confirmed it or it is a guess from the name.", [
             symbol(),
             may("file", .Text, "The file that defines it, when the name is used in several"),
             may("callees", .Flag, "List what it calls instead of its callers"),
         ]),
         tool("definition", FIND_CAP, "Go from a use of a name to its definition.", [file(), line(), symbol()]),
-        tool("references", FIND_CAP, "Find every use of the symbol at a place, using the language server.", [file(), line(), symbol()]),
-        tool("map", FIND_CAP, "A ranked map of the most important files and their symbols, for the whole project, a folder, or a question.", [
+        tool("references", FIND_CAP, "Find every use of the symbol at a place, using the language server. Replaces a text search for the name, without the matches in comments, strings and other symbols of the same name.", [file(), line(), symbol()]),
+        tool("map", FIND_CAP, "A ranked map of the most important files and their symbols, for the whole project, a folder, or a question. Replaces listing folders and opening files to find where to start.", [
             may("folder", .Text, "Only this folder"),
             may("query", .Text, "Rank for this question"),
         ]),
-        tool("outline", FIND_CAP, "The symbols in one file with their line ranges. Read this before reading a large file.", [file()]),
+        tool("outline", FIND_CAP, "The symbols in one file with their line ranges. Replaces reading a whole file to find one part of it: call this, then read only those lines.", [file()]),
         tool("list_folder", FOLDER_CAP, "List the project's files in a folder, leaving out ignored ones.", [
             may("path", .Text, "The folder; the project root when left out"),
         ]),
@@ -79,13 +79,13 @@ pub fn list() -> Vec<Tool> {
         ]),
         tool("duplicates", FIND_CAP, "Report blocks of code that repeat.", [may("folder", .Text, "Only this folder")]),
         tool("dead_code", FIND_CAP, "Report functions and types that nothing uses.", [may("folder", .Text, "Only this folder")]),
-        tool("search", SEARCH_CAP, "Search the project's text. Returns file:line: text, with the most relevant files first. Skips ignored files.", [
+        tool("search", SEARCH_CAP, "Search the project's text. Returns file:line: text, with the most relevant files first. Skips ignored files. Replaces rg, grep and git grep in the shell.", [
             need("pattern", .Text, "Text to find, or an extended regular expression with regex set"),
             may("path", .Text, "Only this file or folder"),
             may("regex", .Flag, "Treat the pattern as a regular expression"),
             may("ignore_case", .Flag, "Ignore letter case"),
         ]),
-        tool("edit_symbol", FIND_CAP, "Replace a whole definition by its name, without quoting the old code.", [
+        tool("edit_symbol", FIND_CAP, "Replace a whole definition by its name, without quoting the old code. Replaces reading a function only to copy it into an edit.", [
             file(),
             symbol(),
             need("source", .Text, "The new definition, complete"),
@@ -162,8 +162,12 @@ pub fn list() -> Vec<Tool> {
 /// The MCP `tools` array.
 pub fn list_json() -> str {
     let out: Vec<str> = []
+    // Claude Code shows its model only the names of an MCP server's tools until it searches for
+    // one, and then they go unused. These few are sent whole.
+    let always: Vec<str> = ["find_symbol", "callers", "references", "outline", "search", "map", "edit_symbol"]
     for t in list() {
-        out.push("{\"name\":${std.json.encode(t.name)},\"description\":${std.json.encode(t.description)},\"inputSchema\":${schema(t.params)}}")
+        let meta = if always.contains(t.name) { ",\"_meta\":{\"anthropic/alwaysLoad\":true}" } else { "" }
+        out.push("{\"name\":${std.json.encode(t.name)},\"description\":${std.json.encode(t.description)},\"inputSchema\":${schema(t.params)}$meta}")
     }
     "[${std.text.join(out, ",")}]"
 }

@@ -1,0 +1,41 @@
+namespace vein.hooks
+
+/// Both agents name an MCP server's tools this way.
+const OWN_TOOLS: str = "mcp__vein__"
+
+/// One argument of a call to one of Vein's tools, with its value as JSON.
+struct Arg {
+    name: str
+    value: str
+}
+
+fn Arg.text(name: str, value: str) -> Arg { Arg { name: name.clone(), value: std.json.encode(value) } }
+
+fn Arg.on(name: str) -> Arg { Arg { name: name.clone(), value: "true" } }
+
+/// A call to one of Vein's tools in the form the agent has to write it. Codex calls a tool from
+/// a script and is not shown its arguments beforehand, so there the names matter.
+fn own_call(agent: vein.protocol.Agent, tool: str, args: Vec<Arg>) -> str {
+    let given: Vec<str> = []
+    for a in args { given.push(match agent { .Claude => "${a.name}=${a.value}", .Codex => "${a.name}: ${a.value}" }) }
+    let list = std.text.join(given, ", ")
+    match agent {
+        .Claude => "$OWN_TOOLS$tool($list)",
+        .Codex => "tools.$OWN_TOOLS$tool({$list})",
+    }
+}
+
+/// A tool mentioned in passing: its name is enough for Claude, which has its arguments at hand.
+fn own_tool(agent: vein.protocol.Agent, tool: str, args: Vec<Arg>) -> str {
+    match agent { .Claude => "$OWN_TOOLS$tool", .Codex => own_call(agent, tool, args) }
+}
+
+/// What a new conversation or subagent is told so that it reaches for Vein's tools.
+fn tools_note(agent: vein.protocol.Agent) -> str {
+    let find = own_tool(agent, "find_symbol", [Arg.text("name", "x")])
+    let callers = own_tool(agent, "callers", [Arg.text("name", "x")])
+    let outline = own_tool(agent, "outline", [Arg.text("file", "src/a.ts")])
+    let search = own_tool(agent, "search", [Arg.text("pattern", "x|y"), Arg.on("regex")])
+    let uses = match agent { .Claude => "$callers and ${OWN_TOOLS}references list", .Codex => "$callers lists" }
+    "[vein] Use Vein's tools before shell search and whole-file reads; they answer from the code graph and return less. $find finds a definition by name. $uses where it is used. $outline lists a file's definitions with their lines. $search finds text, most relevant files first."
+}

@@ -14,9 +14,9 @@ const HOOK_TOOL_JSON: str = "{\"name\":\"vein_hook\",\"description\":\"Used by V
 /// Listed only when the service has never been reached, so the agent can still learn what is wrong.
 const STATUS_TOOL_JSON: str = "{\"name\":\"status\",\"description\":\"Say whether Vein is running and which project it sees.\",\"inputSchema\":{\"type\":\"object\"}}"
 
-/// What a client shows its model about the server as a whole. Codex lists servers by this text
-/// alone, so without it the model never learns what the tools are for.
-const INSTRUCTIONS: str = "Vein knows this project's code: a graph of its symbols, callers and imports, and its language servers. Prefer these tools to shell search and whole-file reads. To look around: map, outline, find_symbol, callers, references, search. To change code: edit_symbol, rename, move_symbol, safe_delete, and undo to take an edit back. To test, lint or build: detect_checks, then run_check. recall finds notes from earlier sessions. Never call vein_hook."
+/// What a client shows its model about the server as a whole. Codex lists a server by the first
+/// 250 characters of this alone, so those have to say what the tools are for.
+const INSTRUCTIONS: str = "Vein answers from this project's code graph. Use it before shell search and whole-file reads: find_symbol, callers, references, outline, search, map. To edit: edit_symbol, rename, move_symbol, safe_delete, undo. To test or build: run_check. detect_checks says which checks exist. recall finds notes from earlier sessions. Never call vein_hook."
 
 const OFF: str = "Vein is switched off (VEIN=0)."
 

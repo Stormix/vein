@@ -24,7 +24,7 @@ A hook brings the variables of the agent it runs in, so setting one before you s
 | `outline` | `VEIN_OUTLINE` | on | Long files return their start and an outline. Beside a shell read, only the outline is added | works; Codex gets the shell part |
 | `ranges` | `VEIN_RANGES` | on | Grow a read range to whole definitions | works, Claude |
 | `dedupe` | `VEIN_DEDUPE` | on | Leave out lines already read | works, Claude |
-| `search` | `VEIN_SEARCH` | on | Add the graph's answer beside a bare-name search | works |
+| `search` | `VEIN_SEARCH` | on | Add the graph's answer beside a bare-name search, and put the matches of a search made by hand in the graph's order | works |
 | `search_deny` | `VEIN_SEARCH_DENY` | off | Answer by denying the search before it runs. Needs `search` | not tried in real use |
 | `hints` | `VEIN_HINTS` | on | Name related files after reads and edits | works |
 | `map` | `VEIN_MAP` | on | Ranked project map | works |

@@ -1,0 +1,302 @@
+namespace vein.hooks
+
+/// The lines one file has in a search's output.
+@derive(Eq, Show)
+pub struct FileRows {
+    /// The file as the search printed it.
+    pub name: str
+    pub rows: Vec<str>
+}
+
+/// A finished search that the agent made by hand, with nothing in its output but matches.
+@derive(Eq, Show)
+pub struct HandSearch {
+    /// Where it ran, and the file or folder it searched, as full paths.
+    pub folder: str
+    pub path: str
+    pub files: Vec<FileRows>
+    priv pattern: OwnPattern
+    priv ignore_case: bool
+    /// The output ended with a new line.
+    priv ended: bool
+}
+
+/// A search as it was asked for.
+struct Asked {
+    pattern: str
+    syntax: Syntax
+    ignore_case: bool
+    /// As given, "" for the folder it ran in.
+    path: str
+}
+
+/// The search a call made, when Vein's search can do the same and the call's output is
+/// `file:line:text` for more than one file.
+pub fn hand_search(cwd: str, tool: vein.protocol.ToolCall) -> Option<HandSearch> {
+    if tool.failed || tool.entries || cwd.is_empty() { return .None }
+    let .Some(text) = tool.text else { return .None }
+    let folder = cwd.clone()
+    let found: Option<Asked> = if tool.kind == .Search {
+        if tool.text_search is .Some(s) {
+            .Some(Asked { pattern: s.pattern.clone(), syntax: .Ripgrep, ignore_case: s.ignore_case, path: s.path.clone() })
+        } else { .None }
+    } else if tool.kind == .Shell {
+        asked_in(vein.output.unwrap_shell((tool.command ?? "").trim()), mut folder)
+    } else { .None }
+    let .Some(asked) = found else { return .None }
+    let .Some(pattern) = own_pattern(asked.pattern, asked.syntax) else { return .None }
+    let ended = text.ends_with("\n")
+    let body = if ended { text[0..text.len() - 1].clone() } else { text.clone() }
+    let .Some(files) = rows_by_file(body) else { return .None }
+    if files.len() < 2 { return .None }
+    let path = if asked.path.is_empty() { folder.clone() } else { place(folder, asked.path) }
+    .Some(HandSearch { folder, path, files, pattern, ignore_case: asked.ignore_case, ended })
+}
+
+/// Every line has to be a match. Only `\n` ends a line, so that a `\r` stays with its text.
+fn rows_by_file(text: str) -> Option<Vec<FileRows>> {
+    let out: Vec<FileRows> = []
+    let known: Map<str, u64> = Map.new()
+    for row in text.split("\n") {
+        let .Some(end) = file_end(row) else { return .None }
+        let name = row[0..end].clone()
+        if known.lookup(name) is .Some(at) {
+            out[at].rows.push(row.clone())
+        } else {
+            known.insert(name.clone(), out.len())
+            out.push(FileRows { name, rows: [row.clone()] })
+        }
+    }
+    .Some(out)
+}
+
+/// Where the file's name ends in `file:line:text`.
+fn file_end(row: str) -> Option<u64> {
+    let drive = row.len() > 2 && row.byte(1) == ':' && (row.byte(2) == '\\' || row.byte(2) == '/')
+    let found: Option<u64> = try row.find_from(":", if drive { 2 } else { 0 })
+    let .Some(end) = found else { return .None }
+    let i = end + 1
+    while i < row.len() && row.byte(i) >= '0' && row.byte(i) <= '9' { i += 1 }
+    if end == 0 || i == end + 1 || i >= row.len() || row.byte(i) != ':' { return .None }
+    .Some(end)
+}
+
+/// `path` from `folder`, both as full paths. Git Bash writes `V:/dev` as `/v/dev`.
+fn place(folder: str, path: str) -> str {
+    let given = path.clone()
+    let windows = folder.len() > 1 && folder.byte(1) == ':'
+    if windows && path.len() > 1 && path.byte(0) == '/' && is_letter_or_digit(path.byte(1)) && (path.len() == 2 || path.byte(2) == '/') {
+        given = "${path[1..2]}:${path[2..path.len()]}"
+    }
+    vein.history.sessions.full_path(folder, given)
+}
+
+/// The one search on a command line. `cd` may come before it and moves `folder`; `head` may come after it.
+fn asked_in(line: str, mut folder: str) -> Option<Asked> {
+    if !reads_plainly(line) { return .None }
+    let asked: Option<Asked> = .None
+    for words in vein.history.sessions.commands(line) {
+        if words.is_empty() { continue }
+        let program = vein.output.program_name(words[0])
+        if asked.is_some() {
+            if !(program == "head" && only_counts(words)) { return .None }
+        } else if program == "cd" {
+            if words.len() != 2 || words[1].starts_with("-") { return .None }
+            folder = place(folder, words[1])
+        } else {
+            asked = asked_by(program, words)
+            if asked.is_none() { return .None }
+        }
+    }
+    let .Some(found) = asked else { return .None }
+    // A shell may drop a `\` outside quotes, so what the pattern was is not certain.
+    if found.pattern.contains("\\") && bare_backslash(line) { return .None }
+    .Some(found)
+}
+
+/// `head` with a file reads that file and not the search.
+fn only_counts(words: Vec<str>) -> bool {
+    for i in 1..words.len() {
+        let count: Option<u64> = try std.num.parse_u64(words[i])
+        if !words[i].starts_with("-") && count.is_none() { return false }
+    }
+    true
+}
+
+/// False when the shell changes the words of a line in a way that is not followed here.
+fn reads_plainly(line: str) -> bool {
+    let quote: u8 = 0
+    for i in 0..line.len() {
+        let b = line.byte(i)
+        let next: u8 = if i + 1 < line.len() { line.byte(i + 1) } else { 0 }
+        if quote == '\'' {
+            if b == '\'' { quote = 0 }
+            continue
+        }
+        if b == '`' { return false }
+        if b == '$' && (is_letter_or_digit(next) || one_byte_of("_{(", next) || (quote == 0 && one_byte_of("'\"", next))) { return false }
+        if quote == '"' {
+            if b == '\\' && one_byte_of("\\$", next) { return false }
+            if b == '"' && !(i > 0 && line.byte(i - 1) == '\\') { quote = 0 }
+        } else if b == '"' || b == '\'' {
+            quote = b
+        } else if one_byte_of("(){}<", b) || (b == '\\' && one_byte_of("\"'\\\n\r ", next)) {
+            return false
+        }
+    }
+    quote == 0
+}
+
+fn bare_backslash(line: str) -> bool {
+    let quote: u8 = 0
+    for i in 0..line.len() {
+        let b = line.byte(i)
+        if quote != 0 {
+            if b == quote && !(quote == '"' && line.byte(i - 1) == '\\') { quote = 0 }
+        } else if b == '"' || b == '\'' {
+            quote = b
+        } else if b == '\\' {
+            return true
+        }
+    }
+    false
+}
+
+/// What `rg`, `grep -r` or `git grep` was asked for. An option that is not known here to leave the
+/// matching lines alone means nothing is.
+fn asked_by(program: str, words: Vec<str>) -> Option<Asked> {
+    let rg = program == "rg"
+    let git = program == "git"
+    if !(rg || git || program == "grep") { return .None }
+    if git && (words.len() < 2 || words[1] != "grep") { return .None }
+    let syntax: Syntax = if rg { .Ripgrep } else { .Basic }
+    let recursive = rg || git
+    let ignore_case = false
+    let smart = false
+    let word = false
+    let patterns: Vec<str> = []
+    let places: Vec<str> = []
+    let i: u64 = if git { 2 } else { 1 }
+    while i < words.len() {
+        let w = words[i].clone()
+        i += 1
+        if !w.starts_with("-") {
+            places.push(w)
+        } else if w == "--" {
+            while i < words.len() {
+                places.push(words[i].clone())
+                i += 1
+            }
+        } else if w == "-e" || (w == "--color" && rg) {
+            if i >= words.len() { return .None }
+            if w == "-e" { patterns.push(words[i].clone()) } else if words[i] != "never" { return .None }
+            i += 1
+        } else if w.starts_with("--") {
+            if w == "--ignore-case" { ignore_case = true }
+            else if w == "--fixed-strings" { syntax = .Plain }
+            else if w == "--word-regexp" { word = true }
+            else if w == "--smart-case" && rg { smart = true }
+            else if w == "--extended-regexp" && !rg { syntax = .Extended }
+            else if w == "--recursive" && !rg { recursive = true }
+            else if !one_of(w, ["--line-number", "--no-heading", "--with-filename", "--color=never"])
+                && !(rg && one_of(w, ["--hidden", "--no-messages"])) && !(git && w == "--untracked") { return .None }
+        } else {
+            for at in 1..w.len() {
+                let b = w.byte(at)
+                if b == 'i' { ignore_case = true }
+                else if b == 'F' { syntax = .Plain }
+                else if b == 'w' { word = true }
+                else if b == 'S' && rg { smart = true }
+                else if b == 'E' && !rg { syntax = .Extended }
+                else if b == 'P' { syntax = .Ripgrep }
+                else if (b == 'r' || b == 'R') && !rg { recursive = true }
+                else if !(b == 'n' || b == 'H' || (b == 's' && !git) || (b == 'I' && !rg)) { return .None }
+            }
+            if w.len() == 1 { return .None }
+        }
+    }
+    if patterns.is_empty() && !places.is_empty() {
+        patterns.push(places[0].clone())
+        places = places.slice(1, places.len())
+    }
+    // `grep` without -r reads what is piped to it, not the project.
+    if patterns.len() != 1 || places.len() > 1 || !recursive { return .None }
+    let pattern = patterns[0].clone()
+    if word {
+        if !vein.context.is_identifier(pattern) || pattern.contains("$$") { return .None }
+        pattern = "\\b${pattern}\\b"
+        syntax = .Extended
+    }
+    if smart && std.text.ascii_lower_str(patterns[0]) == patterns[0] { ignore_case = true }
+    let path = places.get_cloned(0) ?? ""
+    for i in 0..path.len() {
+        if one_byte_of("*?[~", path.byte(i)) { return .None }
+    }
+    .Some(Asked { pattern, syntax, ignore_case, path })
+}
+
+/// The files of a search made by hand, in the order Vein's search would list them.
+@derive(std.Json, Eq, Show)
+pub struct Ranking {
+    /// As the search printed them.
+    pub files: Vec<str>
+    /// What was searched, relative to the project, "" for all of it.
+    pub path: str
+}
+
+/// A search's own output with the best files first.
+struct Ordered {
+    text: str
+    /// The call to Vein that does the same.
+    call: str
+}
+
+fn ordered(agent: vein.protocol.Agent, cwd: str, tool: vein.protocol.ToolCall, facts: Facts) -> Option<Ordered> {
+    let .Some(ranking) = facts.ranking else { return .None }
+    let .Some(search) = hand_search(cwd, tool) else { return .None }
+    let rows_of: Map<str, Vec<str>> = Map.new()
+    for f in search.files { rows_of.insert(f.name.clone(), f.rows.clone()) }
+    let rows: Vec<str> = []
+    for name in ranking.files {
+        for row in rows_of.remove(name) ?? [] { rows.push(row.clone()) }
+    }
+    if rows_of.len() > 0 { return .None }
+    let text = std.text.join(rows, "\n")
+    if search.ended { text.push("\n") }
+    let args: Vec<Arg> = [Arg.text("pattern", search.pattern.text)]
+    if !ranking.path.is_empty() { args.push(Arg.text("path", ranking.path)) }
+    if search.pattern.regex { args.push(Arg.on("regex")) }
+    if search.ignore_case { args.push(Arg.on("ignore_case")) }
+    .Some(Ordered { text, call: own_call(agent, "search", args) })
+}
+
+/// The ordered output, cut to its cap, with the line about Vein's search last. Nothing when it
+/// would not reach the agent whole.
+fn ordered_output(agent: vein.protocol.Agent, found: Ordered, switches: vein.protocol.Settings, store: Store) -> Option<Shown> {
+    let line = "[vein] Ordered by the code graph. Next time: ${found.call}"
+    let codex = agent == .Codex
+    let max: Option<u64> = .None
+    if codex {
+        if line.len() >= vein.output.CODEX_BODY_BYTES { return .None }
+        max = .Some(vein.output.CODEX_BODY_BYTES - line.len())
+    }
+    let text = found.text.clone()
+    let save: Option<Save> = .None
+    if switches.trim {
+        let saved = vein.output.saved_path(store.dir, text, store.now_ms)
+        let options = vein.output.Options { noise: false, max_bytes: max, as_received: codex }
+        if vein.output.trim(text, .Search, "", options, saved) is .Some(cut) {
+            save = .Some(Save { path: saved, text })
+            text = cut
+        }
+    }
+    if !text.ends_with("\n") { text.push("\n") }
+    text.push(line)
+    if codex && text.len() > vein.protocol.CODEX_TEXT_MAX_BYTES { return .None }
+    .Some(Shown { text, save })
+}
+
+struct Shown {
+    text: str
+    save: Option<Save>
+}

@@ -101,8 +101,8 @@ fn later_note(seen: Vec<u64>, lines: Vec<str>, start: u64, shown: u64) -> Option
     .Some("[vein: in lines ${start + shown}-${start + lines.len() - 1}, $found. Lines you have not read were not compared.]")
 }
 
-fn outline_note(outline: Vec<Span>, shown: u64, total: u64) -> str {
-    let note = "[vein: lines ${shown + 1}-$total not shown. Read a range with offset and limit. Definitions:"
+fn outline_note(agent: vein.protocol.Agent, path: str, outline: Vec<Span>, shown: u64, total: u64) -> str {
+    let note = "[vein: lines ${shown + 1}-$total not shown. Read a range with offset and limit; ${own_tool(agent, "outline", [Arg.text("file", path)])} lists these for any file. Definitions:"
     let listed: u64 = 0
     for s in outline {
         if listed == OUTLINE_ENTRIES_MAX || note.len() > OUTLINE_NOTE_CHARS {
@@ -137,7 +137,7 @@ pub struct ReadResult {
 
 /// The rules for a file read: grow a range to whole definitions, show a long file as its
 /// start and an outline, leave out lines the conversation already has, and cap the rest.
-pub fn read_rules(tool: vein.protocol.ToolCall, facts: Facts, switches: vein.protocol.Settings, store: Store, mut session: Session) -> ReadResult {
+pub fn read_rules(agent: vein.protocol.Agent, tool: vein.protocol.ToolCall, facts: Facts, switches: vein.protocol.Settings, store: Store, mut session: Session) -> ReadResult {
     let nothing = ReadResult { text: .None, first_line: .None, save: .None }
     let .Some(text) = tool.text else { return nothing }
     let .Some(path) = tool.files.get_cloned(0) else { return nothing }
@@ -179,7 +179,7 @@ pub fn read_rules(tool: vein.protocol.ToolCall, facts: Facts, switches: vein.pro
             last += 1
         }
         last = std.num.max(last, 1)
-        notes.push(outline_note(facts.outline, range.from + last - 1, tool.total_lines))
+        notes.push(outline_note(agent, path, facts.outline, range.from + last - 1, tool.total_lines))
     }
     let shown = last
     let key = "$path:${range.from}-${range.from + last - 1}"
@@ -279,13 +279,13 @@ pub fn read_paths(cwd: str, tool: vein.protocol.ToolCall) -> Vec<str> {
 }
 
 /// A shell read cannot be replaced by an outline, so the outline is added beside it, once.
-fn outline_beside(path: str, facts: Facts, mut session: Session) -> Option<str> {
+fn outline_beside(agent: vein.protocol.Agent, path: str, facts: Facts, mut session: Session) -> Option<str> {
     if facts.outline.is_empty() { return .None }
     let total = facts.file_lines
     let key = "outline:$path"
     if total <= OUTLINE_MIN_LINES || session.refused.contains(key) { return .None }
     remember(mut session.refused, key, REFUSED_MAX)
-    let note = "[vein] $path has $total lines. Read only the lines you need. Definitions:"
+    let note = "[vein] $path has $total lines. Read only the lines you need; ${own_tool(agent, "outline", [Arg.text("file", path)])} lists these for any file. Definitions:"
     let listed: u64 = 0
     for s in facts.outline {
         if listed == OUTLINE_ENTRIES_MAX || note.len() > OUTLINE_NOTE_CHARS { break }

@@ -41,6 +41,7 @@ fn read_input(mut t: vein.protocol.ToolCall, cwd: str) fails { std.json.Bad } {
     if t.kind == .Search {
         t.pattern = input.opt_str("pattern")?
         t.narrowed = narrowed(t.input, cwd)?
+        t.text_search = text_search(t.input)?
     }
     if t.kind == .Read || t.kind == .Edit || t.kind == .Write {
         let path: Option<str> = if input.opt_str("file_path")? is .Some(p) { .Some(p) } else { input.opt_str("notebook_path")? }
@@ -50,6 +51,23 @@ fn read_input(mut t: vein.protocol.ToolCall, cwd: str) fails { std.json.Bad } {
         t.offset = input.opt_u64("offset")?
         t.limit = input.opt_u64("limit")?
     }
+}
+
+/// Only a search that prints its matching lines, and no others.
+fn text_search(input: str) -> Option<vein.protocol.TextSearch> fails { std.json.Bad } {
+    let fields = std.json.Cursor.new(input)
+    let out = vein.protocol.TextSearch { pattern: "", ignore_case: false, path: "" }
+    let content = false
+    loop {
+        let .Some(f) = fields.next_field()? else { break }
+        let key = f.key_str()?
+        if key == "pattern" { out.pattern = f.value.as_str()? }
+        else if key == "path" { out.path = f.value.as_str()? }
+        else if key == "output_mode" { content = f.value.as_str()? == "content" }
+        else if key == "-i" { out.ignore_case = std.json.Cursor.new(input).bool_or("-i", false)? }
+        else if !(key == "-n" || key == "head_limit") { return .None }
+    }
+    if content { .Some(out) } else { .None }
 }
 
 fn narrowed(input: str, cwd: str) -> bool fails { std.json.Bad } {

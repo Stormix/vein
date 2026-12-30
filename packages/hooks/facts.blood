@@ -38,6 +38,8 @@ pub struct Facts {
     /// Symbols with exactly the searched name, and symbols whose names contain it.
     pub exact: Vec<Found>
     pub similar: Vec<Found>
+    /// How the graph orders the files in the output of a search made by hand.
+    pub ranking: Option<Ranking> = .None
     /// The whole of the file being read, when a range of it cuts a definition, and its outline.
     pub file_text: Option<str>
     pub outline: Vec<Span>

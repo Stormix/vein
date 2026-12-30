@@ -95,6 +95,23 @@ fn may_hold(g: Graph, file: u64, of: Vec<u64>) -> bool {
     true
 }
 
+fn own_score(g: Graph, rank: Vec<f64>, file: u64) -> f64 { rank[file] * RANK_SCALE + g.churn_scores[file] }
+
+fn barrel_factor(g: Graph, file: u64) -> f64 {
+    if g.barrel[file] && g.files[file].lines <= SMALL_BARREL_LINES { SMALL_BARREL_FACTOR } else { 1.0 }
+}
+
+/// The scores `ranked` gives these files when nothing is boosted, without going through the
+/// project. Files the graph does not know are left out.
+pub fn scores_of(g: Graph, paths: Vec<str>) -> Vec<RankedFile> {
+    let out: Vec<RankedFile> = []
+    for path in paths {
+        let .Some(f) = file_at(g, path) else { continue }
+        out.push(RankedFile { path: path.clone(), score: own_score(g, g.rank, f) * barrel_factor(g, f) })
+    }
+    out
+}
+
 /// Files ordered by `pagerank*1000 + 60*churn/maxChurn`, plus what the request adds.
 pub fn ranked(g: Graph, boost: Boost, limit: u64) -> Vec<RankedFile> {
     let weights = boosted(g, boost)
@@ -121,14 +138,13 @@ pub fn ranked(g: Graph, boost: Boost, limit: u64) -> Vec<RankedFile> {
     }
     let scored: Vec<Scored> = Vec.with_capacity(g.files.len())
     for f in 0..g.files.len() {
-        let score = rank[f] * RANK_SCALE + g.churn_scores[f]
+        let score = own_score(g, rank, f)
         if boost.bug_fix && g.history.max_bugfix > 0.0 {
             score += BUGFIX_WEIGHT * vein.history.bugfix_churn(g.history, g.files[f].path) / g.history.max_bugfix
         }
         if near.contains(f) && !context.contains(f) { score += NEIGHBOUR_SCORE }
         score += together.lookup(f) ?? 0.0
-        if g.barrel[f] && g.files[f].lines <= SMALL_BARREL_LINES { score *= SMALL_BARREL_FACTOR }
-        scored.push(Scored { file: f, score })
+        scored.push(Scored { file: f, score: score * barrel_factor(g, f) })
     }
     scored.sort_by { a, b =>
         if a.score > b.score { std.Ordering.Less } else if a.score < b.score { std.Ordering.Greater }
