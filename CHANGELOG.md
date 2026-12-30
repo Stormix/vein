@@ -28,3 +28,5 @@ Both show what would change in Claude Code and Codex, and ask first. In Codex, t
 - In Codex's code mode, where the model runs tools from a script, nothing is trimmed. Codex still gets the added context and the tools.
 - The programs are not signed.
 - `cliproxy-cache` is a separate, optional plugin for CLIProxyAPI. The archive holds its guide.
+
+**Fixed late, and included in 0.1.0.** With the service stopped, `vein hook` could quit before the agent had finished writing its message, which gave the agent an error. It now reads the whole message first.

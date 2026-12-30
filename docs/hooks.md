@@ -118,8 +118,8 @@ A hook never blocks your work and never approves or rewrites a command.
 - `vein hook` exits 0. With `VEIN=0` or no `service.json` it prints nothing and doesn't connect.
 - The whole exchange gets 1.5 s, or 1.9 s after an edit. The agent stops waiting at 2 s.
 - A bad message, an unknown event, a missing service or a slow one all mean no reply. The `vein_hook` tool answers `{}`.
-- If a connection is refused, `vein.exe` removes the stale `service.json`.
-- Hooks don't start the service. The scheduled task does, at logon, or run `vein service start`.
+- If a connection is refused, `vein` removes the stale `service.json`.
+- Hooks don't start the service. The scheduled task, systemd unit or launchd agent does, at login, or run `vein service start`.
 
 ## Files hooks write
 

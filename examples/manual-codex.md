@@ -1,6 +1,6 @@
 # Set up Codex by hand
 
-`vein install --codex-home DIR` does all of this. Use these steps if you would rather edit the files yourself.
+`vein install --codex-home DIR` does all of this. Use these steps if you would rather edit the files yourself. The paths below are for Windows. On Linux and macOS use the full path to `vein`, such as `/home/you/.local/lib/vein/vein`.
 
 ## Tools, in `<codex home>\config.toml`
 

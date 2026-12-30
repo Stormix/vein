@@ -17,18 +17,29 @@
 
 ## Install Vein
 
-Vein runs on **Windows x64**. Linux and macOS are coming. The first release isn't out yet, so [build it from source](#build-from-source) for now. You also need the Microsoft Visual C++ Redistributable. Windows 11 24H2 or later is recommended, because older versions may flash a console window.
-
-Keep `vein.exe`, `vein-service.exe` and the `skills` folder together in a folder you won't move. From there, run
+On **Windows x64**, in PowerShell:
 
 ```powershell
-.\vein.exe install          # lists what would change, and changes nothing
-.\vein.exe install --yes    # makes the changes
+irm https://vein.stormix.dev/install.ps1 | iex
 ```
+
+On **Linux x86-64** (glibc 2.35 or later) and **macOS on Apple silicon**:
+
+```sh
+curl -fsSL https://vein.stormix.dev/install.sh | sh
+```
+
+The installer downloads the latest release, checks its hash, lists what would change in Claude Code and Codex, and asks before it changes anything there. Then start a new session.
+
+- Windows needs the Microsoft Visual C++ Redistributable (x64). Windows 11 24H2 or later is recommended, because older versions may flash a console window.
+- Linux and macOS are new, and the macOS installer has never been run on a user's Mac. See [what was tested](docs/agents.md#what-was-tested).
+- The programs are unsigned.
+
+You can also [build Vein from source](#build-from-source).
 
 **Claude Code** asks before it uses Vein's tools, as it does for any MCP server. **Codex** needs two approvals, once each: the hooks, in `/hooks`, and the tools, when it first asks. [Setup](docs/agents.md#setup) covers other home folders and setting it up by hand.
 
-`.\vein.exe uninstall --yes` takes everything out again. A settings file that nothing else changed gets its old bytes back.
+`vein uninstall --yes` takes everything out again. [Uninstall](docs/troubleshooting.md#uninstall) says where to find `vein` on each system. A settings file that nothing else changed gets its old bytes back.
 
 ## Try it with an agent
 
@@ -64,18 +75,25 @@ Vein also works when you run them in [T3 Code](https://t3.codes).
 
 Vein works on both agents, but not equally. Most Codex calls run from a script, and Vein can't shorten those results. See [what differs](docs/agents.md) and [what works in real use](tests/e2e/coverage.md).
 
-Vein can't block your agent. If the service is stopped or slow, the agent gets its normal result, after at most 1.5 seconds, or 1.9 after an edit. Most hooks take well under 50 ms. Vein never approves or rewrites a command. The service listens on `127.0.0.1` only and keeps its data in `%LOCALAPPDATA%\vein`. Saved output can contain secrets, as agent transcripts can. Set `VEIN=0` to turn the hooks and tools off.
+Vein can't block your agent. If the service is stopped or slow, the agent gets its normal result, after at most 1.5 seconds, or 1.9 after an edit. Most hooks take well under 50 ms. Vein never approves or rewrites a command. The service listens on `127.0.0.1` only and keeps its data in [one folder of yours](docs/settings.md#data-folder). Saved output can contain secrets, as agent transcripts can. Set `VEIN=0` to turn the hooks and tools off.
 
 ## Build from source
 
-You need [Blood](https://github.com/anomalyco/blood) 0.0.22, Clang 16 or newer with `lld-link`, and the Visual Studio Build Tools with the C++ workload and a Windows SDK. From the repository root, run
+You need [Blood](https://github.com/anomalyco/blood) 0.0.22 and Clang 16 or newer. Windows also needs `lld-link` and the Visual Studio Build Tools with the C++ workload and a Windows SDK. From the repository root, run this in PowerShell:
 
 ```powershell
 blood run veindev.main -- build
 Copy-Item skills dist -Recurse -Force
 ```
 
-The first build downloads pinned source for the grammars. `vein.exe`, `vein-service.exe` and `skills` are then in `dist`. Move that folder somewhere permanent before you [install](#install-vein).
+Or on Linux and macOS:
+
+```sh
+blood run veindev.main -- build
+cp -R skills dist/
+```
+
+The first build downloads pinned source for the grammars. Both programs and `skills` are then in `dist`. Move that folder somewhere permanent. From there, `vein install` lists what would change, and `vein install --yes` makes the changes.
 
 ## Documentation
 

@@ -1,6 +1,11 @@
 # Troubleshooting
 
-Run the commands here in the folder that holds `vein.exe`. In PowerShell, write `.\vein.exe` where this page says `vein`.
+Where this page says `vein`, run the program from where the installer put it:
+
+| System | Command |
+| --- | --- |
+| Windows, in PowerShell | `& "$env:LOCALAPPDATA\Programs\Vein\vein.exe"` |
+| Linux and macOS | `~/.local/bin/vein` |
 
 Start with this one:
 
@@ -22,7 +27,9 @@ Without the service, hooks do nothing and the tools answer that it isn't running
 vein service start
 ```
 
-If you installed without the scheduled task, run this in your own terminal. A service started from inside an agent's shell ends with that shell. The task that `vein install` makes avoids this and also starts the service when you log on.
+Install also sets up a scheduled task on Windows, a systemd user unit on Linux or a launchd agent on macOS, which starts the service when you log in. If you installed with `--no-service`, run the command in your own terminal. On Windows, a service started from inside an agent's shell ends with that shell.
+
+On Linux the service stops when you log out, unless you run `loginctl enable-linger`.
 
 If it stops again, look at the end of `logs/service.log` in the [data folder](settings.md#data-folder):
 
@@ -53,7 +60,7 @@ One feature can be off on its own. See [Switches](settings.md#switches).
 - **Only `vein_hook` and `status` are listed:** the service was down when the session started. Start it, then start a new session.
 - **Codex refuses the tools:** approve them when Codex asks. `codex exec` can't ask, so set [`default_tools_approval_mode`](agents.md#what-you-approve-on-codex).
 - **The code graph is still being built:** the first time in a project, wait a few seconds and try again.
-- **Definitions, references or renames fail:** those need a [language server](tools.md). For TypeScript, install needs `node` and `npm` on `PATH`.
+- **Definitions, references or renames fail:** those need a [language server](tools.md). For TypeScript, install needs `node` and `npm` on `PATH`. On Linux and macOS the service keeps the `PATH` from when you installed. If you added a language server's folder to `PATH` later, uninstall Vein and install it again.
 - **`This edit was not checked for new errors`:** the language server was still starting. Later edits are checked. On a large Rust project the first start can take two minutes, because the dependencies are built first.
 
 ## Long results aren't cut on Codex
@@ -68,11 +75,17 @@ Set `VEIN=0` in the environment before you start the agent. Hooks then do nothin
 $env:VEIN = '0'
 ```
 
+On Linux and macOS:
+
+```sh
+export VEIN=0
+```
+
 This lasts until you close that terminal.
 
 ## Where things are kept
 
-Everything is in `%LOCALAPPDATA%\vein`, or in `VEIN_HOME` if you set it.
+Everything is in the [data folder](settings.md#data-folder): `%LOCALAPPDATA%\vein` on Windows, `~/.local/share/vein` on Linux and `~/Library/Application Support/vein` on macOS, unless you set `VEIN_HOME`.
 
 | What | Where | Kept for |
 | --- | --- | --- |
@@ -90,9 +103,9 @@ vein uninstall          lists what would be removed
 vein uninstall --yes    removes it
 ```
 
-This takes Vein's hooks, tools and skills out of Claude Code and Codex, and removes the scheduled task. A settings file that nothing else changed gets its old bytes back. In Codex, the trust entries it saved for the hooks stay in `config.toml`.
+This takes Vein's hooks, tools and skills out of Claude Code and Codex, and removes the scheduled task, systemd unit or launchd agent. A settings file that nothing else changed gets its old bytes back. In Codex, the trust entries it saved for the hooks stay in `config.toml`.
 
-Your notes and the rest of the data folder stay. To remove those too, delete `%LOCALAPPDATA%\vein` and the folder with `vein.exe`.
+Your notes and the rest of the data folder stay. To remove those too, delete the data folder and Vein's programs: `%LOCALAPPDATA%\Programs\Vein` on Windows, or `~/.local/lib/vein` and the link `~/.local/bin/vein` on Linux and macOS.
 
 If uninstall can't read its manifest, name the homes yourself:
 

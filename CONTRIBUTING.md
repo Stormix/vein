@@ -24,9 +24,9 @@ The check runs again when you edit the description or push.
 
 You need:
 
-- Windows 10 or 11, x86-64.
+- Windows 10 or 11 on x86-64, Linux on x86-64, or macOS on Apple silicon.
 - [Blood](https://github.com/anomalyco/blood) 0.0.22. The workspace is pinned to it.
-- Clang 16 or newer with `lld-link`, and Visual Studio Build Tools with the C++ workload and a Windows SDK.
+- Clang 16 or newer. On Windows also `lld-link` and Visual Studio Build Tools with the C++ workload and a Windows SDK.
 - Git with LF line endings, which `.gitattributes` sets.
 
 The build downloads pinned source for the grammars, so it needs a network connection the first time.
@@ -34,7 +34,7 @@ The build downloads pinned source for the grammars, so it needs a network connec
 ## Make a change
 
 - Solve one problem in each pull request, along with the docs it affects.
-- Read [AGENTS.md](AGENTS.md) and [docs/architecture.md](docs/architecture.md). Only `packages/harness` knows about Claude or Codex. `vein.exe` stays small.
+- Read [AGENTS.md](AGENTS.md) and [docs/architecture.md](docs/architecture.md). Only `packages/harness` knows about Claude or Codex. The `vein` program stays small.
 - A hook never blocks the user's work and never approves a command.
 - Add a [changeset](docs/releasing.md#write-a-changeset) for each change a user will notice.
 - Submit code only if you wrote it or its license allows it. Add the notice to [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) and the text to `licenses/`.

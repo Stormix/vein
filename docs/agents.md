@@ -6,7 +6,7 @@ One set of rules serves both. The differences come from what each agent lets a h
 
 | | Claude Code | Codex |
 | --- | --- | --- |
-| How a hook runs | Starts `vein.exe`, no shell | Calls the `vein_hook` MCP tool |
+| How a hook runs | Starts `vein`, no shell | Calls the `vein_hook` MCP tool |
 | Replace a tool result | Yes, built-in and MCP tools | Direct calls only |
 | Code mode | Not applicable | Adds context only, never trims |
 | Read rules (outline, ranges, unchanged lines) | Yes | No, there is no read tool. A long file read in the shell gets its outline added |
@@ -33,14 +33,69 @@ In code mode Codex gets the added context and the MCP tools, and nothing is trim
 
 Two things, once each:
 
-1. The hooks. Run `codex`, type `/hooks` and trust Vein's six entries. Until then Codex skips them without a message. Approve them again when an entry changes; a new `vein.exe` needs no new approval.
+1. The hooks. Run `codex`, type `/hooks` and trust Vein's six entries. Until then Codex skips them without a message. Approve them again when an entry changes; a new version of the program needs no new approval.
 2. The tools. Codex asks the first time it wants to run one. To allow them all, add `default_tools_approval_mode = "approve"` under `[mcp_servers.vein]` in `config.toml`. `codex exec` cannot ask, so there the tools are refused without that line.
 
 `vein install` does neither for you. After an uninstall, the trust entries Codex saved stay in `config.toml`.
 
 ## Setup
 
-Keep `vein.exe`, `vein-service.exe` and the `skills` folder together in a folder you keep, then run:
+### Windows
+
+On Windows x64, in PowerShell:
+
+```powershell
+irm https://vein.stormix.dev/install.ps1 | iex
+```
+
+You need the Microsoft Visual C++ Redistributable (x64) for `VCRUNTIME140.dll`. Install stops with a message when it is missing.
+
+Windows 11 24H2 or later is recommended. The service runs without a window and needs a feature of 24H2 to give `git`, `npm` and the language servers a hidden console. On older Windows it writes a line to `logs/service.log`, and those programs may flash a window.
+
+### Linux and macOS
+
+On Linux x86-64 with glibc 2.35 or later, and on macOS on Apple silicon:
+
+```sh
+curl -fsSL https://vein.stormix.dev/install.sh | sh
+```
+
+`~/.local/bin` may not be on your `PATH`. The agents don't need it, because they use the full path.
+
+The service keeps the `PATH` from the moment you install. It doesn't find a language server in a folder you add to `PATH` later, and installing again doesn't refresh it. Uninstall Vein and install it again.
+
+### Where things go
+
+| | Windows | Linux | macOS |
+| --- | --- | --- | --- |
+| Programs | `%LOCALAPPDATA%\Programs\Vein` | `~/.local/lib/vein`, linked as `~/.local/bin/vein` | The same as on Linux |
+| Data | `%LOCALAPPDATA%\vein` | `$XDG_DATA_HOME/vein`, else `~/.local/share/vein` | `~/Library/Application Support/vein` |
+| What starts the service | The scheduled task `\Vein\service-<number>` | The systemd user unit `~/.config/systemd/user/vein-<number>.service` | The launchd agent `~/Library/LaunchAgents/dev.stormix.vein.<number>.plist` |
+
+`VEIN_HOME` overrides the data folder on all three.
+
+On Linux the service runs while your session lasts. To keep it after you log out, run `loginctl enable-linger`. Where there is no systemd user session, as in most containers, `vein mcp` starts the service when an agent opens.
+
+### After you install
+
+1. In Codex, type `/hooks` and [trust Vein's hooks](#what-you-approve-on-codex).
+2. Start a new session in each agent.
+
+### What was tested
+
+On GitHub's machines, the checks and the whole end-to-end run pass on Windows, Linux and macOS. The Windows and Linux installers were also run from the live site: preview, install, one hook, one tool call and uninstall. The Linux run was in WSL.
+
+These were not tested:
+
+- The installer on a Mac. macOS has only run on GitHub's machines, and Gatekeeper on a user's Mac is untested. The programs are unsigned.
+- Whether the service starts after a real login or reboot, on Linux and macOS.
+- Real Claude Code or Codex sessions on Linux and macOS. Scripts sent the hook messages and tool calls.
+- Answering the installer's y/N question in a real terminal, on any system.
+- TypeScript references on Linux and macOS. The language server installs, but no result was obtained.
+
+### The install command
+
+The installer runs `vein install` for you. If it has no terminal to ask in, it stops and prints the `vein install --yes` command to run. You can also [build Vein](../README.md#build-from-source) and run it yourself. Keep both programs and the `skills` folder together in a folder you keep.
 
 ```text
 vein install [--claude-home DIR] [--codex-home DIR] [--yes] [--dry-run] [--no-service]
@@ -51,24 +106,20 @@ Without a home flag it looks at `CLAUDE_CONFIG_DIR` or `~/.claude`, and `CODEX_H
 
 It refuses any path with a folder whose name ends in `-work`.
 
-The programs need the Microsoft Visual C++ Redistributable (x64) for `VCRUNTIME140.dll`. Install stops with a message when it is missing.
-
-Windows 11 24H2 or later is recommended. The service runs without a window and needs a feature of 24H2 to give `git`, `npm` and the language servers a hidden console. On older Windows it writes a line to `logs/service.log`, and those programs may flash a window.
-
 `vein uninstall` works the same way: it lists what it would remove, and `--yes` removes it. It leaves the [data folder](settings.md#data-folder) and Vein's programs, which you can delete.
 
 Install adds, and uninstall removes:
 
 - Claude Code: hooks in `settings.json`, the `vein` server in `.claude.json`, and the skills.
 - Codex: hooks in `hooks.json`, the `vein` server in `config.toml`, and the skills.
-- TypeScript: `typescript` and `typescript-language-server`, installed with npm into `servers` in the data folder, never globally. Go to definition, references and rename need them. A copy in your project wins. Without node and npm on `PATH`, install prints the command to run later.
-- Windows: one scheduled task, `\Vein\service-<number>`, that runs the service at logon and on demand. A service started from inside an agent's shell ends with that shell; the task avoids that.
+- TypeScript: `typescript` and `typescript-language-server`, installed with npm into `servers` in the data folder, never globally. Go to definition, references and rename need them. A copy in your project wins. They need node and npm on `PATH` when you install. Without them, install prints the command to run later.
+- The scheduled task, systemd user unit or launchd agent that runs the service at login and on demand. On Windows, a service started from inside an agent's shell ends with that shell; the task avoids that.
 
 Other entries stay as they are. A file nobody else changed since gets its old bytes back.
 
 Before its first change to a file, install puts a copy beside it, named `<file>.vein-backup`, that only you can read. Uninstall deletes the copy once the file is restored.
 
-Install is all or nothing: if Windows refuses the task or the service does not answer, the files go back to what they were. If `manifest.json` is lost, name the homes and uninstall still removes what it recognises as Vein's. For manual setup see [examples](../examples). If something doesn't work, see [Troubleshooting](troubleshooting.md).
+Install is all or nothing: if the system refuses the task, unit or agent, or the service does not answer, the files go back to what they were. If `manifest.json` is lost, name the homes and uninstall still removes what it recognises as Vein's. For manual setup see [examples](../examples). If something doesn't work, see [Troubleshooting](troubleshooting.md).
 
 ### T3 Code
 
@@ -89,7 +140,7 @@ Add this under `hooks` in Claude Code's settings for each of `SessionStart`, `Us
 
 Keep Vein the only hook that replaces tool results. When two do, the last to finish wins.
 
-Add an MCP server named `vein` with the command `vein.exe` and the argument `mcp`.
+Add an MCP server named `vein` with the full path to `vein` as its command and the argument `mcp`. On Linux and macOS the program has no `.exe`.
 
 ### Codex
 

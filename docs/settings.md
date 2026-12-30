@@ -43,17 +43,25 @@ Switches control hooks. They don't remove MCP tools.
 
 | Variable | Read by | What it does |
 | --- | --- | --- |
-| `VEIN=0` | `vein.exe` | Hooks do nothing, and `vein mcp` lists no tools. `vein service` still works |
-| `VEIN_HOME` | both programs | Data folder to use. `vein.exe` and the service must see the same value |
-| `VEIN_DEBUG=1` | `vein.exe` | Print a few problems to stderr, such as a file it could not remove. It does not explain why a hook stayed silent |
-| `VEIN_SERVICE` | `vein service start` | Path of the service program. By default `vein-service.exe` beside `vein.exe` |
+| `VEIN=0` | `vein` | Hooks do nothing, and `vein mcp` lists no tools. `vein service` still works |
+| `VEIN_HOME` | both programs | Data folder to use. `vein` and the service must see the same value |
+| `VEIN_DEBUG=1` | `vein` | Print a few problems to stderr, such as a file it could not remove. It does not explain why a hook stayed silent |
+| `VEIN_SERVICE` | `vein service start` | Path of the service program. By default `vein-service` beside `vein` |
 | `VEIN_SKILLS` | `vein install`, `vein uninstall` | Folder holding the four skills. By default `skills` beside the programs, or one folder up |
-| `LOCALAPPDATA`, `HOME` | both programs | Used to find the data folder |
+| `LOCALAPPDATA`, `XDG_DATA_HOME`, `HOME` | both programs | Used to find the data folder |
 | `USERPROFILE`, `HOME` | service | Your home folder is never indexed as a project |
 
 ## Data folder
 
-`VEIN_HOME` if set, else `%LOCALAPPDATA%\vein`. Without `LOCALAPPDATA` it is `~/.local/share/vein`, and without `HOME`, a `vein` folder in the temp folder.
+`VEIN_HOME` if set, else:
+
+| System | Folder |
+| --- | --- |
+| Windows | `%LOCALAPPDATA%\vein` |
+| Linux | `$XDG_DATA_HOME/vein`, else `~/.local/share/vein` |
+| macOS | `~/Library/Application Support/vein` |
+
+If the variables for these are missing, it is a `vein` folder in the temp folder. On Linux and macOS only you can open the data folder.
 
 [architecture.md](architecture.md#data-folder) lists what is in it.
 

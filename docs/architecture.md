@@ -1,11 +1,11 @@
 # Architecture
 
-Vein is two programs and a set of libraries, all in one Blood workspace pinned to Blood 0.0.22.
+Vein runs on Windows, Linux and macOS. On Linux and macOS the programs have no `.exe`. It is two programs and a set of libraries, all in one Blood workspace pinned to Blood 0.0.22.
 
 ## The two programs
 
 - `vein.exe` (`apps/cli`) runs on every hook, so it stays small. It reads the agent's hook message, asks the service what to do, and prints the agent's reply. It never parses code, starts a language server or opens the database.
-- `vein-service.exe` (`apps/service`) runs in the background and holds everything heavy. It has no window. It runs the real service as a child process and starts it again after a crash, but gives up after 5 crashes in a minute.
+- `vein-service.exe` (`apps/service`) runs in the background and holds everything heavy. On Windows it has no window. It runs the real service as a child process and starts it again after a crash, but gives up after 5 crashes in a minute.
 
 ![Claude Code runs vein hook for its hooks and vein mcp for the tools. Codex uses vein mcp for both. vein.exe asks vein-service.exe on 127.0.0.1, one line each way. The service holds the hook rules, MCP tools, code graphs, language servers and the database.](media/two-programs.svg)
 
@@ -13,7 +13,7 @@ If the service is missing, slow or wrong, `vein hook` prints nothing and exits 0
 
 ```text
 vein hook <claude|codex>          read stdin, print the agent's reply or nothing, exit 0
-vein service start|stop|status    start goes through the scheduled task when install made one;
+vein service start|stop|status    start goes through what install set up to run the service;
                                   stop also ends service processes left over from earlier
 vein mcp                          MCP server on stdin and stdout
 vein install | uninstall          add Vein to Claude Code and Codex, or take it out again
@@ -64,7 +64,7 @@ Two more things happen in the background:
 
 ## Data folder
 
-Everything Vein writes goes in `%LOCALAPPDATA%\vein`, or in `VEIN_HOME` when that is set. Tests always set `VEIN_HOME` to a temporary folder.
+Everything Vein writes goes in its [data folder](settings.md#data-folder), or in `VEIN_HOME` when that is set. Tests always set `VEIN_HOME` to a temporary folder.
 
 | Path | What |
 | --- | --- |
@@ -83,7 +83,7 @@ Everything Vein writes goes in `%LOCALAPPDATA%\vein`, or in `VEIN_HOME` when tha
 | `servers/` | The TypeScript language server that install adds |
 | `cargo-target/`, `blood/` | What `rust-analyzer` and the Blood compiler build while they check your code. Worktrees of one repository share a `cargo-target` folder |
 | `pids/` | Which service processes belong to this folder |
-| `install/` | `manifest.json`, what install changed, and `task.xml`, the scheduled task. Copies of the changed files sit beside them in the agents' homes, not here |
+| `install/` | `manifest.json`, what install changed, and on Windows `task.xml`, the scheduled task. Copies of the changed files sit beside them in the agents' homes, not here |
 
 ## Wire format
 

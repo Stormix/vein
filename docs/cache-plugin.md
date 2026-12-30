@@ -21,19 +21,19 @@ It only reports: it never changes or blocks a request. It never stores prompt te
 
 ## 1. Get the plugin
 
-### Download it (coming with v0.1.0)
+### Download it
 
-The first release isn't out yet. Until it is, [build the plugin](#build-it). Vein's [releases](https://github.com/Stormix/vein/releases) will hold one archive for each platform, with the plugin already under the right name:
+Take the archive for your system from the [v0.1.0 release](https://github.com/Stormix/vein/releases/tag/v0.1.0). The plugin inside already has the right name.
 
 | Archive | File inside |
 | --- | --- |
 | `cliproxy-cache-0.1.0-windows-x86_64.zip` | `cliproxy-cache.dll` |
 | `cliproxy-cache-0.1.0-linux-x86_64.tar.gz` | `cliproxy-cache.so` |
-| `cliproxy-cache-0.1.0-macos-arm64.tar.gz` | `cliproxy-cache.dylib`, not yet tried in a proxy |
+| `cliproxy-cache-0.1.0-macos-arm64.tar.gz` | `cliproxy-cache.dylib` |
 
-Compare the archive's SHA-256 hash with its line in `SHA256SUMS.txt` on the same release, then unpack it.
+Compare the archive's SHA-256 hash with its line in `SHA256SUMS.txt` on the same release, then unpack it. `Get-FileHash <archive>` prints the hash in PowerShell, `sha256sum <archive>` on Linux and `shasum -a 256 <archive>` on macOS.
 
-### Build it
+### Or build it
 
 ```text
 git clone https://github.com/Stormix/vein
@@ -188,7 +188,7 @@ If `expired` is `true`, the pause was the reason, and there is nothing to fix in
 - Findings are kept in memory. A change to another proxy setting keeps them. They are lost when the proxy restarts or the plugin is turned off.
 - The plugin sees the request as the client sent it, before the proxy adapts it for the provider. It can't name a change the proxy makes itself.
 - A request that differs from the previous one only in its last message counts as a side request, not as an edit.
-- It was run on CLIProxyAPI v8.1.39 only. On Windows, every kind above was produced against a stand-in provider that imitates caching. On Linux it was built, loaded and asked for its findings, without requests. The proxy's Docker image and macOS were not tried.
+- It was run on CLIProxyAPI v8.1.39 only. On Windows, every kind above was produced against a stand-in provider that imitates caching. That was with a plugin built from source. The released Windows, Linux and macOS files were loaded in the official proxy and answered with an empty list of findings, but no real cache miss was run through them. The proxy's Docker image was not tried.
 
 ## Turn it off or remove it
 
