@@ -17,7 +17,7 @@
 
 ## Install Vein
 
-Vein runs on **Windows x64**. There is no release yet, so [build it from source](#build-from-source) first. You also need the Microsoft Visual C++ Redistributable. Windows 11 24H2 or later is recommended, because older versions may flash a console window.
+Vein runs on **Windows x64**. Linux and macOS are coming. The first release isn't out yet, so [build it from source](#build-from-source) for now. You also need the Microsoft Visual C++ Redistributable. Windows 11 24H2 or later is recommended, because older versions may flash a console window.
 
 Keep `vein.exe`, `vein-service.exe` and the `skills` folder together in a folder you won't move. From there, run
 
@@ -58,13 +58,13 @@ Next, tell one agent “Remember in Vein that discounts are applied before tax.�
 - **Hear about mistakes early.** New errors go back to the agent with the edit that caused them. `undo` takes the edit back.
 - **Read less.** Vein keeps the start and end of long output and saves the full text for 7 days. In a [replay](docs/measuring.md) of 14 days of one developer's Claude Code sessions, that cut tool output by 16.6%.
 - **Pick up where you left off.** Notes and a running log survive compaction and carry over between Claude Code and Codex.
-- **Get a second opinion.** The `vein-goal` skill has a fresh agent review the work before it counts as done.
+- **Get a second opinion.** The `vein-goal` skill has a fresh agent review the work before it counts as done. Goals are saved, so you can pick one up after a restart.
 
 Vein also works when you run them in [T3 Code](https://t3.codes).
 
 Vein works on both agents, but not equally. Most Codex calls run from a script, and Vein can't shorten those results. See [what differs](docs/agents.md) and [what works in real use](tests/e2e/coverage.md).
 
-Vein can't block your agent. If the service is stopped or slow, the agent gets its normal result, after at most 1.5 seconds, or 1.9 after an edit. Vein never approves or rewrites a command. The service listens on `127.0.0.1` only and keeps its data in `%LOCALAPPDATA%\vein`. Saved output can contain secrets, as agent transcripts can. Set `VEIN=0` to turn the hooks and tools off.
+Vein can't block your agent. If the service is stopped or slow, the agent gets its normal result, after at most 1.5 seconds, or 1.9 after an edit. Most hooks take well under 50 ms. Vein never approves or rewrites a command. The service listens on `127.0.0.1` only and keeps its data in `%LOCALAPPDATA%\vein`. Saved output can contain secrets, as agent transcripts can. Set `VEIN=0` to turn the hooks and tools off.
 
 ## Build from source
 
@@ -75,16 +75,18 @@ blood run veindev.main -- build
 Copy-Item skills dist -Recurse -Force
 ```
 
-The first build downloads pinned source for the grammars. Both programs and the skills are then in `dist`. Move that folder somewhere permanent before you [install](#install-vein).
+The first build downloads pinned source for the grammars. `vein.exe`, `vein-service.exe` and `skills` are then in `dist`. Move that folder somewhere permanent before you [install](#install-vein).
 
 ## Documentation
 
 | I want to… | Guides |
 | --- | --- |
 | Set up Claude Code or Codex | [Setup and differences](docs/agents.md) · [Settings](docs/settings.md) |
+| Fix a problem | [Troubleshooting](docs/troubleshooting.md) |
 | Use another MCP client | [Tools without the hooks](docs/tools.md#other-mcp-clients) · [Examples](examples) |
 | See what an agent can ask for | [Tools](docs/tools.md) |
 | Know what happens on each tool call | [Hooks](docs/hooks.md) |
+| Find out what breaks your prompt cache | [Plugin for CLIProxyAPI](docs/cache-plugin.md) |
 | Check what works | [Real use, on both agents](tests/e2e/coverage.md) · [Measuring](docs/measuring.md) |
 | Understand the code | [Architecture](docs/architecture.md) |
 
@@ -124,7 +126,7 @@ Vein is two programs and a set of libraries in one [Blood workspace](workspace.b
 | [script](packages/script) | The JavaScript sandbox |
 | [memory](packages/memory) | Notes, recall and the running log |
 | [review](packages/review) | Goal loop rules and verdicts |
-| [decide](packages/decide) | Optional small-model decisions, not connected yet |
+| [decide](packages/decide) | Questions to the optional small model |
 | [tools](packages/tools) | The MCP tools, built from the packages above |
 | [store](packages/store) | SQLite and the data folder's layout |
 

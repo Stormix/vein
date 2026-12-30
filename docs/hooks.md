@@ -11,7 +11,7 @@ Vein registers seven events. There is no matcher, so tool events fire for every 
 | Event | What Vein does |
 | --- | --- |
 | `SessionStart` | Adds the note that long results are cut (not on `resume`). On `compact` and `clear` it forgets what was read. After `compact` it adds the map and the running log. In a new session it adds the log of the last session in this project, also when that was the other agent. |
-| `UserPromptSubmit` | Adds the map with the first message, then only what changed in it. Adds the files and names your message mentions, files changed since your last message, and matching notes. Ignores background task notices. |
+| `UserPromptSubmit` | Adds the map with the first message, then only what changed in it. Adds the files and names your message mentions, files changed since your last message, and matching notes. With `auto_scout` on, asks once for the `vein-scout` skill. Ignores background task notices. |
 | `PreToolUse` | Nothing by default. With `search_deny` on, denies a bare-name search and gives the answer as the reason. |
 | `PostToolUse` | Trims the result. Applies the [read rules](#reads). Adds the graph's answer beside a bare-name search, whose own matches stay. Names related files after a read or an edit. Reports [new errors](#new-errors-after-an-edit) after an edit. |
 | `PostToolUseFailure` | A failed result can't be replaced. May add a search answer. |
@@ -65,6 +65,8 @@ Sizes are in characters. A long result keeps its start, its end, or both, and on
 | Vein's `list_folder`, `list_notes` | 6,000 | start |
 | Any other MCP result | 12,000 | start |
 
+A shell command that only searches, lists files or reads one is cut like a search, a folder listing or a read.
+
 - On Claude Code, lists of files are cut at whole entries.
 - On Codex, at most 9,000 bytes of a replaced result are kept, plus the line about the cut.
 - A replacement is only used when it is shorter than the original.
@@ -76,7 +78,7 @@ This applies to shell output of 20 lines or more (not git), and only when it sav
 
 ## Reads
 
-Claude Code only.
+Claude Code only, except the last point.
 
 ![Three reads. A long file returns its first 100 lines and an outline. A range inside a function grows to the whole function. A file read again leaves out long unchanged runs at its start and end.](media/reads.svg)
 
@@ -84,14 +86,15 @@ Claude Code only.
 - A requested range grows so it doesn't cut a definition in half. Definitions over 400 lines don't pull a range open.
 - A run of 20 or more unchanged lines at the start or end of a read is left out. When the whole read is unchanged, a one-line note replaces it. Asking again returns the text.
 - Compaction and `/clear` reset this. Each subagent is tracked on its own.
+- When a shell command reads a file of more than 400 lines, its outline is added beside the result, once for each file. This works on both agents.
 
 Outlines and grown ranges work in every language Vein has a grammar for. The [notices](../THIRD-PARTY-NOTICES.md#grammars) list them.
 
 ## New errors after an edit
 
-After an edit, by the agent's own tool or by Vein, the language server checks the file and the new errors are added to the conversation. The first read of a file it knows starts the server, so it is usually ready by the first edit. An edit made before that gets a line saying it was not checked; a file in a language without a server gets none.
+After an edit, by the agent's own tool or by Vein, the language server checks the file and the new errors are added to the conversation. The first read of a file it knows starts the server, so it is usually ready by the first edit. A server nobody uses stops after about 10 minutes. An edit made before that gets a line saying it was not checked; a file in a language without a server gets none.
 
-Edits by the agent's own tools also go in the undo journal, so the `undo` tool can take them back. There is one journal per project, shared by both agents.
+Edits by the agent's own tools also go in the undo journal, so the `undo` tool can take them back. There is one journal per project, shared by both agents. It keeps edits for 7 days.
 
 ## Caps on added context
 
@@ -103,6 +106,10 @@ Edits by the agent's own tools also go in the undo journal, so the `undo` tool c
 Each part has its own limit: 3 notes in 2,400 characters, 6 lookup items, 15 changed files, 14 hints per session, and a map of about 2,500 tokens that must also fit the cap above. After compaction the running log gets its room first and the map what is left.
 
 The list of changed files leaves out what Git itself wrote since your last message, in a checkout, merge, pull, rebase, reset or stash. Edits stay in it, committed or not, by any thread. Vein asks Git in the background after such a move. A message waits at most 0.12 s for the answer; without it, one line says that Git changed many files, and the edits among them come with a later message.
+
+## How long hooks take
+
+Most hooks take well under 50 ms. Two are slower: the first message of a conversation, which brings the map, and a message sent right after Git moved files, which waits for the answer above. An edit waits for the language server, for up to 1.5 s.
 
 ## When something goes wrong
 
@@ -116,4 +123,4 @@ A hook never blocks your work and never approves or rewrites a command.
 
 ## Files hooks write
 
-All are in the [data folder](settings.md#data-folder): `outputs/` for full results, `sessions/` for what each session has seen, `undo/` for edits, `vein.sqlite` for notes and the running log, `stats.json`, and `hints-claude.json` or `hints-codex.json`. Outputs and sessions older than 7 days are deleted when the service starts and every 6 hours.
+All are in the [data folder](settings.md#data-folder): `outputs/` for full results, `sessions/` for what each session has seen, `undo/` for edits, `vein.sqlite` for notes and the running log, `stats.json`, and `hints-claude.json` or `hints-codex.json`. Outputs, sessions and undo entries older than 7 days are deleted when the service starts and every 6 hours.

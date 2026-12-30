@@ -5,7 +5,7 @@ Vein is two programs and a set of libraries, all in one Blood workspace pinned t
 ## The two programs
 
 - `vein.exe` (`apps/cli`) runs on every hook, so it stays small. It reads the agent's hook message, asks the service what to do, and prints the agent's reply. It never parses code, starts a language server or opens the database.
-- `vein-service.exe` (`apps/service`) runs in the background and holds everything heavy.
+- `vein-service.exe` (`apps/service`) runs in the background and holds everything heavy. It has no window. It runs the real service as a child process and starts it again after a crash, but gives up after 5 crashes in a minute.
 
 ![Claude Code runs vein hook for its hooks and vein mcp for the tools. Codex uses vein mcp for both. vein.exe asks vein-service.exe on 127.0.0.1, one line each way. The service holds the hook rules, MCP tools, code graphs, language servers and the database.](media/two-programs.svg)
 
@@ -13,7 +13,8 @@ If the service is missing, slow or wrong, `vein hook` prints nothing and exits 0
 
 ```text
 vein hook <claude|codex>          read stdin, print the agent's reply or nothing, exit 0
-vein service start|stop|status    start goes through the scheduled task when install made one
+vein service start|stop|status    start goes through the scheduled task when install made one;
+                                  stop also ends service processes left over from earlier
 vein mcp                          MCP server on stdin and stdout
 vein install | uninstall          add Vein to Claude Code and Codex, or take it out again
 vein stats                        what Vein saved, for both agents together
@@ -38,7 +39,7 @@ vein version
 | `script` | The JavaScript sandbox |
 | `memory` | Notes, recall and the running log |
 | `review` | Goal loop rules and verdicts |
-| `decide` | Optional small-model decisions |
+| `decide` | Questions to the optional [small model](tools.md#small-model) |
 | `tools` | The MCP tools, built from the packages above |
 | `store` | SQLite and the data folder's layout |
 
@@ -52,9 +53,14 @@ See [hooks.md](hooks.md), [tools.md](tools.md), [settings.md](settings.md) and [
 
 ## What is connected
 
-The service runs the hook rules, the MCP tools and the graph indexer. It holds one database, one set of language servers and one graph per project, which hooks and tools share. The optional small-model decisions in `decide` are not connected.
+The service runs the hook rules, the MCP tools and the graph indexer. It holds one database, one set of language servers and one graph per project, which hooks and tools share.
 
 After a hook, the service indexes that Git project in the background, up to 10,000 files, and watches it. A home folder or drive root is skipped.
+
+Two more things happen in the background:
+
+- **Language servers** start when a file needs one, and stop after about 10 minutes without use. The next use starts them again.
+- **Lessons from past sessions.** The service reads the finished Claude Code and Codex transcripts in the homes Vein is installed in. It keeps which files were used together and which files a search or a word in a message led to, not the conversation itself. These lessons order the map, lookups and hints. They are forgotten after 90 days.
 
 ## Data folder
 
@@ -64,7 +70,7 @@ Everything Vein writes goes in `%LOCALAPPDATA%\vein`, or in `VEIN_HOME` when tha
 | --- | --- |
 | `service.json` | The running service's port, pid, version and token. Removed on a clean stop |
 | `settings.json` | Your [switches](settings.md). Vein only reads it |
-| `vein.sqlite` | Notes, lessons and the running log. Only the service opens it |
+| `vein.sqlite` | Notes, goals, lessons from past sessions (90 days) and the running log (30 days). Only the service opens it |
 | `stats.json` | Counters for `vein stats` |
 | `undo/` | What edits replaced, kept 7 days |
 | `tools/` | `ast-grep`, downloaded the first time `edit_pattern` runs |
@@ -75,6 +81,8 @@ Everything Vein writes goes in `%LOCALAPPDATA%\vein`, or in `VEIN_HOME` when tha
 | `outputs/` | Full tool output that was trimmed, kept 7 days |
 | `logs/service.log` | The service's stderr |
 | `servers/` | The TypeScript language server that install adds |
+| `cargo-target/`, `blood/` | What `rust-analyzer` and the Blood compiler build while they check your code |
+| `pids/` | Which service processes belong to this folder |
 | `install/` | `manifest.json`, what install changed, and `task.xml`, the scheduled task. Copies of the changed files sit beside them in the agents' homes, not here |
 
 ## Wire format
@@ -87,7 +95,7 @@ The service listens on `127.0.0.1` on a port the system picks. A request is one 
 ```
 
 - `token` must match the one in `service.json`. Anything else gets `"bad token"`.
-- Methods: `ping` returns version, pid, uptime and the number of hooks seen. `hook` takes a `HookEvent` and returns a `HookDecision`. `shutdown` stops the service. `tools.list` and `tools.call` serve MCP. The `graph.*` methods (`status`, `find`, `search`, `symbols`, `top`, `at`, `importers`, `callers`, `call_count`, `rank`, `pairs`, `duplicates`, `dead`) read the graph.
+- Methods: `ping` returns version, pid, uptime and the number of hooks seen. `hook` takes a `HookEvent` and returns a `HookDecision`. `shutdown` stops the service. `tools.list`, `tools.call` and `tools.cancel` serve MCP. `stats` returns the counters. The `graph.*` methods (`status`, `find`, `search`, `symbols`, `top`, `at`, `importers`, `callers`, `call_count`, `rank`, `pairs`, `duplicates`, `dead`) read the graph.
 - A `HookDecision` with every field empty means "do nothing", and `vein.exe` then prints nothing.
 
 ## Developer tool

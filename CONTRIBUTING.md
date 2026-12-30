@@ -2,7 +2,7 @@
 
 You can help by reproducing a bug, trying a pull request, improving the docs or changing the code. Read the [AI contribution policy](AI_POLICY.md) first.
 
-Vein is being built and isn't ready to use. Things will still change.
+Vein is at version 0.1, so things will still change.
 
 ## Before you start
 

@@ -1,8 +1,8 @@
 # Tools
 
-`vein mcp` is an MCP server on stdin and stdout. The service lists and runs the tools, so start it with `vein service start`.
+Vein has 33 tools. `vein mcp` is an MCP server on stdin and stdout that offers them. The service lists and runs the tools, so start it with `vein service start`.
 
-The definition, references and refactoring tools need a language server. `vein install` adds the one for TypeScript. For Rust, Go, C and Python Vein uses `rust-analyzer`, `gopls`, `clangd` and `basedpyright` or `pyright` when they are on `PATH`.
+The definition, references and refactoring tools need a language server. `vein install` adds the one for TypeScript. For Rust, Go, C and Python Vein uses `rust-analyzer`, `gopls`, `clangd` and `basedpyright` or `pyright` when they are on `PATH`. A server that is not used for about 10 minutes stops, and the next call starts it again.
 
 ## Common rules
 
@@ -11,7 +11,7 @@ The definition, references and refactoring tools need a language server. `vein i
 - Unknown arguments, wrong types and missing required arguments are refused.
 - Numbers must be 1 or more.
 - A result over its cap keeps the start and says how much was removed. Caps are in characters.
-- Two calls run at once. Another call waits up to 60 s, then reports that Vein is busy. A call may take up to 10 minutes.
+- Two calls run at once. Another call waits up to 60 s, then reports that Vein is busy. An edit may take up to 1 minute, `run_check` up to 10, and other calls up to 2.
 
 In the tables, **bold** arguments are required.
 
@@ -46,7 +46,7 @@ In the tables, **bold** arguments are required.
 | `organize_imports` | **`file`** string |
 | `undo` | `steps` int |
 
-`edit_pattern` uses `ast-grep`, which Vein downloads into the data folder the first time. `undo` also takes back edits made with the agent's own tools.
+`edit_pattern` uses `ast-grep`, which Vein downloads into the data folder the first time. `undo` also takes back edits made with the agent's own tools. It can go back 7 days, up to 100 edits.
 
 `rename` also lists places in the same folder where the old name is still written, such as in a comment. `extract` refuses a name the file already uses. `edit_symbol` reports the errors the edit added.
 

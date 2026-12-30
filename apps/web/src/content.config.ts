@@ -6,7 +6,7 @@ export const collections = {
   docs: defineCollection({
     loader: glob({
       base: '../..',
-      pattern: ['docs/{architecture,hooks,tools,agents,settings,measuring,cache-plugin}.md', 'tests/e2e/coverage.md'],
+      pattern: ['docs/{architecture,hooks,tools,agents,settings,measuring,cache-plugin,troubleshooting}.md', 'tests/e2e/coverage.md'],
       generateId: ({ entry }) => entry.replace(/^.*\/|\.md$/g, ''),
     }),
   }),

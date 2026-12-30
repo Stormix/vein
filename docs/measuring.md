@@ -42,7 +42,7 @@ The saving is an estimate. A removed token saves one cache write on the next req
 
 Builds both programs, then sends a mix of hook messages about the repo's largest TypeScript or Rust file: Claude's through `vein hook claude`, one process each, and Codex's through the `vein_hook` tool of a running `vein mcp`. It reports the median and 95th percentile of each kind with the service up, then stops the service and sends the mix again. Stopped, Vein must answer nothing.
 
-It refuses to run while a build is running or the processor is over 40% busy. `--force` times anyway. The load before and after is printed with the numbers, and numbers from a loaded machine are not comparable. The new-errors check is not timed, because no hook runs it yet.
+It refuses to run while a build is running or the processor is over 40% busy. `--force` times anyway. The load before and after is printed with the numbers, and numbers from a loaded machine are not comparable. Then it times the new-errors check on 5 edits, with 2 s as the limit. `--no-build` times the programs already in `dist`.
 
 The repo is only read. Vein writes to a temporary data folder.
 
@@ -68,6 +68,6 @@ The side with Vein runs `vein install` on that home with `--no-service` and star
 
 The two sides of a pair run back to back and the side that goes first alternates. The tool cannot choose the account a request uses; the proxy does.
 
-Per run it records new input, cache writes, cached reads, output, plan units, wall time, turns, tool calls, whether the tests passed, results Vein cut, calls that went back for cut text, and graph build time (not measured yet). Crashes, rate limits and timeouts are tried again twice and listed.
+Per run it records new input, cache writes, cached reads, output, plan units, wall time, turns, tool calls, whether the tests passed, results Vein cut, calls that went back for cut text, and graph build time. Crashes, rate limits and timeouts are tried again twice and listed.
 
 `--toy` runs a made-up task on the cheapest models, for building the tool. It stops after 6 runs that reached a model. Real runs stop after 48 judged ones and refuse to start without `--allow-real-runs`.

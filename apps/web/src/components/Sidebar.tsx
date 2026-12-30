@@ -1,7 +1,7 @@
 import type { TOCItemType } from 'fumadocs-core/toc';
 import { SidebarDrawerContent, SidebarDrawerOverlay, useSidebar } from 'fumadocs-ui/components/sidebar/base';
 import { FullSearchTrigger } from 'fumadocs-ui/layouts/shared/slots/search-trigger';
-import { Bot, Gauge, Layers, ListChecks, type LucideIcon, Plug, SlidersHorizontal, Webhook, Wrench } from 'lucide-react';
+import { Bot, Gauge, Layers, ListChecks, type LucideIcon, LifeBuoy, Plug, SlidersHorizontal, Webhook, Wrench } from 'lucide-react';
 import { createContext, Fragment, use, useEffect, useRef, useState } from 'react';
 import { DOCS, type DocId, urlOf } from '../lib/docs';
 import { clamp } from '../lib/math';
@@ -16,6 +16,7 @@ const ICONS: Record<DocId, LucideIcon> = {
   tools: Wrench,
   hooks: Webhook,
   settings: SlidersHorizontal,
+  troubleshooting: LifeBuoy,
   'cache-plugin': Plug,
   coverage: ListChecks,
   architecture: Layers,

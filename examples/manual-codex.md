@@ -11,6 +11,8 @@ args = ["mcp"]
 tool_timeout_sec = 600
 ```
 
+Codex asks before it first runs one of these tools. To allow them all, add `default_tools_approval_mode = "approve"` to that table.
+
 ## Hooks, in `<codex home>\hooks.json`
 
 Copy [plugin/hooks/codex.json](../plugin/hooks/codex.json). The hooks call the `vein_hook` tool of the server above. If you already have a `hooks.json`, add each entry after the hooks the event already has.

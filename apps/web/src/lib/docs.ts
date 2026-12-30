@@ -1,6 +1,6 @@
 import { highlightCode, highlightResults } from './highlight';
 
-export type DocId = 'agents' | 'tools' | 'hooks' | 'settings' | 'cache-plugin' | 'coverage' | 'architecture' | 'measuring';
+export type DocId = 'agents' | 'tools' | 'hooks' | 'settings' | 'troubleshooting' | 'cache-plugin' | 'coverage' | 'architecture' | 'measuring';
 
 /** The docs in reading order. A group starts with its first page. */
 export const DOCS: { id: DocId; title: string; about: string; group?: string }[] = [
@@ -8,7 +8,8 @@ export const DOCS: { id: DocId; title: string; about: string; group?: string }[]
   { id: 'tools', title: 'Tools', about: 'Every tool, and what it takes' },
   { id: 'hooks', title: 'Hooks', about: 'What Vein does at each step of a chat' },
   { id: 'settings', title: 'Settings', about: 'Switches, variables and the data folder' },
-  { id: 'cache-plugin', title: 'Prompt-cache plugin', about: 'For CLIProxyAPI: names what broke the cache' },
+  { id: 'troubleshooting', title: 'Troubleshooting', about: 'When something doesn’t work, and how to uninstall' },
+  { id: 'cache-plugin', title: 'Prompt-cache plugin', about: 'For CLIProxyAPI: set it up and see what broke the cache' },
   { id: 'coverage', title: 'What works in real use', about: 'Each feature on both agents, with the output', group: 'Under the hood' },
   { id: 'architecture', title: 'Architecture', about: 'Two programs, and what’s in them' },
   { id: 'measuring', title: 'Measuring', about: 'How we check whether Vein helps' },

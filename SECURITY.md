@@ -19,12 +19,13 @@ Fixes go into the latest release and `main`. Older releases do not get separate 
 
 ## What Vein trusts
 
-Vein is still being built. These are the boundaries it is meant to keep. A way around one of them is worth reporting.
+These are the boundaries Vein keeps. A way around one of them is worth reporting.
 
 - **Local service.** The background service listens on `127.0.0.1` only. Every request needs the token in `service.json`, which is new each time the service starts. Any program that can read your files can read that token, so it does not protect you from software already running as you.
 - **Commands.** A hook never approves a command. If a hook fails, times out or finds no service, the agent behaves as it would without Vein.
 - **Saved output.** Vein can save the full text of output it cut. That text can contain secrets, just as agent transcripts can. It is deleted after 7 days.
-- **Where it writes.** Data stays in `%LOCALAPPDATA%\vein`, or in `VEIN_HOME` when set. Vein writes elsewhere only for edits an agent asks for, and when you run `vein install` or `vein uninstall`: the agents' settings files and one scheduled task.
+- **Where it writes.** Data stays in `%LOCALAPPDATA%\vein`, or in `VEIN_HOME` when set. Vein writes elsewhere only for edits an agent asks for, and when you run `vein install` or `vein uninstall`: the agents' settings files, Vein's skills and one scheduled task.
+- **What it reads.** To learn which files belong together, the service reads the transcripts of finished sessions in the Claude Code and Codex homes Vein is installed in. It keeps file names and single words from searches and messages, on your machine only.
 - **Copies of your settings.** `vein install` keeps a copy of each file it changes, beside that file, as `<file>.vein-backup`. A settings file can hold tokens, so the copy is readable only by you, and `vein uninstall` deletes it.
 - **Downloads.** `vein install` fetches fixed versions of `typescript` and `typescript-language-server` with npm into the data folder, without running their install scripts.
 - **The manifest.** `vein uninstall` does not trust `manifest.json`: it only touches files and the task that install could have made.

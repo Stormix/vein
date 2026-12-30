@@ -9,7 +9,7 @@ One set of rules serves both. The differences come from what each agent lets a h
 | How a hook runs | Starts `vein.exe`, no shell | Calls the `vein_hook` MCP tool |
 | Replace a tool result | Yes, built-in and MCP tools | Direct calls only |
 | Code mode | Not applicable | Adds context only, never trims |
-| Read rules (outline, ranges, unchanged lines) | Yes | No, there is no read tool |
+| Read rules (outline, ranges, unchanged lines) | Yes | No, there is no read tool. A long file read in the shell gets its outline added |
 | Map, lookup, notes, changed files, hints, running log | Yes | Yes, also in code mode |
 | Answer to a bare-name search | Added beside the result | Added beside the result |
 | New errors after an edit | Yes | Yes |
@@ -55,6 +55,8 @@ The programs need the Microsoft Visual C++ Redistributable (x64) for `VCRUNTIME1
 
 Windows 11 24H2 or later is recommended. The service runs without a window and needs a feature of 24H2 to give `git`, `npm` and the language servers a hidden console. On older Windows it writes a line to `logs/service.log`, and those programs may flash a window.
 
+`vein uninstall` works the same way: it lists what it would remove, and `--yes` removes it. It leaves the [data folder](settings.md#data-folder) and Vein's programs, which you can delete.
+
 Install adds, and uninstall removes:
 
 - Claude Code: hooks in `settings.json`, the `vein` server in `.claude.json`, and the skills.
@@ -66,7 +68,7 @@ Other entries stay as they are. A file nobody else changed since gets its old by
 
 Before its first change to a file, install puts a copy beside it, named `<file>.vein-backup`, that only you can read. Uninstall deletes the copy once the file is restored.
 
-Install is all or nothing: if Windows refuses the task or the service does not answer, the files go back to what they were. If `manifest.json` is lost, name the homes and uninstall still removes what it recognises as Vein's. For manual setup see [examples](../examples).
+Install is all or nothing: if Windows refuses the task or the service does not answer, the files go back to what they were. If `manifest.json` is lost, name the homes and uninstall still removes what it recognises as Vein's. For manual setup see [examples](../examples). If something doesn't work, see [Troubleshooting](troubleshooting.md).
 
 ### T3 Code
 
