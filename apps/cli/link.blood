@@ -62,7 +62,9 @@ fn listening(port: u16) -> bool needs { std.sys.Net } {
             std.sys.Net.close_quiet(move listener)
             false
         }
-        .Err(_) => true,
+        // Linux and macOS keep low ports for root, which says nothing about their use. Windows also
+        // answers this way for a port in use.
+        .Err(e) => std.os.target() is .Windows || !(e.kind is .Denied),
     }
 }
 

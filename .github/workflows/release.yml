@@ -19,6 +19,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
+      fail-fast: false
       matrix:
         # Ubuntu 22.04 keeps the programs working on systems with glibc 2.35.
         include:
@@ -65,6 +66,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     strategy:
+      fail-fast: false
       matrix:
         include:
           - { os: windows-2025, system: windows-x86_64, library: cliproxy-cache.dll }
@@ -99,6 +101,9 @@ jobs:
           else
             tar -czf "dist/release/$name.tar.gz" -C "$folder" .
           fi
+
+      - name: Load it in the proxy
+        run: bash plugins/cliproxy-cache/load.sh dist/plugin/files
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

@@ -16,7 +16,7 @@
 
     $chip = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
     if ($env:OS -ne 'Windows_NT' -or $chip -ne 'AMD64') {
-        Say-Failed 'Vein only runs on Windows x64 for now.'
+        Say-Failed 'This script installs Vein on Windows x64. For Linux and macOS, see https://vein.stormix.dev/#install.'
         return
     }
 
