@@ -36,6 +36,21 @@ The saving is an estimate. A removed token saves one cache write on the next req
 
 **Not replayed:** search answers, lookups and hints (they need the code graph), growing a partial read to whole definitions (that needs the file on disk), and anything added at session start or with a prompt.
 
+## Tool use
+
+Whether an agent picks Vein's tools over the shell is counted from its own transcript: calls to Vein against shell commands, with turns and time beside them.
+
+One read-only question was asked in new sessions in a Rust workspace on 30 December 2026: where export is implemented, what calls it, and what adding a format would change.
+
+| Agent | Before `look` | With `look` |
+|---|---|---|
+| Claude Code, Opus 5.6 | 20 to 22 shell commands, 22 to 23 turns, 89 to 98 s (3 runs) | 0 shell commands, 9 to 14 turns, 57 to 80 s (2 runs) |
+| Codex, GPT 6.3 Astra | 16 shell commands, 260 s (1 run) | 1 shell command, 230 s (1 run) |
+
+Each shell command in the "before" runs held about six searches and file reads. A tool that does one thing per call costs an agent six times the turns, so it stays in the shell. `look` takes the whole list in one call.
+
+Cost for each Claude run was the same either way, between $1.62 and $1.85. The answers were not graded. This is one question in one project and a handful of runs: it shows that agents switch, not how much that saves.
+
 ## Speed
 
     blood run veindev.main -- speed --repo DIR [--runs 100] [--force]

@@ -69,6 +69,7 @@ Next, tell one agent â€œRemember in Vein that discounts are applied before tax.â
 ## How it works
 
 - **Ask before you change.** Vein indexes your project in the background. Your agent can ask who calls a function, and your first message comes with a ranked map of the code.
+- **One call, not twenty.** Agents pack several searches and file reads into each shell command. `look` takes the same list of steps in one call, and `explore_code` runs a script when one step needs what another found. On one read-only question about a Rust project, Claude Code went from about 20 shell commands to none, and Codex from 16 to 1. [How that was counted](docs/measuring.md#tool-use).
 - **Hear about mistakes early.** New errors go back to the agent with the edit that caused them. `undo` takes the edit back.
 - **Read less.** Vein keeps the start and end of long output and saves the full text for 7 days. In a [replay](docs/measuring.md) of 14 days of one developer's Claude Code sessions, that cut tool output by 16.6%.
 - **Pick up where you left off.** Notes are shared between Claude Code and Codex, and a running log of each chat survives compaction.
