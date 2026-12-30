@@ -1,0 +1,22 @@
+name: Set up Blood
+description: Installs the pinned Blood compiler with its official installer and puts it on PATH.
+
+runs:
+  using: composite
+  steps:
+    - name: Install Blood 0.0.22
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $installer = "$env:RUNNER_TEMP/install-blood.ps1"
+        Invoke-WebRequest -OutFile $installer -Uri https://raw.githubusercontent.com/anomalyco/blood/0d07ddcf89721ce27cff19f8a346029fc0f28937/tools/install/install.ps1
+        $root = "$env:RUNNER_TEMP/blood"
+        & $installer -Version 0.0.22 -ExpectedSha256 52292dd17861f8f33edab7b8f395e52487d184c5da01c6e2392d2cb2132cfbff -InstallRoot $root -NoPathUpdate -SkipDoctor
+        "$root/bin" | Add-Content $env:GITHUB_PATH
+
+    - name: Fetch locked packages
+      shell: pwsh
+      run: |
+        clang --version
+        blood --version
+        blood pkg fetch

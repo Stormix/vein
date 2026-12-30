@@ -1,0 +1,8 @@
+namespace vein.decide
+
+fn at(url: str) -> Endpoint { Endpoint { url: url.clone(), model: "m", api: .OpenAI, key: "sk-very-secret", timeout_ms: 1500 } }
+
+test "the key never shows when the endpoint is printed" {
+    let shown = "${at("https://h/v1")}"
+    assert !shown.contains("sk-very-secret") && shown.contains("key: hidden") && shown.contains("https://h/v1")
+}

@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 356" fill="#f4f0ee" font-family="'Special Gothic', 'Segoe UI', system-ui, sans-serif" font-size="16">
+  <rect width="760" height="356" fill="#131212"/>
+  <text x="28" y="122" font-size="20" font-weight="500">Claude Code</text>
+  <text x="28" y="232" font-size="20" font-weight="500">Codex</text>
+  <rect x="292" y="52" width="160" height="236" fill="#2a2726"/>
+  <text x="308" y="82" font-size="18" font-weight="500">vein.exe</text>
+  <text x="308" y="122" font-family="'Commit Mono', 'Cascadia Mono', Consolas, Menlo, monospace" font-size="14">vein hook</text>
+  <text x="308" y="232" font-family="'Commit Mono', 'Cascadia Mono', Consolas, Menlo, monospace" font-size="14">vein mcp</text>
+  <path d="M156 116H284" fill="none" stroke="#df1f3a" stroke-width="2.25"/><path d="M276 111L284 116L276 121" fill="none" stroke="#df1f3a" stroke-width="2"/>
+  <text x="220" y="104" fill="#969090" font-size="14" text-anchor="middle">hooks</text>
+  <path d="M156 122C220 122 212 219 276 219H284" fill="none" stroke="#5a5452" stroke-width="1.5"/><path d="M276 214L284 219L276 224" fill="none" stroke="#5a5452" stroke-width="2"/>
+  <text x="194" y="192" fill="#969090" font-size="14" text-anchor="middle">tools</text>
+  <path d="M92 227H284" fill="none" stroke="#df1f3a" stroke-width="2.25"/><path d="M276 222L284 227L276 232" fill="none" stroke="#df1f3a" stroke-width="2"/>
+  <text x="188" y="249" fill="#969090" font-size="14" text-anchor="middle">hooks and tools</text>
+  <rect x="556" y="52" width="176" height="236" fill="#2a2726"/>
+  <text x="572" y="82" font-size="18" font-weight="500">vein-service.exe</text>
+  <text x="572" y="118">Hook rules</text>
+  <text x="572" y="150">MCP tools</text>
+  <text x="572" y="182">Code graphs</text>
+  <text x="572" y="214">Language servers</text>
+  <text x="572" y="246">Database</text>
+  <path d="M460 170H548" fill="none" stroke="#df1f3a" stroke-width="2.25"/>
+  <path d="M540 165L548 170L540 175" fill="none" stroke="#df1f3a" stroke-width="2"/>
+  <path d="M468 165L460 170L468 175" fill="none" stroke="#df1f3a" stroke-width="2"/>
+  <text x="504" y="154" fill="#969090" font-family="'Commit Mono', 'Cascadia Mono', Consolas, Menlo, monospace" font-size="13" text-anchor="middle">127.0.0.1</text>
+  <text x="504" y="194" fill="#969090" font-size="14" text-anchor="middle">one line</text>
+  <text x="504" y="212" fill="#969090" font-size="14" text-anchor="middle">each way</text>
+  <text x="292" y="314" fill="#969090" font-size="14">Small: runs on every hook</text>
+  <text x="556" y="314" fill="#969090" font-size="14">Stays in the</text>
+  <text x="556" y="332" fill="#969090" font-size="14">background</text>
+</svg>

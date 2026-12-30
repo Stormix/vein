@@ -1,0 +1,92 @@
+namespace vein.graph
+
+// The `graph.*` service methods. Every request is a `Query`; each method reads the fields it needs.
+
+pub const METHOD_STATUS: str = "graph.status"
+/// `text` is a name: `NameAnswer`.
+pub const METHOD_FIND: str = "graph.find"
+/// `text` is part of a name: `NameAnswer`.
+pub const METHOD_SEARCH: str = "graph.search"
+/// `path`: its `Vec<Symbol>` in line order.
+pub const METHOD_SYMBOLS: str = "graph.symbols"
+/// `path`: its `Vec<Symbol>`, most used first.
+pub const METHOD_TOP: str = "graph.top"
+/// `path` and `line`: `Option<Symbol>`.
+pub const METHOD_AT: str = "graph.at"
+/// `path`: `Vec<str>`.
+pub const METHOD_IMPORTERS: str = "graph.importers"
+/// `symbol`: `Vec<Reference>`.
+pub const METHOD_CALLERS: str = "graph.callers"
+/// `symbol`: a number.
+pub const METHOD_CALL_COUNT: str = "graph.call_count"
+/// `boost` and `limit`: `Vec<RankedFile>`.
+pub const METHOD_RANK: str = "graph.rank"
+/// `path`: `Vec<vein.history.Pair>`.
+pub const METHOD_PAIRS: str = "graph.pairs"
+
+/// `limit`: `Vec<Duplicate>`.
+pub const METHOD_DUPLICATES: str = "graph.duplicates"
+/// `limit`: `Vec<Symbol>` nothing seems to use.
+pub const METHOD_DEAD: str = "graph.dead"
+
+/// `path`: the `Capabilities` of that file's language.
+pub const METHOD_CAPABILITIES: str = "graph.capabilities"
+
+@derive(std.Json, Eq, Show)
+pub struct Query {
+    /// The project's root folder.
+    pub root: str
+    pub text: str
+    pub path: str
+    pub line: u64
+    pub limit: u64
+    pub boost: Option<Boost>
+    pub symbol: Option<Symbol>
+}
+
+pub fn Query.new(root: str) -> Query {
+    Query { root: root.clone(), text: "", path: "", line: 0, limit: 50, boost: .None, symbol: .None }
+}
+
+@derive(std.Json, Eq, Show, Copy)
+pub struct Status {
+    /// Whether the graph can be queried yet.
+    pub ready: bool
+    pub files: u64
+    pub symbols: u64
+    /// Files parsed by the last update; 0 when everything was already known.
+    pub parsed: u64
+    /// Time the last update took.
+    pub ms: u64
+}
+
+/// The files that change together with `path`.
+pub fn pairs(g: Graph, path: str) -> Vec<vein.history.Pair> {
+    vein.history.pairs_for(g.history, path.replace("\\", "/"))
+}
+
+/// The JSON answer to one `graph.*` method, or `.None` for a method that does not exist.
+pub fn answer(g: Graph, method: str, q: Query) -> Option<str> {
+    if method == METHOD_FIND { .Some(std.json.encode(find(g, q.text))) }
+    else if method == METHOD_SEARCH { .Some(std.json.encode(find_containing(g, q.text, q.limit))) }
+    else if method == METHOD_SYMBOLS { .Some(std.json.encode(symbols_in(g, q.path))) }
+    else if method == METHOD_TOP { .Some(std.json.encode(top_symbols(g, q.path, q.limit))) }
+    else if method == METHOD_AT { .Some(std.json.encode(symbol_at(g, q.path, q.line))) }
+    else if method == METHOD_IMPORTERS { .Some(std.json.encode(importers(g, q.path))) }
+    else if method == METHOD_CALLERS {
+        let none: Vec<Reference> = []
+        if q.symbol is .Some(s) { .Some(std.json.encode(callers(g, s))) } else { .Some(std.json.encode(none)) }
+    } else if method == METHOD_CALL_COUNT {
+        let count = if q.symbol is .Some(s) { call_count(g, s) } else { 0 }
+        .Some(std.json.encode(count))
+    } else if method == METHOD_RANK {
+        let boost = match q.boost { .Some(b) => b.clone(), .None => Boost.none() }
+        .Some(std.json.encode(ranked(g, boost, q.limit)))
+    } else if method == METHOD_PAIRS { .Some(std.json.encode(pairs(g, q.path))) }
+    else if method == METHOD_DUPLICATES { .Some(std.json.encode(duplicates(g, q.limit))) }
+    else if method == METHOD_DEAD { .Some(std.json.encode(dead(g, q.limit))) }
+    else if method == METHOD_CAPABILITIES {
+        let language = vein.grammars.language_for(q.path) ?? .Markdown
+        .Some(std.json.encode(capabilities(language)))
+    } else { .None }
+}

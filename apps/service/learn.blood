@@ -1,0 +1,200 @@
+namespace vein.service
+
+// Learning from past sessions, on a thread of its own. Transcripts are read where the agents keep
+// them, and only what they showed goes into the database.
+
+const LEARN_FIRST_NS: u64 = 10000000000
+const LEARN_EVERY_NS: u64 = 600000000000
+const LEARN_TICK_MS: i64 = 250
+/// One turn starts no new transcript after this many files or bytes, then the thread rests.
+const LEARN_FILES: u64 = 8
+const LEARN_BYTES: u64 = 16777216
+/// Turns between two rebuilds of the lessons while a backlog is worked off.
+const LEARN_REBUILD: u64 = 40
+
+/// The agents' homes Vein is installed in.
+struct Homes {
+    claude: Vec<str>
+    codex: Vec<str>
+}
+
+/// Homes come from what `vein install` recorded. A work account's home is never read.
+fn installed_homes(dir: str) -> Homes needs { std.sys.Fs } {
+    let homes = Homes { claude: [], codex: [] }
+    let text = std.sys.Fs.read_text(std.path.join(dir, "install/manifest.json")) ?? ""
+    let read = try add_homes(text, mut homes)
+    if read.is_err() { return Homes { claude: [], codex: [] } }
+    homes
+}
+
+fn add_homes(text: str, mut homes: Homes) fails { std.json.Bad } {
+    let .Some(records) = std.json.Cursor.new(text).opt_field("records")? else { return }
+    let each = records
+    while each.next_elem()? is .Some(record) {
+        let home = record.str_or("home", "")?
+        let role = record.str_or("role", "")?
+        if home.is_empty() || is_work(home) { continue }
+        if role == "ClaudeSettings" && !homes.claude.contains(home) { homes.claude.push(home) }
+        else if (role == "CodexHooks" || role == "CodexConfig") && !homes.codex.contains(home) { homes.codex.push(home) }
+    }
+}
+
+fn is_work(path: str) -> bool {
+    for part in lowercase(path).replace("\\", "/").split("/") {
+        if part.ends_with("-work") || part == "work" { return true }
+    }
+    false
+}
+
+/// The main checkout of the project at `root`: worktrees share their lessons with it.
+fn main_checkout(root: str) -> str needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("$root/.git") ?? ""
+    if !text.starts_with("gitdir:") { return root.clone() }
+    let gitdir = text[7..text.len()].trim().replace("\\", "/")
+    let at: Option<u64> = try gitdir.find("/.git/worktrees/")
+    if at is .Some(end) { tidy_root(gitdir[0..end].clone()) } else { root.clone() }
+}
+
+fn last_part(path: str) -> str {
+    let parts = path.split("/")
+    if parts.is_empty() { "" } else { parts[parts.len() - 1].clone() }
+}
+
+/// Where a session worked. A worktree that is gone is matched to a known project by the name of the
+/// folder it was in, which is how T3 Code lays them out.
+fn place_of(cwd: str, mut known: Map<str, str>) -> Option<vein.memory.Checkout> needs { std.sys.Fs } {
+    let folder = tidy_root(cwd)
+    if is_work(folder) { return .None }
+    let here = try std.sys.Fs.stat(folder)
+    if here.is_ok() {
+        let .Some(root) = git_root(folder) else { return .None }
+        let project = main_checkout(root)
+        known.insert(lowercase(last_part(project)), project.clone())
+        return .Some(vein.memory.Checkout { folder: root, project })
+    }
+    let parent = last_part(vein.protocol.folder_of(folder))
+    if known.lookup(lowercase(parent)) is .Some(project) { return .Some(vein.memory.Checkout { folder, project: project.clone() }) }
+    .None
+}
+
+fn finished_sessions(dir: str, now_ms: u64) -> Vec<vein.history.sessions.SessionFile> needs { std.sys.Fs } {
+    let homes = installed_homes(dir)
+    let out: Vec<vein.history.sessions.SessionFile> = []
+    for home in homes.claude {
+        for f in vein.history.sessions.finished(.Some(home.clone()), .None, now_ms) { out.push(f.clone()) }
+    }
+    for home in homes.codex {
+        for f in vein.history.sessions.finished(.None, .Some(home.clone()), now_ms) { out.push(f.clone()) }
+    }
+    out.sort_by { x, y => y.modified_ms.cmp(x.modified_ms) }
+    out
+}
+
+fn wall_ms() -> u64 needs { std.sys.Clock } { std.time.wall_ns().to_u64() / 1000000 }
+
+/// Runs until the service stops.
+fn learn(server: Server, brain: Brain) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let list_at = std.sys.Clock.now() + LEARN_FIRST_NS
+    let waiting: Vec<vein.history.sessions.SessionFile> = []
+    let known: Map<str, str> = Map.new()
+    let next: u64 = 0
+    let turns: u64 = 0
+    let stale = false
+    loop {
+        if server.stop.load(.SeqCst) { break }
+        let now = std.sys.Clock.now()
+        if next >= waiting.len() && now >= list_at {
+            list_at = now + LEARN_EVERY_NS
+            let all = finished_sessions(server.dir, wall_ms())
+            let found: Option<Vec<vein.history.sessions.SessionFile>> = brain.store.with { mut store => try vein.memory.unread(mut store, all, wall_ms()) }
+            waiting = found ?? []
+            next = 0
+        }
+        if next < waiting.len() {
+            let files: u64 = 0
+            let bytes: u64 = 0
+            while next < waiting.len() && files < LEARN_FILES && bytes < LEARN_BYTES && !server.stop.load(.SeqCst) {
+                learn_one(brain, waiting[next], mut known)
+                bytes += waiting[next].size
+                files += 1
+                next += 1
+            }
+            turns += 1
+            stale = true
+        }
+        let rebuild = stale && (next >= waiting.len() || turns % LEARN_REBUILD == 0)
+        if rebuild { stale = false }
+        teach(server, brain, rebuild)
+        std.sys.Clock.sleep(std.time.millis(LEARN_TICK_MS))
+    }
+}
+
+fn learn_one(brain: Brain, file: vein.history.sessions.SessionFile, mut known: Map<str, str>) needs { std.sys.Fs, std.sys.Stdio } {
+    // A file that cannot be opened now is not recorded, and is tried again.
+    let got: Option<Option<vein.history.sessions.Session>> = try vein.history.sessions.read(file)
+    let .Some(parsed) = got else { return }
+    let trail = vein.memory.Trail { project: "", session: "", rows: [] }
+    if parsed is .Some(session) {
+        if place_of(session.cwd, mut known) is .Some(place) { trail = vein.memory.trail_of(session, place, file.modified_ms) }
+    }
+    let kept = brain.store.with { mut store => try vein.memory.keep_trail(mut store, trail, file) }
+    if kept.is_err() { std.sys.Stdio.eprintln("vein-service: could not keep what a session showed") }
+}
+
+/// Puts the lessons of every open project where hooks find them: of all projects after learning,
+/// else only of those just opened.
+fn teach(server: Server, brain: Brain, all: bool) needs { std.sys.Fs, std.sys.Clock } {
+    let roots: Vec<str> = server.index.with { mut s =>
+        let out: Vec<str> = []
+        for v in s.views {
+            if v.graph.is_some() { out.push(v.root.clone()) }
+        }
+        out
+    }
+    for root in roots {
+        let has = brain.learned.with { mut l => l.contains(root) }
+        if has && !all { continue }
+        let project = main_checkout(root)
+        let read: Option<Vec<vein.history.sessions.Seen>> = brain.store.with { mut store => try vein.memory.seen_in(mut store, project) }
+        let .Some(seen) = read else { continue }
+        // A file that is gone, or was only in another checkout, is no help here.
+        let there: Map<str, bool> = Map.new()
+        let current: Vec<vein.history.sessions.Seen> = []
+        for s in seen {
+            let words = s.kind == .SearchLed || s.kind == .PromptWord
+            if (words || exists_in(root, s.a, mut there)) && exists_in(root, s.b, mut there) { current.push(s.clone()) }
+        }
+        let edited: Set<str> = Set.new()
+        for s in current {
+            if s.kind == .SkippedPartner { let _ = edited.insert(s.a.clone()) }
+        }
+        let pairs = pairs_of(server.index, root, edited)
+        let lessons = vein.memory.lessons_from(current, pairs, wall_ms())
+        let holder: Option<vein.memory.Lessons> = .Some(lessons)
+        brain.learned.with { mut l =>
+            if std.mem.replace(mut holder, .None) is .Some(new) { l.insert(root.clone(), new) }
+        }
+    }
+}
+
+fn exists_in(root: str, file: str, mut there: Map<str, bool>) -> bool needs { std.sys.Fs } {
+    if there.lookup(file) is .Some(known) { return known }
+    let found = stat_file("$root/$file").is_some()
+    there.insert(file.clone(), found)
+    found
+}
+
+fn pairs_of(index: std.sync.Mutex<Index>, root: str, files: Set<str>) -> Vec<vein.history.Pair> {
+    let out: Vec<vein.history.Pair> = []
+    for file in files.items_view() {
+        index.with { mut s =>
+            for i in 0..s.views.len() {
+                if s.views[i].root != root { continue }
+                if s.views[i].graph is .Some(g) {
+                    for p in vein.graph.pairs(g, file) { out.push(p.clone()) }
+                }
+            }
+        }
+    }
+    out
+}

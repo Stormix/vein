@@ -1,0 +1,331 @@
+namespace vein.tools
+
+/// How many tool calls may run at once. The service has four workers, so hooks always have two.
+pub const MAX_RUNNING: u64 = 2
+const SCRIPT_DEADLINE_NS: u64 = 120000000000
+/// The engine stops its own script at the time limit. One stuck inside a built-in cannot, so the
+/// parent kills the process this much later.
+const KILL_GRACE_NS: u64 = 1000000000
+const NO_LIMIT: u64 = 18446744073709551615
+
+/// What the service keeps for its tool calls.
+pub struct Gate {
+    /// The program that runs a script, given the argument `script`.
+    priv program: str
+    priv running: std.sync.Atomic<u64>
+    priv stopping: std.sync.Atomic<bool>
+    priv cancelled0: std.sync.Atomic<u64>
+    priv cancelled1: std.sync.Atomic<u64>
+    priv cancelled2: std.sync.Atomic<u64>
+    priv cancelled3: std.sync.Atomic<u64>
+    priv next: std.sync.Atomic<u64>
+}
+
+pub fn Gate.new(program: str) -> Gate {
+    Gate {
+        program: program.clone(),
+        running: std.sync.Atomic.new(0),
+        stopping: std.sync.Atomic.new(false),
+        cancelled0: std.sync.Atomic.new(0),
+        cancelled1: std.sync.Atomic.new(0),
+        cancelled2: std.sync.Atomic.new(0),
+        cancelled3: std.sync.Atomic.new(0),
+        next: std.sync.Atomic.new(0),
+    }
+}
+
+/// Stops every running call; the service is shutting down.
+pub fn stop(gate: Gate) { gate.stopping.store(true, .SeqCst) }
+
+/// Remembers a cancelled call, so it stops whether it is running or has yet to start.
+pub fn cancel(gate: Gate, params: str) {
+    let request: Option<vein.protocol.ToolCancel> = try std.json.decode(params)
+    if request is .Some(r) {
+        let at = gate.next.fetch_add(1, .SeqCst) % 4
+        let slot = mark(r.id)
+        if at == 0 { gate.cancelled0.store(slot, .SeqCst) }
+        else if at == 1 { gate.cancelled1.store(slot, .SeqCst) }
+        else if at == 2 { gate.cancelled2.store(slot, .SeqCst) }
+        else { gate.cancelled3.store(slot, .SeqCst) }
+    }
+}
+
+@overflow(wrap)
+fn mark(id: str) -> u64 {
+    if id.is_empty() { return 0 }
+    let h: u64 = 1469598103934665603
+    for i in 0..id.len() { h = (h ^ id.byte(i).to_u64()) * 1099511628211 }
+    h
+}
+
+fn halted(gate: Gate, call: u64) -> bool {
+    if gate.stopping.load(.SeqCst) { return true }
+    if call == 0 { return false }
+    gate.cancelled0.load(.SeqCst) == call || gate.cancelled1.load(.SeqCst) == call || gate.cancelled2.load(.SeqCst) == call || gate.cancelled3.load(.SeqCst) == call
+}
+
+@derive(Eq, Show)
+pub struct Failure { pub why: str }
+
+/// The entry point of a service that does not yet build a `Context`.
+pub fn serve(_gate: Gate, params: str) -> str {
+    let request: Option<vein.protocol.ToolRequest> = try std.json.decode(params)
+    let why = if request is .Some(_) { "this Vein service does not run the tools yet; rebuild it" } else { "the tool request is not readable" }
+    std.json.encode(failed(why))
+}
+
+fn done(move text: str) -> vein.protocol.ToolReply { vein.protocol.ToolReply { text, is_error: false, busy: false } }
+
+fn failed(why: str) -> vein.protocol.ToolReply { vein.protocol.ToolReply { text: why.clone(), is_error: true, busy: false } }
+
+/// When a call must be over, and the mark that cancels it.
+@derive(Eq, Show, Copy)
+struct Until {
+    call: u64
+    deadline: u64
+}
+
+/// How long a call may take, by what it does.
+fn budget(name: str) -> u64 {
+    if name == "run_check" { vein.protocol.TOOL_CALL_MAX_MS * 1000000 } else { 120000000000 }
+}
+
+/// Runs one tool. The result is capped as the tool says.
+fn run_call(host: Host, store: std.sync.Mutex<vein.store.Store>, servers: std.sync.Mutex<vein.lsp.Pool>, ctx: Context, name: str, arguments: str, id: u64) -> vein.protocol.ToolReply needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, vein.grammars.TreeSitter } {
+    let found: Option<Tool> = find_tool(name)
+    let .Some(t) = found else { return failed("there is no tool called $name") }
+    let reply = if name == "run_script" {
+        script(host, store, servers, ctx, t.params, arguments, id)
+    } else {
+        let until = Until { call: id, deadline: std.sys.Clock.now() + budget(name) }
+        direct(host, store, servers, ctx, t.params, name, arguments, t.cap, until)
+    }
+    vein.protocol.ToolReply { text: fit(name, reply.text, t.cap), is_error: reply.is_error, busy: reply.busy }
+}
+
+fn find_tool(name: str) -> Option<Tool> {
+    for t in list() {
+        if t.name == name { return .Some(t.clone()) }
+    }
+    .None
+}
+
+/// Every tool but `run_script`, not yet capped. `wanted` is how many characters the caller can use.
+fn direct(host: Host, store: std.sync.Mutex<vein.store.Store>, servers: std.sync.Mutex<vein.lsp.Pool>, ctx: Context, params: Vec<Param>, name: str, arguments: str, wanted: u64, until: Until) -> vein.protocol.ToolReply needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, vein.grammars.TreeSitter } {
+    try {
+        validate(params, arguments)?
+        let path = checked_paths(ctx.root, params, arguments)?
+        done(handle(host, store, servers, ctx, name, arguments, path, wanted, until)?)
+    } catch {
+        BadInput { why } => failed(why)
+        Failure { why } => failed(why)
+    }
+}
+
+/// The project-relative form of one path input.
+fn relative(root: str, arguments: str, name: str) -> str needs { std.sys.Fs } fails { BadInput } {
+    let given = text_arg(arguments, name)
+    if given.is_empty() { "." } else { project_path(root, given)? }
+}
+
+fn handle(host: Host, store: std.sync.Mutex<vein.store.Store>, servers: std.sync.Mutex<vein.lsp.Pool>, ctx: Context, name: str, arguments: str, path: str, wanted: u64, until: Until) -> str needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, vein.grammars.TreeSitter } fails { Failure, BadInput } {
+    let file = relative(ctx.root, arguments, "file")?
+    let symbol = text_arg(arguments, "name")
+    if name == "search" {
+        let query = Query {
+            pattern: text_arg(arguments, "pattern"),
+            path: path.clone(),
+            regex: flag_arg(arguments, "regex"),
+            ignore_case: flag_arg(arguments, "ignore_case"),
+        }
+        let ranked: Vec<vein.graph.RankedFile> = []
+        if ctx.graph is .Some(g) { ranked = vein.graph.ranked(g, vein.graph.Boost.none(), vein.graph.file_count(g)) }
+        search(host, ctx.root, query, ranked, wanted, until)?
+    } else if name == "list_folder" {
+        list_folder(host.gate, ctx.root, path, until)?
+    } else if name == "status" {
+        let graph = if ctx.graph is .Some(g) { "the graph has ${vein.graph.file_count(g)} files and ${vein.graph.symbol_count(g)} symbols" } else { "the graph is still being built" }
+        "Vein ${vein.protocol.version()} is running. Project: ${ctx.root}; $graph"
+    } else if name == "find_symbol" {
+        find_symbol(ctx, symbol, flag_arg(arguments, "partial"))?
+    } else if name == "callers" {
+        if flag_arg(arguments, "callees") { callees(ctx, symbol, file)? } else { callers(servers, ctx, symbol, file)? }
+    } else if name == "definition" || name == "references" {
+        located(servers, ctx, file, number_arg(arguments, "line"), symbol, name == "references")?
+    } else if name == "map" {
+        map(ctx, relative(ctx.root, arguments, "folder")?, text_arg(arguments, "query"))?
+    } else if name == "outline" {
+        outline(ctx, file)?
+    } else if name == "graph_query" {
+        graph_query(ctx, text_arg(arguments, "query"), file)?
+    } else if name == "duplicates" {
+        duplicates(ctx, relative(ctx.root, arguments, "folder")?)?
+    } else if name == "dead_code" {
+        dead_code(ctx, relative(ctx.root, arguments, "folder")?)?
+    } else if name == "edit_symbol" {
+        edit_symbol(servers, host, ctx, file, symbol, text_arg(arguments, "source"))?
+    } else if name == "edit_pattern" {
+        let paths: Vec<str> = if path == "." { [] } else { [path.clone()] }
+        edit_pattern(host, ctx, vein.edit.Pattern { pattern: text_arg(arguments, "pattern"), rewrite: text_arg(arguments, "rewrite"), language: text_arg(arguments, "language"), paths })?
+    } else if name == "rename" || name == "move_symbol" || name == "extract" || name == "safe_delete" || name == "organize_imports" {
+        let line = number_arg(arguments, "line")
+        let asked = Refactor {
+            kind: if name == "move_symbol" { "move" } else if name == "safe_delete" { "delete" } else if name == "organize_imports" { "imports" } else { name.clone() },
+            file: file.clone(),
+            name: symbol.clone(),
+            line: if name == "extract" { number_arg(arguments, "first_line") } else { line },
+            last_line: number_arg(arguments, "last_line"),
+            other: if name == "rename" { text_arg(arguments, "new_name") } else { relative(ctx.root, arguments, "to")? },
+        }
+        refactor(servers, host, ctx, asked)?
+    } else if name == "undo" {
+        undo(host, ctx, number_arg(arguments, "steps"))?
+    } else if name == "detect_checks" {
+        detect_checks(ctx)
+    } else if name == "run_check" {
+        run_check(host, ctx, text_arg(arguments, "kind"))?
+    } else if name == "remember" || name == "recall" || name == "list_notes" || name == "forget" {
+        let files: Vec<str> = []
+        for f in list_arg(arguments, "files") { files.push(project_path(ctx.root, f)?) }
+        let asked = NoteAsk {
+            kind: name.clone(),
+            text: if name == "recall" { text_arg(arguments, "query") } else { text_arg(arguments, "text") },
+            note_kind: text_arg(arguments, "kind"),
+            files,
+            pinned: flag_arg(arguments, "pinned"),
+            id: text_arg(arguments, "id"),
+        }
+        notes(host, store, ctx, asked)?
+    } else {
+        goal(host, store, ctx, name, arguments, until)?
+    }
+}
+
+/// The project path a call named in `path`; `.` when it named none. Every path input must lead to a
+/// place inside the project, and all but a destination must exist.
+fn checked_paths(root: str, params: Vec<Param>, arguments: str) -> str needs { std.sys.Fs } fails { BadInput } {
+    let path = "."
+    for p in params {
+        if p.name != "file" && p.name != "path" && p.name != "folder" && p.name != "to" { continue }
+        let given = text_arg(arguments, p.name)
+        if given.is_empty() { continue }
+        let real = project_path(root, given)?
+        if p.name != "to" && !(std.sys.Fs.exists(std.path.join(root, real)) ?? false) { fail BadInput { why: "there is no $given in the project" } }
+        if p.name == "path" { path = real }
+    }
+    path
+}
+
+fn script(host: Host, store: std.sync.Mutex<vein.store.Store>, servers: std.sync.Mutex<vein.lsp.Pool>, ctx: Context, params: Vec<Param>, arguments: str, id: u64) -> vein.protocol.ToolReply needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, vein.grammars.TreeSitter } {
+    let checked: Option<BadInput> = (try validate(params, arguments)).err()
+    if checked is .Some(bad) { return failed(bad.why) }
+    let names: Vec<str> = []
+    for t in list() {
+        if t.name != "run_script" { names.push(t.name.clone()) }
+    }
+    let cmd = std.sys.command(host.gate.program)
+    std.sys.arg(mut cmd, "script")
+    // The child gets nothing of the service's environment.
+    cmd.env = .Some([])
+    // Its own group, so that killing it kills everything it started.
+    let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }
+    let child = try { std.sys.spawn_io(cmd, options)? } catch {
+        std.sys.IoError { .. } => return failed("the script process could not be started")
+    }
+    let until = Until { call: id, deadline: std.sys.Clock.now() + SCRIPT_DEADLINE_NS }
+    let start = std.json.encode(vein.script.ChildStart { names, source: text_arg(arguments, "script") })
+    let reply = if put(mut child, start) { drive(host, store, servers, ctx, mut child, until) } else { stopped_unexpectedly() }
+    std.sys.IoChild.abort(move child)
+    reply
+}
+
+fn stopped_unexpectedly() -> vein.protocol.ToolReply { failed("the script engine stopped unexpectedly") }
+
+fn put(mut child: std.sys.IoChild, move line: str) -> bool {
+    line.push("\n")
+    let bytes = std.bytes.of_str(line)
+    (try child.write_all(bytes.view_of())).is_ok()
+}
+
+fn timed_out(printed: str) -> vein.protocol.ToolReply {
+    failed("${printed}the script was stopped: it ran longer than ${vein.script.TIME_LIMIT_MS / 1000} seconds")
+}
+
+/// How long one of a script's tool calls may take: a normal call's time, or what the script has left.
+fn within(script: Until, now: u64) -> Until {
+    Until { call: script.call, deadline: std.num.min(script.deadline, now + CALL_TIMEOUT_NS) }
+}
+
+/// Answers the child's tool calls until it finishes, or until it has to be killed.
+fn drive(host: Host, store: std.sync.Mutex<vein.store.Store>, servers: std.sync.Mutex<vein.lsp.Pool>, ctx: Context, mut child: std.sys.IoChild, until: Until) -> vein.protocol.ToolReply needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, vein.grammars.TreeSitter } {
+    let held = std.bytes.Bytes.new()
+    let scanned: u64 = 0
+    // Time spent waiting on the child, which is the time the script itself has run.
+    let ran_ns: u64 = 0
+    let calls: u64 = 0
+    loop {
+        if halted(host.gate, until.call) { break failed("the script was cancelled") }
+        if std.sys.Clock.now() > until.deadline { break failed("the script was stopped: it ran for more than 2 minutes") }
+        while scanned < held.len() && held.view_of()[scanned] != '\n' { scanned += 1 }
+        if scanned == held.len() {
+            if ran_ns > vein.script.TIME_LIMIT_MS * 1000000 + KILL_GRACE_NS { break timed_out("") }
+            let before = std.sys.Clock.now()
+            let read: Result<u64, std.sys.IoError> = try child.read_stdout_within(mut held, CANCEL_POLL_NS)
+            ran_ns += std.sys.Clock.now() - before
+            match read {
+                .Ok(n) => { if n == 0 { break stopped_unexpectedly() } }
+                .Err(e) => { if !(e.kind is .TimedOut) { break stopped_unexpectedly() } }
+            }
+            continue
+        }
+        let line = std.text.from_utf8_lossy(held.view_of()[0..scanned])
+        held.clear()
+        scanned = 0
+        let parsed: Option<vein.script.ChildMessage> = try std.json.decode(line)
+        let .Some(m) = parsed else { break stopped_unexpectedly() }
+        if m.kind == "done" { break done(if m.text.is_empty() { "the script printed nothing" } else { m.text.clone() }) }
+        if m.kind == "failed" { break failed(m.text) }
+        if m.kind == "timeout" { break timed_out(m.text) }
+        calls += 1
+        if m.kind == "calls" || calls > vein.script.MAX_CALLS {
+            let printed = if m.kind == "calls" { m.text.clone() } else { "" }
+            break failed("${printed}the script was stopped: it made more than ${vein.script.MAX_CALLS} tool calls")
+        }
+        // The same checks as any other call, in no more time than the script has left.
+        let found: Option<Tool> = find_tool(m.name)
+        let answer = if found is .Some(t) {
+            if t.name == "run_script" {
+                failed("there is no tool called run_script")
+            } else {
+                direct(host, store, servers, ctx, t.params, m.name, m.text, NO_LIMIT, within(until, std.sys.Clock.now()))
+            }
+        } else {
+            failed("there is no tool called ${m.name}")
+        }
+        if !put(mut child, std.json.encode(vein.script.ChildAnswer { text: answer.text.clone(), failed: answer.is_error })) { break stopped_unexpectedly() }
+    }
+}
+
+/// Cuts a result the way its tool keeps it.
+fn fit(name: str, text: str, limit: u64) -> str {
+    if name != "run_check" { return cap(text, limit) }
+    let ends = vein.output.limit_for(.Shell)
+    let cut: Option<vein.output.Cut> = vein.output.cut(text, ends, .None)
+    let .Some(c) = cut else { return text.clone() }
+    "${c.head}\n[vein: ${c.removed} characters left out from the middle; run a narrower check to see them]\n${c.tail}"
+}
+
+/// Cuts `text` to at most `limit` characters and says how much went.
+pub fn cap(text: str, limit: u64) -> str {
+    let note_room: u64 = 120
+    let chars: u64 = 0
+    let cut: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b >= 128 && b < 192 { continue }
+        if chars == limit - note_room { cut = i }
+        chars += 1
+    }
+    if chars <= limit { return text.clone() }
+    "${text[0..cut]}\n[vein: ${chars - (limit - note_room)} characters removed from the end; narrow the call to see them]"
+}

@@ -1,0 +1,169 @@
+namespace vein.history.sessions
+
+/// The files read and the patterns searched by a shell command line (POSIX or PowerShell).
+/// It only has to be right often enough for lessons that need several sessions to count.
+pub fn shell_steps(cwd: str, command: str) -> Vec<Step> {
+    let steps: Vec<Step> = []
+    let here = cwd.clone()
+    for part in split_command(command) {
+        // A heredoc's body follows; none of it is a command.
+        let heredoc = opens_heredoc(part)
+        part_steps(mut here, without_redirects(part), mut steps)
+        if heredoc { break }
+    }
+    steps
+}
+
+/// A word after quote removal; `redirect` when it holds a `<` or `>` outside quotes.
+struct Word {
+    text: str
+    redirect: bool
+}
+
+/// The simple commands of a line, each as its words, without redirections.
+pub fn commands(command: str) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    for part in split_command(command) { out.push(without_redirects(part)) }
+    out
+}
+
+fn opens_heredoc(part: Vec<Word>) -> bool {
+    for word in part {
+        if word.redirect && word.text.starts_with("<<") { return true }
+    }
+    false
+}
+
+/// The words without redirections and their targets.
+fn without_redirects(part: Vec<Word>) -> Vec<str> {
+    let out: Vec<str> = []
+    let skip = false
+    for word in part {
+        if skip {
+            skip = false
+        } else if word.redirect {
+            skip = word.text.ends_with(">") || word.text == "<"
+        } else {
+            out.push(word.text.clone())
+        }
+    }
+    out
+}
+
+/// Whether the `\` or backtick at `i` escapes the next character; `path` says the word so far
+/// reads like a Windows path, where a `\` before the closing quote is a separator.
+fn escapes(command: str, i: u64, quote: u8, path: bool) -> bool {
+    if quote == '\'' || i + 1 >= command.len() { return false }
+    let next = command.byte(i + 1)
+    let mark = next == '"' || next == '\''
+    if command.byte(i) == '`' { return mark || next == '`' || next == '>' }
+    if quote == 0 { return mark || next == '>' || next == '<' || next == '|' || next == ';' }
+    if next != quote || i + 2 >= command.len() { return false }
+    let after = command.byte(i + 2)
+    !path || (after != ' ' && after != ';' && after != '|' && after != ')')
+}
+
+fn like_path(word: [u8]) -> bool {
+    for b in word {
+        if b == '\\' { return true }
+    }
+    !word.is_empty() && word[word.len() - 1] == ':'
+}
+
+/// Words of each simple command, split at `;`, `&`, `|` and newlines outside quotes.
+fn split_command(command: str) -> Vec<Vec<Word>> {
+    let parts: Vec<Vec<Word>> = []
+    let part: Vec<Word> = []
+    let word = std.bytes.Bytes.new()
+    let redirect = false
+    let quote: u8 = 0
+    let i: u64 = 0
+    while i <= command.len() {
+        let c: u8 = if i < command.len() { command.byte(i) } else { ';' }
+        if (c == '\\' || c == '`') && escapes(command, i, quote, like_path(word.view_of())) {
+            word.push_byte(command.byte(i + 1))
+            i += 2
+            continue
+        }
+        i += 1
+        if quote != 0 && i <= command.len() {
+            if c == quote { quote = 0 } else { word.push_byte(c) }
+            continue
+        }
+        if c == '\'' || c == '"' {
+            quote = c
+            continue
+        }
+        // `2>&1` is one redirection.
+        let joins = c == '&' && !word.is_empty() && word.view_of()[word.len() - 1] == '>'
+        let ends_part = !joins && (c == ';' || c == '&' || c == '|' || c == '\n' || c == '\r')
+        if ends_part || c == ' ' || c == '\t' {
+            if !word.is_empty() {
+                part.push(Word { text: word.to_str() ?? "", redirect })
+                word.clear()
+                redirect = false
+            }
+            if ends_part && !part.is_empty() {
+                parts.push(std.mem.replace(mut part, []))
+            }
+            continue
+        }
+        if c == '>' || c == '<' { redirect = true }
+        word.push_byte(c)
+    }
+    parts
+}
+
+fn program_name(word: str) -> str {
+    let last = std.text.ascii_lower_str(file_name(word))
+    if last.ends_with(".exe") { last[0..last.len() - 4].clone() } else { last }
+}
+
+fn looks_like_file(word: str) -> bool {
+    if word.starts_with("-") || word.contains("*") || word.contains("$") { return false }
+    let name = program_name(word)
+    name.contains(".") && !name.ends_with(".")
+}
+
+/// Adds what one simple command reads or searches; `cd` moves `cwd` for the ones after it.
+fn part_steps(mut cwd: str, part: Vec<str>, mut steps: Vec<Step>) {
+    if part.is_empty() { return }
+    let program = program_name(part[0])
+    if program == "cd" || program == "set-location" || program == "pushd" {
+        if part.len() > 1 { cwd = full_path(cwd, part[part.len() - 1]) }
+        return
+    }
+    let first: u64 = 1
+    if program == "git" {
+        if part.len() < 2 || part[1] != "grep" { return }
+        first = 2
+    }
+    let reader = program == "cat" || program == "head" || program == "tail" || program == "bat" || program == "nl" || program == "type" || program == "get-content" || program == "gc" || program == "sed"
+    let searcher = program == "rg" || program == "grep" || program == "git" || program == "select-string" || program == "sls"
+    if reader {
+        if program == "sed" && part.contains("-i") { return }
+        for i in first..part.len() {
+            if looks_like_file(part[i]) { steps.push(Step { kind: .Read, value: full_path(cwd, part[i]) }) }
+        }
+    } else if searcher {
+        let i = first
+        while i < part.len() {
+            let w = part[i]
+            let long = std.text.ascii_lower_str(w)
+            // Listing files searches for nothing.
+            if long == "--files" { return }
+            if (w == "-e" || long == "-pattern") && i + 1 < part.len() {
+                steps.push(Step { kind: .Search, value: part[i + 1].clone() })
+                return
+            }
+            if w.starts_with("-") {
+                // Short flags differ by case: `-A 3` takes a value, `-a` does not.
+                let takes_value = w == "-g" || w == "-t" || w == "-A" || w == "-B" || w == "-C" || w == "-m" || long == "-path" || long == "--glob" || long == "--type"
+                i += if takes_value { 2 } else { 1 }
+                continue
+            }
+            steps.push(Step { kind: .Search, value: w.clone() })
+            return
+        }
+    }
+}

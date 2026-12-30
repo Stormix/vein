@@ -1,0 +1,13 @@
+namespace vein.service
+
+extern service Window {
+    fn hidden_console() -> i32 = "vein_hidden_console";
+    fn die_together() -> i32 = "vein_die_together";
+}
+
+/// `vein-service.exe` is a windowless program; this gives its child processes a console to share.
+fn no_windows() needs { std.sys.Stdio, Window } {
+    if Window.hidden_console() != 0 {
+        std.sys.Stdio.eprintln("vein-service: this Windows cannot make a console without a window")
+    }
+}

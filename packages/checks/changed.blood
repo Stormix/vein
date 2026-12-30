@@ -1,0 +1,186 @@
+namespace vein.checks
+
+/// Changed files that one command in one folder can test.
+struct Group {
+    family: str
+    dir: str
+    files: Vec<str>
+}
+
+fn extension(path: str) -> str {
+    let name = leaf(path)
+    let parts = name.split(".")
+    if parts.len() < 2 { "" } else { parts[parts.len() - 1].clone() }
+}
+
+fn stem(path: str) -> str {
+    let name = leaf(path)
+    let ext = extension(path)
+    if ext.is_empty() { name } else { name[0..name.len() - ext.len() - 1].clone() }
+}
+
+/// The language family of a file and the manifest that marks its project.
+fn family_of(path: str) -> Option<(str, str)> {
+    let ext = extension(path)
+    let scripts: Vec<str> = ["ts", "tsx", "js", "jsx", "mjs", "cjs", "mts", "cts"]
+    if scripts.contains(ext) { .Some(("node", "package.json")) }
+    else if ext == "rs" { .Some(("rust", "Cargo.toml")) }
+    else if ext == "go" { .Some(("go", "go.mod")) }
+    else if ext == "py" { .Some(("python", "")) }
+    else if ext == "blood" { .Some(("blood", "workspace.blood")) }
+    else { .None }
+}
+
+/// `file` relative to `root`, with forward slashes.
+fn relative(root: str, file: str) -> str {
+    let f = slashed(file)
+    let base = "${slashed(root)}/"
+    if f.len() > base.len() && f.starts_with(base) { f[base.len()..f.len()].clone() } else { f }
+}
+
+fn inside(dir: str, file: str) -> str {
+    if dir.is_empty() { file.clone() } else { file[dir.len() + 1..file.len()].clone() }
+}
+
+fn groups(root: str, changed: Vec<str>) -> Vec<Group> needs { std.sys.Fs } {
+    let out: Vec<Group> = []
+    for path in changed {
+        let file = relative(root, path)
+        let .Some(found) = family_of(file) else { continue }
+        let folder = parent_of(file)
+        let dir: Option<str> = if found.0 == "python" {
+            .Some(up_to(root, folder, "pyproject.toml") ?? "")
+        } else {
+            up_to(root, folder, found.1)
+        }
+        let .Some(dir) = dir else { continue }
+        let at = out.find_index { g => g.family == found.0 && g.dir == dir }
+        match at {
+            .Some(i) => out[i].files.push(file.clone()),
+            .None => out.push(Group { family: found.0.clone(), dir: dir.clone(), files: [file.clone()] }),
+        }
+    }
+    out
+}
+
+fn is_test_name(family: str, path: str) -> bool {
+    let name = stem(path)
+    if family == "python" { name.starts_with("test_") || name.ends_with("_test") }
+    else { name.ends_with(".test") || name.ends_with(".spec") || path.contains("__tests__/") }
+}
+
+/// The test files that go with `file` by name.
+fn tests_of(root: str, group: Group, file: str) -> Vec<str> needs { std.sys.Fs } {
+    let family = group.family.clone()
+    let dir = group.dir.clone()
+    if is_test_name(family, file) { return if has(root, "", file) { [file.clone()] } else { [] } }
+    let folder = parent_of(file)
+    let name = stem(file)
+    let ext = extension(file)
+    let candidates: Vec<str> = if family == "python" {
+        [
+            join(folder, "test_$name.py"),
+            join(folder, "${name}_test.py"),
+            join(folder, "tests/test_$name.py"),
+            join(dir, "tests/test_$name.py"),
+        ]
+    } else {
+        [
+            join(folder, "$name.test.$ext"),
+            join(folder, "$name.spec.$ext"),
+            join(folder, "__tests__/$name.test.$ext"),
+        ]
+    }
+    let out: Vec<str> = []
+    for c in candidates {
+        if has(root, "", c) && !out.contains(c) { out.push(c.clone()) }
+    }
+    out
+}
+
+fn matching_tests(root: str, group: Group) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for file in group.files {
+        for found in tests_of(root, group, file) {
+            let local = inside(group.dir, found)
+            if !out.contains(local) { out.push(local) }
+        }
+    }
+    out
+}
+
+fn with(move command: Vec<str>, more: Vec<str>) -> Vec<str> {
+    for m in more {
+        command.push(m.clone())
+    }
+    command
+}
+
+fn node_tests(root: str, group: Group) -> Option<Vec<str>> needs { std.sys.Fs } {
+    let node = node_project(root, group.dir)
+    let runner = script(node, "test")
+    let here: Vec<str> = []
+    for f in group.files {
+        if has(root, "", f) { here.push(inside(group.dir, f)) }
+    }
+    if node.packages.contains("vitest") || runner.contains("vitest") {
+        return if here.is_empty() { .None } else { .Some(with(exec(node.manager, ["vitest", "related", "--run"]), here)) }
+    }
+    if node.packages.contains("jest") || runner.contains("jest") {
+        return if here.is_empty() { .None } else { .Some(with(exec(node.manager, ["jest", "--passWithNoTests", "--findRelatedTests"]), here)) }
+    }
+    let files = matching_tests(root, group)
+    if files.is_empty() { return .None }
+    if runner.contains("bun test") || (runner.is_empty() && node.manager == "bun") { return .Some(with(["bun", "test"], files)) }
+    if runner.is_empty() { return .None }
+    let command: Vec<str> = if node.manager == "npm" { ["npm", "run", "test", "--"] } else { [node.manager.clone(), "run", "test"] }
+    .Some(with(move command, files))
+}
+
+fn cargo_package(manifest: str) -> Option<str> {
+    let in_package = false
+    for line in manifest.lines() {
+        let text = line.trim().clone()
+        if text.starts_with("[") {
+            in_package = text == "[package]"
+        } else if in_package && text.starts_with("name") {
+            let parts = text.split("\"")
+            if parts.len() > 1 { return .Some(parts[1].clone()) }
+        }
+    }
+    .None
+}
+
+/// Commands that run only the tests for the `changed` files. Files no test can be matched to are
+/// left out.
+pub fn tests_for(root: str, changed: Vec<str>) -> Vec<Check> needs { std.sys.Fs } {
+    let top = slashed(root)
+    let out: Vec<Check> = []
+    for group in groups(top, changed) {
+        if group.family == "node" {
+            if node_tests(top, group) is .Some(command) { out.push(check_of(.Test, command.clone(), group.dir)) }
+        } else if group.family == "rust" {
+            if cargo_package(read(top, group.dir, "Cargo.toml")) is .Some(name) {
+                out.push(check_of(.Test, ["cargo", "test", "-p", name.clone()], group.dir))
+            }
+        } else if group.family == "go" {
+            let packages: Vec<str> = []
+            for f in group.files {
+                let folder = parent_of(inside(group.dir, f))
+                let package = if folder.is_empty() { "." } else { "./$folder" }
+                if !packages.contains(package) { packages.push(package) }
+            }
+            out.push(check_of(.Test, with(["go", "test"], packages), group.dir))
+        } else if group.family == "python" {
+            let files = matching_tests(top, group)
+            if !files.is_empty() { out.push(check_of(.Test, with(python_runner(top, group.dir), files), group.dir)) }
+        } else {
+            let files: Vec<str> = []
+            for f in group.files {
+                files.push(inside(group.dir, f))
+            }
+            out.push(check_of(.Test, with(["blood", "test"], files), group.dir))
+        }
+    }
+    out
+}

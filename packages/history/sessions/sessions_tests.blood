@@ -1,0 +1,23 @@
+namespace vein.history.sessions
+
+const CLAUDE_HOME: str = "tests/fixtures/sessions/claude"
+const CODEX_HOME: str = "tests/fixtures/sessions/codex"
+const LATER_MS: u64 = 4102444800000
+
+test "the fixtures hold nothing from outside the invented project" {
+    provide { std.sys.Host } {
+        let files = finished(.Some(CLAUDE_HOME), .Some(CODEX_HOME), LATER_MS)
+        assert files.len() == 3
+        for f in files {
+            let text = std.sys.Fs.read_text(f.path)?
+            assert !text.contains("Users") && !text.contains("/home/") && !text.contains("@")
+            assert text.split(":\\").len() == text.split("C:\\\\fixture").len()
+            let run: u64 = 0
+            for i in 0..text.len() {
+                let c = text.byte(i)
+                run = if std.text.is_ascii_alnum(c) { run + 1 } else { 0 }
+                assert run < 24
+            }
+        }
+    }
+}

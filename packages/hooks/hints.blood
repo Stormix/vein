@@ -1,0 +1,84 @@
+namespace vein.hooks
+
+pub const HINT_PARTNERS: u64 = 2
+pub const HINT_IMPORTERS: u64 = 2
+pub const HINT_LIMIT: u64 = 14
+pub const GATE_SCORE: f64 = 1.0
+pub const GATE_WEIGHTED: f64 = 1.5
+pub const GATE_COUNT: u64 = 4
+pub const STRICT_SCORE: f64 = 2.5
+pub const STRICT_AFTER: u64 = 30
+pub const STRICT_BELOW_PERCENT: u64 = 15
+
+/// How often an agent went on to open a file Vein pointed at, across sessions.
+@derive(std.Json, Eq, Show, Copy)
+pub struct Follow {
+    pub shown: u64
+    pub followed: u64
+}
+
+pub fn Follow.none() -> Follow { Follow { shown: 0, followed: 0 } }
+
+/// An agent that ignores hints only gets the strong ones.
+pub fn score_gate(follow: Follow) -> f64 {
+    if follow.shown >= STRICT_AFTER && follow.followed * 100 < follow.shown * STRICT_BELOW_PERCENT { STRICT_SCORE } else { GATE_SCORE }
+}
+
+fn passes(p: Partner, follow: Follow) -> bool {
+    p.score >= score_gate(follow) && (p.weighted >= GATE_WEIGHTED || p.count >= GATE_COUNT)
+}
+
+/// Counts a hinted file the agent has now opened or edited.
+pub fn note_opened(path: str, mut session: Session, mut follow: Follow) {
+    if !session.opened.contains(path) { remember(mut session.opened, path, OPENED_MAX) }
+    if !session.pending.contains(path) { return }
+    let left: Vec<str> = []
+    for p in session.pending {
+        if p != path { left.push(p.clone()) }
+    }
+    session.pending = left
+    follow.followed += 1
+}
+
+/// Takes a place for a hint about `other` while working on `file`: each pair once, 14 in all.
+fn claim(file: str, other: str, mut session: Session, mut follow: Follow) -> bool {
+    let pair = if file < other { "$file|$other" } else { "$other|$file" }
+    if session.hints >= HINT_LIMIT || other == file || session.hinted.contains(pair) { return false }
+    session.hinted.push(pair)
+    session.hints += 1
+    session.pending.push(other.clone())
+    follow.shown += 1
+    true
+}
+
+pub fn hints(file: str, after_edit: bool, facts: Facts, mut session: Session, mut follow: Follow) -> Option<str> {
+    let lines: Vec<str> = []
+    let partners: u64 = 0
+    for p in facts.partners {
+        if partners == HINT_PARTNERS { break }
+        if !passes(p, follow) || session.opened.contains(p.file) { continue }
+        if !claim(file, p.file, mut session, mut follow) { continue }
+        lines.push(if after_edit { "${p.file} usually changes with this file and is not open yet" } else { "${p.file} usually changes with this file" })
+        partners += 1
+    }
+    if !after_edit {
+        let importers: u64 = 0
+        for path in facts.importers {
+            if importers == HINT_IMPORTERS { break }
+            if session.opened.contains(path) || !claim(file, path, mut session, mut follow) { continue }
+            lines.push("$path imports this file")
+            importers += 1
+        }
+    }
+    let lesson = if after_edit { facts.edit_note } else { facts.trail }
+    if lesson is .Some(text) {
+        let key = "$file|lesson:$text"
+        if session.hints < HINT_LIMIT && !session.hinted.contains(key) {
+            session.hinted.push(key)
+            session.hints += 1
+            lines.push(text.clone())
+        }
+    }
+    if lines.is_empty() { return .None }
+    .Some("[vein] ${std.text.join(lines, "\n[vein] ")}")
+}

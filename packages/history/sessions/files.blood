@@ -1,0 +1,104 @@
+namespace vein.history.sessions
+
+/// A session is finished when its file has not changed for this long.
+pub const QUIET_MS: u64 = 1800000
+
+/// The most bytes read of one transcript. A longer one gives its first lines, which name the
+/// session, and its newest work.
+pub const MAX_READ_BYTES: u64 = 33554432
+const HEAD_BYTES: u64 = 1048576
+
+@derive(Eq, Show)
+pub struct SessionFile {
+    pub path: str
+    pub agent: vein.protocol.Agent
+    pub size: u64
+    pub modified_ms: u64
+}
+
+/// The finished transcripts of both agents, newest first. A missing folder counts as empty.
+/// `claude_home` holds `projects/`, `codex_home` holds `sessions/`. Nothing is ever written there.
+pub fn finished(claude_home: Option<str>, codex_home: Option<str>, now_ms: u64) -> Vec<SessionFile> needs { std.sys.Fs } {
+    let found: Vec<SessionFile> = []
+    if claude_home is .Some(home) {
+        let projects = std.path.join(home, "projects")
+        // Only the top level of each project: deeper folders hold subagent transcripts.
+        for project in entries(projects) {
+            if project.kind == .Dir { collect(std.path.join(projects, project.name), .Claude, 0, now_ms, mut found) }
+        }
+    }
+    if codex_home is .Some(home) {
+        collect(std.path.join(home, "sessions"), .Codex, 3, now_ms, mut found)
+    }
+    found.sort_by { x, y => y.modified_ms.cmp(x.modified_ms) }
+    found
+}
+
+fn entries(dir: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } {
+    try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => [] }
+}
+
+fn collect(dir: str, agent: vein.protocol.Agent, depth: u64, now_ms: u64, mut found: Vec<SessionFile>) needs { std.sys.Fs } {
+    for entry in entries(dir) {
+        let path = std.path.join(dir, entry.name)
+        if entry.kind == .Dir {
+            if depth > 0 { collect(path, agent, depth - 1, now_ms, mut found) }
+            continue
+        }
+        if entry.kind != .File || !entry.name.ends_with(".jsonl") { continue }
+        let stat: Option<std.sys.Stat> = try std.sys.Fs.lstat(path)
+        let .Some(st) = stat else { continue }
+        let modified_ms = if st.modified.ns > 0 { (st.modified.ns / 1000000).to_u64() } else { 0 }
+        if modified_ms + QUIET_MS > now_ms { continue }
+        found.push(SessionFile { path, agent, size: st.len, modified_ms })
+    }
+}
+
+/// The lines of `bytes` that are UTF-8, appended to `out`.
+fn add_lines(bytes: [u8], mut out: str) {
+    let start: u64 = 0
+    for i in 0..=bytes.len() {
+        if i < bytes.len() && bytes[i] != '\n' { continue }
+        let line: Option<str> = try std.text.from_utf8_slice(bytes[start..i])
+        if line is .Some(l) {
+            out.push(l)
+            out.push("\n")
+        }
+        start = i + 1
+    }
+}
+
+/// The text of a transcript, at most `limit` bytes of it.
+fn text_within(path: str, limit: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let size = std.sys.Fs.lstat(path)?.len
+    let out = ""
+    if size <= limit {
+        add_lines(std.sys.Fs.read(path)?.view_of(), mut out)
+        return out
+    }
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let head = std.num.min(HEAD_BYTES, limit / 4)
+    add_lines(std.sys.Fs.read_exact_at(fd, 0, head)?.view_of(), mut out)
+    let rest = limit - head
+    // The cut lines at the seam do not parse and are skipped.
+    add_lines(std.sys.Fs.read_exact_at(fd, size - rest, rest)?.view_of(), mut out)
+    out
+}
+
+/// `.None` when the file records no working folder or session.
+pub fn read(file: SessionFile) -> Option<Session> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = text_within(file.path, MAX_READ_BYTES)?
+    let session = match file.agent {
+        .Claude => parse_claude(std.text.replace(file_name(file.path), ".jsonl", ""), text),
+        .Codex => parse_codex(text),
+    }
+    if session.cwd.is_empty() || session.id.is_empty() { return .None }
+    .Some(session)
+}
+
+fn file_name(path: str) -> str {
+    let p = path.replace("\\", "/")
+    let pieces = p.split("/")
+    if pieces.is_empty() { p } else { pieces[pieces.len() - 1].clone() }
+}

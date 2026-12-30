@@ -1,0 +1,40 @@
+namespace vein.cli
+
+pub fn render_stats(stats: vein.protocol.Stats) -> str {
+    let out = "since ${stats.since}\n"
+    let total: u64 = 0
+    for i in 0..stats.trimmed.len() {
+        let .Some(tool) = stats.trimmed.get_view(i) else { continue }
+        let saved = if tool.chars_before > tool.chars_after { tool.chars_before - tool.chars_after } else { 0 }
+        total += saved
+        out.push("  ${tool.tool}: $saved characters trimmed from ${tool.results} results\n")
+    }
+    out.push("characters trimmed: $total\n")
+    out.push("searches answered: ${stats.searches_answered}\n")
+    out.push("hints given: ${stats.hints_given}, followed: ${stats.hints_followed}\n")
+    out.push("notes recalled: ${stats.notes_recalled}\n")
+    out
+}
+
+pub fn stats() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let dir = vein.protocol.data_dir()
+    try {
+        let result = call(dir, vein.protocol.METHOD_STATS, "{}", HOOK_BUDGET_NS)?
+        let counted: vein.protocol.Stats = std.json.decode(result)?
+        print(render_stats(counted))
+        0
+    } catch {
+        std.json.Bad { .. } => {
+            std.sys.Stdio.eprintln("vein: the service's statistics could not be read")
+            1
+        },
+        NoAnswer.Refused { .. } | NoAnswer.Garbled => {
+            std.sys.Stdio.eprintln("vein: this service does not count anything yet")
+            1
+        },
+        NoAnswer.NotRunning | NoAnswer.Unreachable | NoAnswer.TimedOut => {
+            std.sys.Stdio.eprintln("vein: the service is not running; start it with `vein service start`")
+            1
+        },
+    }
+}

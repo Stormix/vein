@@ -1,0 +1,176 @@
+namespace vein.edit
+
+/// How many edits of one session can be undone.
+pub const MAX_UNDO: u64 = 100
+
+/// Days an edit can be undone.
+pub const UNDO_KEEP_DAYS: u64 = 7
+
+/// Where undo records live: `undo/` in the data folder, one folder per session.
+@derive(Eq, Show)
+pub struct Journal { pub dir: str }
+
+pub fn Journal.new(data_dir: str) -> Journal {
+    Journal { dir: "${vein.lsp.slashed(data_dir)}/undo" }
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Entry {
+    pub label: str
+    pub changes: Vec<Change>
+}
+
+fn session_dir(journal: Journal, session: str) -> str {
+    let name = std.bytes.Bytes.new()
+    for i in 0..session.len() {
+        let b = session.byte(i)
+        let plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-'
+        name.push_byte(if plain { b } else { '_' })
+    }
+    "${journal.dir}/s-${name.to_str() catch { std.Malformed { .. } => "unknown" }}"
+}
+
+/// The numbers of the session's entries, oldest first.
+fn numbers(dir: str) -> Vec<u64> needs { std.sys.Fs } {
+    let out: Vec<u64> = []
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => Vec.new() }
+    for e in entries {
+        if e.name.ends_with(".json") {
+            let n: Option<u64> = try std.num.parse_u64(e.name[0..e.name.len() - 5].clone())
+            if n is .Some(found) { out.push(found) }
+        }
+    }
+    out.sort()
+    out
+}
+
+/// Deletes entries older than `UNDO_KEEP_DAYS`, and the folders that leaves empty. Anything that is
+/// not an entry stays. Says how many went.
+pub fn prune(journal: Journal, now_ms: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(journal.dir)? { return 0 }
+    let removed: u64 = 0
+    for session in std.sys.Fs.list(journal.dir)? {
+        if session.kind != .Dir || !session.name.starts_with("s-") { continue }
+        let dir = "${journal.dir}/${session.name}"
+        let before = removed
+        for n in numbers(dir) {
+            let path = "$dir/$n.json"
+            let written = (std.num.max(std.sys.Fs.stat(path)?.modified.ns, 0) / 1000000).to_u64()
+            if written + UNDO_KEEP_DAYS * 86400000 >= now_ms { continue }
+            std.sys.Fs.remove(path)?
+            removed += 1
+        }
+        if removed > before && std.sys.Fs.list(dir)?.is_empty() { std.sys.Fs.remove(dir)? }
+    }
+    removed
+}
+
+/// Remembers `changes` as one step that `undo` can take back.
+pub fn record(journal: Journal, session: str, label: str, changes: Vec<Change>) needs { std.sys.Fs } fails { Refused } {
+    let _ = stored(journal, session, label, changes)?
+}
+
+/// `record`, answering where the entry went so it can be dropped again.
+fn stored(journal: Journal, session: str, label: str, changes: Vec<Change>) -> str needs { std.sys.Fs } fails { Refused } {
+    if changes.is_empty() { return "" }
+    let dir = session_dir(journal, session)
+    let taken = numbers(dir)
+    let next = if taken.is_empty() { 1 } else { taken[taken.len() - 1] + 1 }
+    let entry = Entry { label: label.clone(), changes: changes.clone() }
+    write_state("$dir/$next.json", .Some(std.json.encode(entry)))?
+    if taken.len() >= MAX_UNDO {
+        for i in 0..=taken.len() - MAX_UNDO {
+            write_state("$dir/${taken[i]}.json", .None)?
+        }
+    }
+    "$dir/$next.json"
+}
+
+/// Records an edit some other tool made, given the file before and after. `.None` means the file
+/// did not exist.
+pub fn record_external(journal: Journal, session: str, file: str, before: Option<str>, after: Option<str>) needs { std.sys.Fs } fails { Refused } {
+    if before == after { return }
+    record(journal, session, "edit of $file", [change_of(file, before, after)])?
+}
+
+/// Takes back the session's latest edit and returns what that did. Refuses, changing nothing, when
+/// a file was changed again since.
+pub fn undo(journal: Journal, session: str) -> Vec<Change> needs { std.sys.Fs } fails { Refused } {
+    let dir = session_dir(journal, session)
+    let taken = numbers(dir)
+    if taken.is_empty() { fail Refused { what: "there is nothing to undo" } }
+    let path = "$dir/${taken[taken.len() - 1]}.json"
+    let .Some(text) = read_file(path)? else { fail Refused { what: "there is nothing to undo" } }
+    let entry: Entry = std.json.decode(text) catch { std.json.Bad { .. } => fail Refused { what: "the undo record is damaged" } }
+    for c in entry.changes {
+        writable(c.file)?
+        if !c.moved_from.is_empty() {
+            let back = !there(c.file) && there(c.moved_from)
+            let moved = there(c.file) && (!there(c.moved_from) || vein.lsp.path_key(c.file) == vein.lsp.path_key(c.moved_from))
+            if !back && !moved { fail Refused { what: "${c.file} or ${c.moved_from} changed after that edit, so it was not undone" } }
+            if moved && c.before != c.after && read_file(c.file)? != .Some(c.after.clone()) {
+                fail Refused { what: "${c.file} changed after that edit, so it was not undone" }
+            }
+            continue
+        }
+        let now = read_file(c.file)?
+        if now != c.new_content() && now != c.old() {
+            fail Refused { what: "${c.file} changed after that edit, so it was not undone" }
+        }
+    }
+    let done: Vec<Change> = []
+    for i in 0..entry.changes.len() {
+        let c = entry.changes[entry.changes.len() - 1 - i].clone()
+        unmake(c)?
+        done.push(if c.moved_from.is_empty() {
+            change_of(c.file, c.new_content(), c.old())
+        } else {
+            Change { file: c.moved_from.clone(), before: c.after.clone(), after: c.before.clone(), created: false, deleted: false, moved_from: c.file.clone() }
+        })
+    }
+    write_state(path, .None)?
+    done
+}
+
+/// Checks that `r` still fits the disk and stays in the project, and turns it into a change.
+fn prepared(root: str, r: vein.lsp.Rewrite) -> Option<Change> needs { std.sys.Fs } fails { Refused } {
+    let file = vein.lsp.confine(root, r.file) catch { vein.lsp.Outside { why } => fail Refused { what: why.clone() } }
+    writable(file)?
+    if r.moved_from is .Some(origin) {
+        let from = vein.lsp.confine(root, origin) catch { vein.lsp.Outside { why } => fail Refused { what: why.clone() } }
+        writable(from)?
+        if !there(from) { fail Refused { what: "$from no longer exists" } }
+        if there(file) && vein.lsp.path_key(file) != vein.lsp.path_key(from) { fail Refused { what: "$file already exists" } }
+        if r.before.is_some() && read_file(from)? != r.before { fail Refused { what: "$from changed while the edit was prepared" } }
+        return .Some(Change { file, before: r.before.clone() ?? "", after: r.after.clone() ?? "", created: false, deleted: false, moved_from: from })
+    }
+    if read_file(file)? != r.before { fail Refused { what: "$file changed while the edit was prepared" } }
+    if r.before == r.after { .None } else { .Some(change_of(file, r.before, r.after)) }
+}
+
+/// Writes what `rewrites` describe in the project at `root` and records it for undo. Every file is
+/// checked first, and a write that fails puts the others back.
+pub fn apply(journal: Journal, session: str, label: str, root: str, rewrites: Vec<vein.lsp.Rewrite>) -> Vec<Change> needs { std.sys.Fs } fails { Refused } {
+    let changes: Vec<Change> = []
+    for r in rewrites {
+        if prepared(root, r)? is .Some(c) { changes.push(c.clone()) }
+    }
+    // Recorded before the first write, so even a killed process can be undone.
+    let entry = stored(journal, session, label, changes)?
+    for i in 0..changes.len() {
+        let done: Result<(), Refused> = try make(changes[i])
+        if done is .Err(why) {
+            let stuck: Vec<str> = []
+            for j in 0..=i {
+                let back: Result<(), Refused> = try unmake(changes[i - j])
+                if back.is_err() { stuck.push(changes[i - j].file.clone()) }
+            }
+            if stuck.is_empty() {
+                write_state(entry, .None)?
+                fail Refused { what: "${why.what}. The files already changed were put back" }
+            }
+            fail Refused { what: "${why.what}. These could not be put back, so use undo: ${std.text.join(stuck, ", ")}" }
+        }
+    }
+    changes
+}

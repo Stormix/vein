@@ -1,0 +1,83 @@
+namespace vein.hooks
+
+/// A symbol the graph knows, with its file as a full path.
+@derive(std.Json, Eq, Show)
+pub struct Found {
+    pub name: str
+    pub kind: str
+    pub file: str
+    pub line: u64
+    /// The last line of the definition, when known.
+    pub end_line: Option<u64>
+}
+
+/// The lines a definition covers.
+@derive(std.Json, Eq, Show)
+pub struct Span {
+    pub name: str
+    pub start: u64
+    pub end: u64
+}
+
+/// A file that history says changes together with the one in hand.
+@derive(std.Json, Eq, Show)
+pub struct Partner {
+    pub file: str
+    pub score: f64
+    /// Commits that changed both, raw and weighted towards recent ones.
+    pub count: u64
+    pub weighted: f64
+}
+
+/// Everything the rules need from the graph, history, memory and language servers. An empty
+/// value means "not known", and the rules then stay out of the way.
+@derive(std.Json, Eq, Show)
+pub struct Facts {
+    /// The graph has the whole project and is up to date, so a search answer is certain.
+    pub index_ready: bool
+    /// Symbols with exactly the searched name, and symbols whose names contain it.
+    pub exact: Vec<Found>
+    pub similar: Vec<Found>
+    /// The whole of the file being read, when a range of it cuts a definition, and its outline.
+    pub file_text: Option<str>
+    pub outline: Vec<Span>
+    /// Lines of the file `outline` is of.
+    pub file_lines: u64
+    /// For the file being read or edited.
+    pub partners: Vec<Partner>
+    pub importers: Vec<str>
+    /// A lesson from past sessions for a read, and a note that past sessions needed a file after an edit.
+    pub trail: Option<str>
+    pub edit_note: Option<str>
+    /// The ranked map and the large folders, and what changed since it was shown.
+    pub map: Vec<vein.context.MapFile>
+    pub folders: Vec<str>
+    pub map_delta: Vec<vein.context.MapFile>
+    /// The running log, for a session that starts after compaction or takes over from the other agent.
+    pub log: Option<str>
+    /// The note that asks for a scout before the first task.
+    pub scout: Option<str>
+    /// For the files and names in the message.
+    pub lookup_files: Vec<vein.context.FileFact>
+    pub lookup_names: Vec<vein.context.NameFact>
+    pub changed: Vec<vein.context.Changed>
+    /// Git just moved many files and has not said which, so `changed` is empty for this message.
+    pub git_busy: bool
+    pub notes: Vec<str>
+    /// The notes above that name files, to see later whether they were acted on.
+    pub shown_notes: Vec<ShownNote>
+}
+
+pub fn Facts.none() -> Facts {
+    Facts {
+        index_ready: false, exact: [], similar: [], file_text: .None, outline: [], file_lines: 0, partners: [], importers: [],
+        trail: .None, edit_note: .None, map: [], folders: [], map_delta: [], log: .None, scout: .None,
+        lookup_files: [], lookup_names: [], changed: [], git_busy: false, notes: [], shown_notes: [],
+    }
+}
+
+/// The name a bare-name search asked for, so the graph can be asked about it first.
+pub fn searched_name(event: vein.protocol.HookEvent) -> Option<str> {
+    let .Some(tool) = event.tool else { return .None }
+    search_name(tool)
+}

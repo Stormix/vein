@@ -1,0 +1,109 @@
+namespace vein.service
+
+// The agent's own edits: what the language servers said before and after, and a record `undo` reads.
+
+/// Edits waiting for their result. Older ones are dropped, so a result that never comes cannot pile up.
+const MAX_PENDING: u64 = 32
+
+/// What was seen before an edit.
+struct Pending {
+    paths: Vec<str>
+    /// `.None` for a file that did not exist.
+    before: Vec<Option<str>>
+    baseline: vein.edit.Baseline
+}
+
+/// The journal both the hooks and the tools write. An MCP client's session is not the hooks'
+/// session, so one project shares one.
+fn undo_session(root: str) -> str { "project-${root_hash(root)}" }
+
+fn changes_files(tool: str) -> bool {
+    tool == "edit_symbol" || tool == "edit_pattern" || tool == "rename" || tool == "move_symbol" || tool == "extract"
+        || tool == "safe_delete" || tool == "organize_imports" || tool == "undo" || tool == "run_script"
+}
+
+fn is_edit(event: vein.protocol.HookEvent) -> bool {
+    let .Some(tool) = event.tool else { return false }
+    tool.kind == .Edit || tool.kind == .Write || tool.kind == .Patch
+}
+
+/// Whether Vein knows a language server for the file. An edit of any other is not worth a word.
+fn is_code(path: str) -> bool { vein.lsp.language_of(path).is_some() }
+
+/// The file to start a language server with: the first code file a call reads.
+fn to_warm(event: vein.protocol.HookEvent, root: str) -> Option<Warm> {
+    if event.kind != .AfterTool { return .None }
+    let .Some(tool) = event.tool else { return .None }
+    if tool.failed || tool.kind != .Read { return .None }
+    let .Some(path) = tool.files.get_cloned(0) else { return .None }
+    let file = vein.history.sessions.full_path(event.cwd, path)
+    if is_code(file) { .Some(Warm { root: root.clone(), file, tries: WARM_TRIES }) } else { .None }
+}
+
+/// Turns of `keep` a server gets to come up, half a minute or more.
+const WARM_TRIES: u64 = 60
+
+/// Has the server open a file the agent just read, so that the check before an edit finds it ready.
+/// Says whether it is.
+fn warm_server(server: Server, brain: Brain, w: Warm) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    let env = try { std.sys.EnvMap.from(server.env)? } catch { std.Malformed { .. } => std.sys.EnvMap.empty() }
+    provide { std.sys.Env.Fixed(move env) } {
+        let checked = brain.servers.try_with { mut pool => vein.edit.check_before(mut pool, w.root, [w.file.clone()]).ready }
+        checked ?? false
+    }
+}
+
+fn content(path: str) -> Option<str> needs { std.sys.Fs } {
+    let read: Option<str> = try std.sys.Fs.read_text(path)
+    read
+}
+
+fn pending_key(event: vein.protocol.HookEvent, paths: Vec<str>) -> str {
+    "${vein.hooks.session_key(event)}|${std.text.join(paths, "|")}"
+}
+
+/// Before an edit: keep the files as they are and the errors they have. After it: record the edit
+/// for `undo` and return what to tell the agent about new errors.
+fn edit_hook(server: Server, brain: Brain, event: vein.protocol.HookEvent, root: str) -> Option<str>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks, std.sys.Stdio } {
+    let .Some(tool) = event.tool else { return .None }
+    let paths: Vec<str> = []
+    for f in tool.files { paths.push(vein.history.sessions.full_path(event.cwd, f)) }
+    if paths.is_empty() { return .None }
+    let key = pending_key(event, paths)
+    let code = paths.filter { p => is_code(p) }
+    // The service's worker threads cannot read the environment; language servers need it.
+    let env = try { std.sys.EnvMap.from(server.env)? } catch { std.Malformed { .. } => std.sys.EnvMap.empty() }
+    provide { std.sys.Env.Fixed(move env) } {
+        if event.kind == .BeforeTool {
+            let before: Vec<Option<str>> = []
+            for p in paths { before.push(content(p)) }
+            let baseline = if code.is_empty() { vein.edit.Baseline { problems: [], ready: false } }
+                else { brain.servers.with { mut pool => vein.edit.check_before(mut pool, root, code) } }
+            let holder: Option<Pending> = .Some(Pending { paths: paths.clone(), before, baseline })
+            brain.pending.with { mut waiting =>
+                if waiting.len() >= MAX_PENDING { waiting.clear() }
+                if std.mem.replace(mut holder, .None) is .Some(p) { waiting.insert(key.clone(), p.clone()) }
+            }
+            .None
+        } else {
+            let found: Option<Pending> = brain.pending.with { mut waiting => waiting.remove(key) }
+            let .Some(pending) = found else { return .None }
+            if tool.failed { return .None }
+            let journal = vein.edit.Journal.new(server.dir)
+            for i in 0..pending.paths.len() {
+                let before: Option<str> = pending.before[i].clone()
+                try { vein.edit.record_external(journal, undo_session(root), pending.paths[i], before, content(pending.paths[i]))? } catch {
+                    vein.edit.Refused { what } => std.sys.Stdio.eprintln("vein-service: the edit cannot be undone later: $what")
+                }
+            }
+            if code.is_empty() { return .None }
+            let report = brain.servers.with { mut pool => vein.edit.check_after(mut pool, root, code, pending.baseline) }
+            match report {
+                .Some(r) => .Some("[vein] ${vein.edit.Report.text(r)}"),
+                .None => if pending.baseline.ready { .None }
+                    else { .Some("[vein] This edit was not checked for new errors: the language server was not ready.") },
+            }
+        }
+    }
+}

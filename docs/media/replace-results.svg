@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 372" fill="#f4f0ee" font-family="'Special Gothic', 'Segoe UI', system-ui, sans-serif" font-size="16">
+  <rect width="760" height="372" fill="#131212"/>
+  <text x="200" y="40" fill="#969090" font-size="14">Tool result</text>
+  <text x="612" y="40" fill="#969090" font-size="14">The model sees</text>
+  <text x="28" y="86" font-size="17" font-weight="500">Claude Code</text>
+  <text x="28" y="106" fill="#969090" font-size="14">built-in and MCP tools</text>
+  <rect x="200" y="73" width="150" height="14" fill="#5a5452"/>
+  <path d="M358 80H412" fill="none" stroke="#df1f3a" stroke-width="2.25"/><path d="M404 75L412 80L404 85" fill="none" stroke="#df1f3a" stroke-width="2"/>
+  <text x="424" y="86" font-weight="500">Vein</text>
+  <text x="424" y="106" fill="#969090" font-size="14">cuts a long one</text>
+  <path d="M530 80H600" fill="none" stroke="#df1f3a" stroke-width="2.25"/><path d="M592 75L600 80L592 85" fill="none" stroke="#df1f3a" stroke-width="2"/>
+  <rect x="612" y="73" width="60" height="14" fill="#df1f3a"/>
+  <text x="28" y="166" font-size="17" font-weight="500">Codex</text>
+  <text x="28" y="186" fill="#969090" font-size="14">direct call</text>
+  <rect x="200" y="153" width="150" height="14" fill="#5a5452"/>
+  <path d="M358 160H412" fill="none" stroke="#df1f3a" stroke-width="2.25"/><path d="M404 155L412 160L404 165" fill="none" stroke="#df1f3a" stroke-width="2"/>
+  <text x="424" y="166" font-weight="500">Vein</text>
+  <text x="424" y="186" fill="#969090" font-size="14">cuts a long one</text>
+  <path d="M530 160H600" fill="none" stroke="#df1f3a" stroke-width="2.25"/><path d="M592 155L600 160L592 165" fill="none" stroke="#df1f3a" stroke-width="2"/>
+  <rect x="612" y="153" width="60" height="14" fill="#df1f3a"/>
+  <text x="28" y="246" font-size="17" font-weight="500">Codex</text>
+  <text x="28" y="266" fill="#969090" font-size="14">code mode</text>
+  <rect x="200" y="233" width="150" height="14" fill="#5a5452"/>
+  <path d="M358 240H412" fill="none" stroke="#5a5452" stroke-width="1.5"/><path d="M404 235L412 240L404 245" fill="none" stroke="#5a5452" stroke-width="2"/>
+  <text x="424" y="246" font-weight="500">The script</text>
+  <text x="424" y="266" fill="#969090" font-size="14">gets all of it</text>
+  <path d="M530 240H600" fill="none" stroke="#5a5452" stroke-width="1.5"/><path d="M592 235L600 240L592 245" fill="none" stroke="#5a5452" stroke-width="2"/>
+  <rect x="612" y="233" width="112" height="14" fill="#5a5452"/>
+  <text x="612" y="266" fill="#969090" font-size="14">what the script</text>
+  <text x="612" y="283" fill="#969090" font-size="14">prints</text>
+  <text x="424" y="326" font-weight="500">Vein</text>
+  <text x="424" y="346" fill="#969090" font-size="14">adds context</text>
+  <path d="M530 320H600" fill="none" stroke="#df1f3a" stroke-width="2.25"/><path d="M592 315L600 320L592 325" fill="none" stroke="#df1f3a" stroke-width="2"/>
+  <rect x="612" y="313" width="34" height="14" fill="#df1f3a"/>
+</svg>

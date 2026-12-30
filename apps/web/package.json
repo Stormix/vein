@@ -1,0 +1,32 @@
+{
+  "name": "@vein/web",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "astro dev",
+    "build": "astro build",
+    "preview": "wrangler dev",
+    "check": "astro check && astro build && wrangler deploy --dry-run",
+    "deploy": "astro build && wrangler deploy"
+  },
+  "dependencies": {
+    "@astrojs/react": "7.1.11",
+    "astro": "7.5.3",
+    "fumadocs-core": "17.0.7",
+    "fumadocs-ui": "17.0.7",
+    "lucide-react": "1.96.0",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  },
+  "devDependencies": {
+    "@astrojs/check": "0.9.12",
+    "@tailwindcss/vite": "4.3.5",
+    "@types/react": "19.3.4",
+    "@types/react-dom": "19.3.0",
+    "tailwindcss": "4.3.5",
+    "typescript": "6.0.3",
+    "wrangler": "4.177.0"
+  },
+  "packageManager": "pnpm@12.23.0"
+}

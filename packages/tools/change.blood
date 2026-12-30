@@ -1,0 +1,195 @@
+namespace vein.tools
+
+// The tools that change files, and the checks.
+
+const EDIT_MS: u64 = 60000
+const CHECK_MS: u64 = 600000
+const MAX_LEFTOVERS: u64 = 10
+
+/// What an edit did, one line per file.
+fn describe(root: str, changes: Vec<vein.edit.Change>) -> str {
+    let out: Vec<str> = []
+    for c in changes {
+        let file = vein.lsp.short_path(root, c.file)
+        if c.deleted {
+            out.push("deleted $file")
+        } else if c.created {
+            out.push("created $file")
+        } else if !c.moved_from.is_empty() {
+            out.push("moved ${vein.lsp.short_path(root, c.moved_from)} to $file")
+        } else {
+            let before = c.before.split("\n")
+            let after = c.after.split("\n")
+            let first: u64 = 0
+            while first < before.len() && first < after.len() && before[first] == after[first] { first += 1 }
+            let shown = if first < after.len() { after[first].trim().clone() } else { "" }
+            out.push("changed $file from line ${first + 1} (${before.len()} lines to ${after.len()}): $shown")
+        }
+    }
+    std.text.join(out, "\n")
+}
+
+fn job(host: Host, ctx: Context) -> vein.edit.Job {
+    vein.edit.Job { root: ctx.root.clone(), session: ctx.session.clone(), journal: vein.edit.Journal.new(host.data_dir), budget_ms: EDIT_MS }
+}
+
+fn edit_symbol(servers: std.sync.Mutex<vein.lsp.Pool>, host: Host, ctx: Context, file: str, name: str, source: str) -> str needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, vein.grammars.TreeSitter } fails { Failure } {
+    let before: Option<vein.edit.Baseline> = .None
+    servers.with { mut pool => before = .Some(vein.edit.check_before_tool(mut pool, ctx.root, [file.clone()])) }
+    let target = vein.edit.Target { root: ctx.root.clone(), file: file.clone(), name: name.clone() }
+    let changes = try {
+        vein.edit.edit_symbol(vein.edit.Journal.new(host.data_dir), ctx.session, target, vein.edit.SymbolAction.Replace { source: source.clone() })?
+    } catch {
+        vein.edit.Refused { what } => fail Failure { why: what }
+    }
+    let out = describe(ctx.root, changes)
+    let found: Option<vein.edit.Report> = .None
+    if before is .Some(baseline) {
+        servers.with { mut pool =>
+            found = vein.edit.check_after(mut pool, ctx.root, [file.clone()], baseline)
+        }
+    }
+    if found is .Some(report) {
+        if report.errors.len() > 1 {
+            if small_model(host) is .Some(endpoint) {
+                let lines: Vec<str> = []
+                for e in report.errors { lines.push("${e.at.file}:${e.at.line} ${e.message}") }
+                let sorted: Vec<vein.lsp.Problem> = []
+                for i in causes_first(endpoint, lines) { sorted.push(report.errors[i].clone()) }
+                report.errors = sorted
+            }
+        }
+        out.push("\n${vein.edit.Report.text(report)}")
+    }
+    out
+}
+
+fn edit_pattern(host: Host, ctx: Context, asked: vein.edit.Pattern) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Failure } {
+    try {
+        let exe = vein.edit.ensure_ast_grep(vein.edit.AstGrep.pinned(host.data_dir))?
+        describe(ctx.root, vein.edit.replace_pattern(job(host, ctx), exe, asked)?)
+    } catch {
+        vein.edit.Refused { what } => fail Failure { why: what }
+    }
+}
+
+/// One refactoring through the language server. `kind` says which.
+struct Refactor {
+    kind: str
+    file: str
+    name: str
+    line: u64
+    last_line: u64
+    other: str
+}
+
+fn refactor(servers: std.sync.Mutex<vein.lsp.Pool>, host: Host, ctx: Context, asked: Refactor) -> str needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { Failure } {
+    let at: Option<vein.lsp.Location> = if asked.kind == "rename" { .Some(place(ctx.root, asked.file, asked.line, asked.name)?) } else { .None }
+    let selection: Option<vein.lsp.Selection> = if asked.kind == "extract" { .Some(selection(ctx.root, asked.file, asked.line, asked.last_line)?) } else { .None }
+    let out = ""
+    let why = ""
+    servers.with { mut pool =>
+        try {
+            let changes: Vec<vein.edit.Change> = if asked.kind == "rename" {
+                if at is .Some(here) { vein.edit.rename(job(host, ctx), mut pool, here.clone(), asked.other)? } else { [] }
+            } else if asked.kind == "move" {
+                vein.edit.move_symbol(job(host, ctx), mut pool, asked.file, asked.name, asked.other)?
+            } else if asked.kind == "extract" {
+                if selection is .Some(part) { vein.edit.extract(job(host, ctx), mut pool, part.clone(), .Function, asked.name)? } else { [] }
+            } else if asked.kind == "delete" {
+                vein.edit.safe_delete(job(host, ctx), mut pool, asked.file, asked.name)?
+            } else {
+                vein.edit.organize_imports(job(host, ctx), mut pool, asked.file)?
+            }
+            out = describe(ctx.root, changes)
+            if asked.kind == "rename" { out.push(still_named(ctx.root, asked)) }
+        } catch {
+            vein.edit.Refused { what } => {
+                if asked.kind == "imports" && what.ends_with("changes nothing") { out = "the imports are already in order" } else { why = what.clone() }
+            }
+        }
+    }
+    if !why.is_empty() { fail Failure { why } }
+    out
+}
+
+/// Where files beside the renamed one still say the old name, such as in text the server does not read.
+fn still_named(root: str, asked: Refactor) -> str needs { std.sys.Fs } {
+    let folder = vein.protocol.folder_of(asked.file)
+    let listing: Vec<str> = []
+    let entries: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(vein.lsp.full_path(root, if folder.is_empty() { "." } else { folder }))
+    for e in entries ?? [] { listing.push(if folder.is_empty() { e.name.clone() } else { "$folder/${e.name}" }) }
+    let found = vein.edit.leftovers(vein.edit.Renamed { root: root.clone(), old: asked.name.clone(), new: asked.other.clone(), file: asked.file.clone() }, listing)
+    if found.is_empty() { return "" }
+    let places: Vec<str> = []
+    for at in found {
+        if places.len() < MAX_LEFTOVERS { places.push("${at.file}:${at.line}") }
+    }
+    let more = if found.len() > places.len() { " and ${found.len() - places.len()} more" } else { "" }
+    "\n${asked.name} is still written at ${std.text.join(places, ", ")}$more"
+}
+
+/// Whole lines, from the first one's indentation to the end of the last.
+fn selection(root: str, file: str, first: u64, last: u64) -> vein.lsp.Selection needs { std.sys.Fs } fails { Failure } {
+    let text = std.sys.Fs.read_text(vein.lsp.full_path(root, file)) ?? ""
+    let lines = text.split("\n")
+    if first == 0 || last < first || last > lines.len() { fail Failure { why: "$file has ${lines.len()} lines" } }
+    let indent: u64 = 0
+    let head = lines[first - 1].clone()
+    while indent < head.len() && (head.byte(indent) == ' ' || head.byte(indent) == '\t') { indent += 1 }
+    let tail = lines[last - 1].clone()
+    let end = if tail.ends_with("\r") { tail.len() } else { tail.len() + 1 }
+    vein.lsp.Selection {
+        file: file.clone(),
+        start: vein.lsp.Location { file: file.clone(), line: first, column: indent + 1 },
+        end: vein.lsp.Location { file: file.clone(), line: last, column: end },
+    }
+}
+
+fn undo(host: Host, ctx: Context, steps: u64) -> str needs { std.sys.Fs } fails { Failure } {
+    let out: Vec<str> = []
+    for _ in 0..std.num.max(steps, 1) {
+        try {
+            out.push(describe(ctx.root, vein.edit.undo(vein.edit.Journal.new(host.data_dir), ctx.session)?))
+        } catch {
+            vein.edit.Refused { what } => {
+                if out.is_empty() { fail Failure { why: what } }
+                out.push("then stopped: $what")
+                break
+            }
+        }
+    }
+    "undone:\n${std.text.join(out, "\n")}"
+}
+
+fn command_line_of(c: vein.checks.Check) -> str {
+    let place = if c.dir.is_empty() { "" } else { " (in ${c.dir})" }
+    "${std.text.join(c.command, " ")}$place"
+}
+
+fn kind_of(kind: vein.checks.CheckKind) -> str {
+    match kind { .Test => "test", .Lint => "lint", .Build => "build" }
+}
+
+fn detect_checks(ctx: Context) -> str needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for c in vein.checks.detect(ctx.root) { out.push("${kind_of(c.kind)}: ${command_line_of(c)}") }
+    if out.is_empty() { "no test, lint or build command was recognised" } else { std.text.join(out, "\n") }
+}
+
+fn run_check(host: Host, ctx: Context, kind: str) -> str needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Failure } {
+    let out: Vec<str> = []
+    for c in vein.checks.detect(ctx.root) {
+        if kind_of(c.kind) != kind { continue }
+        try {
+            let ran = vein.checks.run(ctx.root, c, CHECK_MS)?
+            let how = if ran.timed_out { "timed out" } else if ran.passed { "passed" } else { "failed" }
+            let sorted = if ran.passed { "" } else { sorted_errors(small_model(host), ran.output) }
+            out.push("$$ ${command_line_of(c)}\n$how after ${ran.elapsed_ms / 1000} s\n$sorted${ran.output}")
+        } catch {
+            vein.checks.Failed { what } => out.push("$$ ${command_line_of(c)}\ncould not run: $what")
+        }
+    }
+    if out.is_empty() { fail Failure { why: "no $kind command was recognised for this project" } }
+    std.text.join(out, "\n\n")
+}

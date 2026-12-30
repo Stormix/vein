@@ -1,0 +1,168 @@
+namespace veindev
+
+fn rpc(id: u64, method: str, params: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"$method\",\"params\":$params}\n"
+}
+
+fn tool(id: u64, name: str, arguments: str) -> str {
+    rpc(id, "tools/call", "{\"name\":\"$name\",\"arguments\":$arguments}")
+}
+
+fn script(id: u64, source: str) -> str {
+    tool(id, "run_script", "{\"script\":${std.json.encode(source.clone())}}")
+}
+
+/// The reply to message `id`, or nothing.
+fn reply_to(output: str, id: u64) -> str {
+    for line in output.lines() {
+        if line.starts_with("{\"jsonrpc\":\"2.0\",\"id\":$id,") { return line.clone() }
+    }
+    ""
+}
+
+struct Spoken {
+    output: str
+    ms: u64
+}
+
+/// One `vein mcp` client: sends `first`, waits `pause_ms`, sends `then` and closes its input.
+fn client(env: Vec<str>, first: str, pause_ms: i64, then: str) -> Spoken needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let cmd = std.sys.command("dist/vein.exe")
+    std.sys.arg(mut cmd, "mcp")
+    cmd.env = .Some(env.clone())
+    std.sys.timeout(mut cmd, 120000000000)
+    let started = std.sys.Clock.now()
+    let output = try {
+        let child = std.sys.spawn_io(cmd, pipes())?
+        let sent = try child.write_all(first)
+        if pause_ms > 0 { std.sys.Clock.sleep(std.time.millis(pause_ms)) }
+        let more = try child.write_all(then)
+        child.close_stdin()
+        let finished = std.sys.IoChild.close(move child)?
+        if sent.is_ok() && more.is_ok() { finished.stdout.clone() } else { "" }
+    } catch {
+        std.sys.IoError { .. } => {
+            say("a vein mcp client could not be run")
+            ""
+        }
+    }
+    Spoken { output, ms: (std.sys.Clock.now() - started) / 1000000 }
+}
+
+const STOPPED: str = "the script was stopped: it ran longer than 10 seconds"
+
+/// Drives `vein mcp` as a client would, over real pipes, a real service and real script processes.
+pub fn e2e_mcp() -> bool needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
+    let home = temp_home("e2e-mcp")
+    let env = env_for(home)
+    let failed: u64 = 0
+    say("mcp e2e in $home")
+
+    let down = client(env, "${rpc(1, "initialize", "{}")}${tool(2, "search", "{\"pattern\":\"x\"}")}", 0, "")
+    expect(mut failed, reply_to(down.output, 1).contains("serverInfo"), "mcp answers initialize with no service")
+    expect(mut failed, reply_to(down.output, 2).contains("vein service start"), "with no service a call says how to start it")
+
+    expect(mut failed, vein(["service", "start"], "", env).code == 0, "the service starts")
+    basics(mut failed, env)
+    scripts(mut failed, env)
+    busy(mut failed, env)
+    let off = env.clone()
+    off.push("VEIN=0")
+    let before = hooks_seen(env)
+    let hook = tool(3, "vein_hook", "{\"hook_event_name\":\"SessionStart\",\"session_id\":\"s\",\"cwd\":\".\",\"source\":\"startup\"}")
+    let quiet = client(off, "${rpc(1, "tools/list", "{}")}${tool(2, "status", "{}")}$hook", 0, "")
+    expect(mut failed, reply_to(quiet.output, 1).contains("{\"tools\":[]}") && reply_to(quiet.output, 2).contains("switched off") && reply_to(quiet.output, 3).contains("{}"), "VEIN=0 lists no tools and answers calls as switched off")
+    expect(mut failed, !before.is_empty() && hooks_seen(env) == before, "with VEIN=0 the service is not contacted")
+    expect(mut failed, vein(["service", "stop"], "", env).code == 0, "the service stops")
+
+    let cache = std.path.join(home, "tools.json")
+    let whole = std.sys.Fs.read_text(cache) ?? ""
+    let cut = whole[0..whole.floor_char_boundary(whole.len() / 2)].clone()
+    let wrote = (try std.sys.write_text(cache, cut)).is_ok()
+    let listed = client(env, rpc(1, "tools/list", "{}"), 0, "")
+    expect(mut failed, wrote && whole.len() > 100 && reply_to(listed.output, 1).contains("\"name\":\"status\"") && !listed.output.contains("run_script"), "a cut-off tool cache is not passed on")
+
+    try { std.sys.Fs.remove_tree(home)? } catch { std.sys.IoError { path, .. } => say("could not remove $path") }
+    if failed == 0 { say("mcp e2e passed") } else { say("mcp e2e FAILED: ${failed}") }
+    failed == 0
+}
+
+fn basics(mut failed: u64, env: Vec<str>) needs { std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    let padding = std.bytes.Bytes.new()
+    for _ in 0..3000000 { padding.push_byte('a') }
+    let big = padding.to_str() ?? ""
+    let input = "${rpc(1, "tools/list", "{}")}not json\n${tool(2, "search", "{\"pattern\":\"fn rpc(id\",\"path\":\"tools\"}")}${tool(4, "search", "{\"pattern\":\"$big\"}")}${rpc(5, "ping", "{}").trim()}"
+    let up = client(env, input, 0, "")
+    let listed = reply_to(up.output, 1)
+    expect(mut failed, listed.contains("\"name\":\"vein_hook\"") && listed.contains("\"name\":\"run_script\""), "tools/list has the service's tools and the hook tool")
+    expect(mut failed, up.output.contains("-32700"), "a line that is not JSON gets a parse error")
+    expect(mut failed, reply_to(up.output, 2).contains("tools/veindev/e2e_mcp.blood:"), "a search call returns the line it found")
+    expect(mut failed, reply_to(up.output, 4).contains("git could not be run"), "a 3 MB call reaches the service and is answered")
+    expect(mut failed, reply_to(up.output, 5).contains("\"result\":{}"), "a last message without a newline is answered")
+}
+
+fn scripts(mut failed: u64, env: Vec<str>) needs { std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    let quick = "${script(1, "return 6 * 7")}${script(2, "try { await vein.forget({ id: 'x' }) } catch (e) { print(e.message) } return (await vein.status()).includes('running')")}${script(3, "return typeof vein.run_script")}${script(4, "print('x'.repeat(30000))")}${script(5, "for (;;) await vein.status()")}${script(6, "const a = []; for (;;) a.push(new Array(100000).fill('x'))")}${script(7, "let a = []; for (;;) a = [a]")}${script(8, "return await vein.search({ pattern: 'core', path: 'GIT~1/config' })")}"
+    let up = client(env, quick, 0, "")
+    expect(mut failed, reply_to(up.output, 1).contains("\"text\":\"42\""), "a script runs in its own process")
+    expect(mut failed, reply_to(up.output, 2).contains("a note's id is a number\\ntrue"), "a script calls tools and sees their errors")
+    expect(mut failed, reply_to(up.output, 3).contains("\"text\":\"undefined\""), "a script cannot run another script")
+    expect(mut failed, reply_to(up.output, 4).contains("characters removed") && reply_to(up.output, 4).len() < 12300, "a script's output is capped")
+    expect(mut failed, reply_to(up.output, 5).contains("more than 500 tool calls"), "a script is stopped after 500 tool calls")
+    expect(mut failed, reply_to(up.output, 6).contains("out of memory"), "a script that eats memory is told so")
+    expect(mut failed, reply_to(up.output, 7).contains("out of memory"), "running out while nesting arrays says out of memory")
+    expect(mut failed, reply_to(up.output, 8).contains("\"isError\":true") && !reply_to(up.output, 8).contains("repositoryformatversion"), "a script gets the same path checks")
+
+    // Each of these sits inside one built-in, where the engine cannot stop itself.
+    let stuck: Vec<str> = [
+        "print('at'); for (;;) {}",
+        "return 'a'.repeat(2e7).indexOf('a'.repeat(1e7) + 'b')",
+        "return 'a'.repeat(2e7).split('a'.repeat(1e7) + 'b')",
+        "let a = 2n ** 1000000n - 1n; for (;;) a.toString()",
+    ]
+    let id: u64 = 1
+    for source in stuck {
+        let ran = client(env, script(id, source), 0, "")
+        expect(mut failed, reply_to(ran.output, id).contains(STOPPED) && ran.ms < 16000, "stopped at the time limit (${ran.ms} ms): $source")
+        id += 1
+    }
+}
+
+/// The service's status line from its hook count on.
+fn hooks_seen(env: Vec<str>) -> str needs { std.sys.Process, std.sys.Clock } {
+    let status = vein(["service", "status"], "", env).stdout
+    let words = status.trim().split(", ")
+    if words.len() == 0 { "" } else { words[words.len() - 1].clone() }
+}
+
+/// What still works while scripts are running.
+fn busy(mut failed: u64, env: Vec<str>) needs { std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    let hook = tool(2, "vein_hook", "{\"hook_event_name\":\"SessionStart\",\"session_id\":\"s\",\"cwd\":\".\",\"source\":\"startup\"}")
+    let during = client(env, script(1, "for (;;) {}"), 1000, "$hook${rpc(3, "ping", "{}")}")
+    let first: Option<u64> = try during.output.find("\"id\":2,")
+    let slow: Option<u64> = try during.output.find("\"id\":1,")
+    expect(mut failed, first.is_some() && slow.is_some() && (first ?? 1) < (slow ?? 0), "a hook and a ping are answered while a script runs")
+
+    let cancel = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":1}}\n"
+    let cancelled = client(env, script(1, "for (;;) {}"), 1500, cancel)
+    expect(mut failed, reply_to(cancelled.output, 1).is_empty() && cancelled.ms < 6000, "a cancel stops the running script and nothing is replied (${cancelled.ms} ms)")
+
+    // Two hogs take both call slots; status and stopping must still work.
+    let hog = "return 'a'.repeat(2e7).indexOf('a'.repeat(1e7) + 'b')"
+    scope {
+        let a = fork { client(env, script(1, hog), 0, "") }
+        let b = fork { client(env, script(1, hog), 0, "") }
+        std.sys.Clock.sleep(std.time.millis(1500))
+        let status = client(env, tool(9, "status", "{}"), 0, "")
+        expect(mut failed, reply_to(status.output, 9).contains("is running") && status.ms < 3000, "status answers while two scripts hang (${status.ms} ms)")
+        let stopping = std.sys.Clock.now()
+        let stopped = vein(["service", "stop"], "", env)
+        let ms = (std.sys.Clock.now() - stopping) / 1000000
+        expect(mut failed, stopped.code == 0 && ms < 3000, "the service stops while two scripts hang (${ms} ms)")
+        let _ = std.tasks.Task.join_ok(move a)
+        let _ = std.tasks.Task.join_ok(move b)
+    }
+    expect(mut failed, vein(["service", "start"], "", env).code == 0, "the service starts again")
+    let c = client(env, script(1, hog), 1500, "")
+    expect(mut failed, reply_to(c.output, 1).contains(STOPPED), "a hog is stopped again after the others")
+}

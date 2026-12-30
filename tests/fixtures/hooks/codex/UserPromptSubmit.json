@@ -1,0 +1,10 @@
+{
+  "session_id": "<session_id>",
+  "turn_id": "<turn_id>",
+  "transcript_path": "C:\\fixture\\home\\sessions\\2026\\12\\29\\rollout-<time>-<id>.jsonl",
+  "cwd": "C:\\fixture\\repo",
+  "hook_event_name": "UserPromptSubmit",
+  "model": "gpt-6-luna",
+  "permission_mode": "bypassPermissions",
+  "prompt": "Do these in order, one tool call each: 1) run the shell command: cat notes.txt  2) use apply_patch to add a new file hello.txt containing hi  3) call the MCP tool lookup from server probe with name \"x\". Then reply done."
+}

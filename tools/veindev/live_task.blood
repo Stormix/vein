@@ -1,0 +1,193 @@
+namespace veindev
+
+/// An already-fixed problem: the agent starts at `parent` and is graded by the tests of `fix`.
+@derive(std.Json, Eq, Show)
+pub struct Task {
+    pub id: str
+    pub repo: str
+    pub parent: str
+    pub fix: str
+    /// What to do, in plain words.
+    pub prompt: str
+    /// Run once in the copy before the agent, such as installing packages. May be empty.
+    pub setup: str
+    pub command: str
+    /// The fix's test files, put into the copy before grading.
+    pub tests: Vec<str>
+    pub agent_minutes: u64
+}
+
+pub fn load_tasks(file: str) -> Option<Vec<Task>> needs { std.sys.Fs } {
+    let text: Option<str> = try std.sys.Fs.read_text(file)
+    let .Some(json) = text else { return .None }
+    let found: Option<Vec<Task>> = try std.json.decode(json)
+    found
+}
+
+/// A command line run through `cmd`, with its output in `log`. Returns whether it exited 0
+/// within the time.
+fn shell(line: str, dir: str, log: str, limit_ms: u64, env: Vec<str>) -> bool needs { std.sys.Process, std.sys.Env } {
+    let comspec = std.sys.Env.var("ComSpec") ?? "cmd.exe"
+    let cmd = std.sys.Command.win_shell(comspec, line)
+    cmd.cwd = dir.clone()
+    cmd.env = .Some(env.clone())
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .File { path: log.clone(), append: true }, stderr: .File { path: log.clone(), append: true }, own_group: true, reset_sigpipe: true }
+    try {
+        let child = std.sys.spawn_io(cmd, options)?
+        let exit: Option<std.sys.Exit> = within(move child, limit_ms)
+        if exit is .Some(status) { status is .Code { code: 0 } } else { false }
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// How the child ended, or nothing when it had to be killed with everything it started.
+fn within(move child: std.sys.IoChild, limit_ms: u64) -> Option<std.sys.Exit> needs { std.sys.Process } {
+    let waited: Option<Option<std.sys.Exit>> = try child.wait_within(limit_ms * 1000000)
+    let ended: Option<std.sys.Exit> = waited ?? .None
+    if ended.is_none() {
+        std.sys.IoChild.abort(move child)
+        return .None
+    }
+    try {
+        .Some(std.sys.IoChild.close_exit(move child)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+}
+
+/// Runs git and returns what it printed, or nothing when it failed.
+fn git(args: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let argv: Vec<str> = ["git"]
+    for a in args { argv.push(a.clone()) }
+    let cmd = std.sys.argv_command(argv)
+    cmd.stdout = .Capture
+    try {
+        .Some(std.sys.Process.run(cmd)?.stdout)
+    } catch {
+        std.sys.IoError { .. } | std.sys.Nonzero { .. } => .None
+    }
+}
+
+fn file_url(path: str) -> str { "file:///${path.replace("\\", "/")}" }
+
+/// A repository at `dir` holding `commit` and its history and nothing newer, so that the fix
+/// is not there to be found. The source repository is only read.
+pub fn checkout(repo: str, commit: str, dir: str) -> bool needs { std.sys.Process, std.sys.Fs } {
+    let made: Option<()> = try std.sys.Fs.make_dir_all(dir)
+    if made.is_none() { return false }
+    git(["init", "-q", dir.clone()]).is_some()
+        && git(["-C", dir.clone(), "fetch", "-q", "--no-tags", file_url(repo), commit.clone()]).is_some()
+        && git(["-C", dir.clone(), "-c", "advice.detachedHead=false", "checkout", "-q", "-B", "main", "FETCH_HEAD"]).is_some()
+}
+
+/// Puts the fix's version of each test file into the copy.
+pub fn put_tests(task: Task, dir: str) -> bool needs { std.sys.Process, std.sys.Fs } {
+    for path in task.tests {
+        let .Some(text) = git(["-C", task.repo.clone(), "show", "${task.fix}:$path"]) else { return false }
+        let target = std.path.join(dir, path)
+        try {
+            std.sys.Fs.make_dir_all(vein.protocol.folder_of(target))?
+            std.sys.write_text(target, text)?
+        } catch {
+            std.sys.IoError { .. } => return false
+        }
+    }
+    true
+}
+
+const SETUP_LIMIT_MS: u64 = 1200000
+
+@derive(Copy)
+struct Graded {
+    passed: bool
+    ms: u64
+}
+
+fn grade(task: Task, dir: str, log: str, env: Vec<str>) -> Graded needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let started = std.sys.Clock.now()
+    let passed = put_tests(task, dir) && shell(task.command, dir, log, SETUP_LIMIT_MS, env)
+    Graded { passed, ms: (std.sys.Clock.now() - started) / 1000000 }
+}
+
+/// A task is sound when the fix's tests fail before the fix and pass with it. Costs no quota.
+fn verify_task(task: Task, out: str) -> bool needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let root = std.path.join(out, "verify/${task.id}")
+    try { std.sys.Fs.remove_tree(root)? } catch { std.sys.IoError { .. } => say("fresh folder for ${task.id}") }
+    let env = agent_env("", "", "")
+    let results: Vec<str> = []
+    let sound = true
+    let states: Vec<(str, str)> = [("before", task.parent.clone()), ("after", task.fix.clone())]
+    for state in states {
+        let stage = state.0.clone()
+        let dir = std.path.join(root, stage)
+        let log = std.path.join(root, "$stage.log")
+        if !checkout(task.repo, state.1, dir) {
+            say("${task.id}: could not check out the $stage state")
+            return false
+        }
+        if !task.setup.is_empty() && !shell(task.setup, dir, log, SETUP_LIMIT_MS, env) {
+            say("${task.id}: setup failed, see $log")
+            return false
+        }
+        let graded = grade(task, dir, log, env)
+        let wanted = stage == "after"
+        if graded.passed != wanted { sound = false }
+        results.push("$stage the fix the tests ${if graded.passed { "pass" } else { "fail" }} in ${graded.ms / 1000} s")
+    }
+    say("${task.id}: ${if sound { "sound" } else { "NOT SOUND" }}; ${std.text.join(results, "; ")}")
+    sound
+}
+
+fn verify_tasks(args: Vec<str>) -> bool needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let file = ""
+    let out = ""
+    let only = ""
+    let i: u64 = 0
+    while i + 1 < args.len() {
+        if args[i] == "--tasks" { file = args[i + 1].clone() }
+        if args[i] == "--out" { out = args[i + 1].clone() }
+        if args[i] == "--task" { only = args[i + 1].clone() }
+        i += 2
+    }
+    let .Some(tasks) = load_tasks(file) else {
+        say("could not read the task file")
+        return false
+    }
+    if out.is_empty() { return false }
+    let ok = true
+    for task in tasks {
+        if !only.is_empty() && task.id != only { continue }
+        if !verify_task(task, out) { ok = false }
+    }
+    ok
+}
+
+/// A made-up task for building the harness: a sum that is off by one.
+pub fn toy_task(out: str) -> Option<Task> needs { std.sys.Process, std.sys.Fs } {
+    let repo = std.path.join(out, "toy-repo")
+    if !(std.sys.Fs.exists(repo) ?? false) {
+        try {
+            std.sys.Fs.make_dir_all(repo)?
+            std.sys.write_text(std.path.join(repo, "sum.js"), "exports.sum = (list) => list.slice(1).reduce((a, b) => a + b, 0)\n")?
+            if git(["init", "-q", repo.clone()]).is_none() || !commit_all(repo, "add sum") { return .None }
+            std.sys.write_text(std.path.join(repo, "sum.js"), "exports.sum = (list) => list.reduce((a, b) => a + b, 0)\n")?
+            std.sys.write_text(std.path.join(repo, "sum.test.js"), "const assert = require('assert')\nassert.strictEqual(require('./sum').sum([1, 2, 3]), 6)\n")?
+            if !commit_all(repo, "fix sum") { return .None }
+        } catch {
+            std.sys.IoError { .. } => return .None
+        }
+    }
+    let .Some(parent) = git(["-C", repo.clone(), "rev-parse", "HEAD~1"]) else { return .None }
+    let .Some(fix) = git(["-C", repo.clone(), "rev-parse", "HEAD"]) else { return .None }
+    .Some(Task {
+        id: "toy", repo, parent: parent.trim().clone(), fix: fix.trim().clone(),
+        prompt: "`sum` in sum.js gives the wrong total for a list. Fix it.",
+        setup: "", command: "node sum.test.js", tests: ["sum.test.js"], agent_minutes: 3,
+    })
+}
+
+fn commit_all(repo: str, message: str) -> bool needs { std.sys.Process } {
+    git(["-C", repo.clone(), "add", "-A"]).is_some()
+        && git(["-C", repo.clone(), "-c", "user.name=toy", "-c", "user.email=toy@example.invalid", "commit", "-q", "-m", message.clone()]).is_some()
+}

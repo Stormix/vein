@@ -1,0 +1,65 @@
+namespace vein.history.git
+
+const GIT_TIMEOUT_NS: u64 = 30000000000
+
+/// `root` is not a Git checkout, or Git could not be run.
+@derive(Eq, Show)
+pub struct GitFailed { pub root: str }
+
+/// Splits the output of `git log -z --name-only --format=%x01%s`: each commit is a `\x01`, the
+/// subject, a NUL, a newline and then its files, each ended by a NUL.
+pub fn parse_log(text: str) -> Vec<vein.history.Commit> {
+    let out: Vec<vein.history.Commit> = []
+    let subject: str = ""
+    let files: Vec<str> = []
+    let open = false
+    let from: u64 = 0
+    for i in 0..text.len() {
+        if text.byte(i) != 0 { continue }
+        let at = from
+        from = i + 1
+        if at < i && text.byte(at) == 10 { at += 1 }
+        if at >= i { continue }
+        if text.byte(at) == 1 {
+            if open { out.push(vein.history.Commit { subject: subject.clone(), files: files.clone() }) }
+            open = true
+            subject = text[at + 1..i].clone()
+            files.clear()
+        } else {
+            let path: str = text[at..i].clone()
+            if !vein.history.is_vendored(path) { files.push(path) }
+        }
+    }
+    if open { out.push(vein.history.Commit { subject, files }) }
+    out
+}
+
+fn log_args() -> Vec<str> {
+    let args: Vec<str> = [
+        "log", "--no-merges", "-n", "${vein.history.MAX_COMMITS}", "--name-only", "--no-renames", "-z",
+        "--format=%x01%s", "--", ".",
+    ]
+    // Only at the top: a `**` pattern makes Git test every changed path and triples the time.
+    // Nested folders are dropped while parsing.
+    for folder in vein.history.VENDORED_FOLDERS {
+        args.push(":(exclude)$folder")
+    }
+    args
+}
+
+/// Reads the last commits of the checkout at `root`. Renames are not detected: over a long history
+/// that costs more than the rest of the graph together.
+pub fn read(root: str) -> vein.history.History needs { std.sys.Process } fails { GitFailed } {
+    let cmd = std.sys.command("git")
+    std.sys.arg(mut cmd, "-C")
+    std.sys.arg(mut cmd, root)
+    for a in log_args() { std.sys.arg(mut cmd, a) }
+    std.sys.timeout(mut cmd, GIT_TIMEOUT_NS)
+    cmd.stdout = .Capture
+    let output = try { std.sys.Process.run(cmd)? } catch {
+        std.sys.IoError { .. } => fail GitFailed { root: root.clone() }
+        std.sys.Nonzero { .. } => fail GitFailed { root: root.clone() }
+    }
+    if output.timed_out { fail GitFailed { root: root.clone() } }
+    vein.history.build(parse_log(output.stdout))
+}

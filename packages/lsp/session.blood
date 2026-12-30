@@ -1,0 +1,540 @@
+namespace vein.lsp
+
+/// The longest one write to a server may block.
+pub const WRITE_LIMIT_MS: u64 = 2_000
+const STDERR_KEEP: u64 = 4_000
+/// How much of a dead server's stderr goes into the reason shown.
+const REASON_LINES: u64 = 2
+const REASON_BYTES: u64 = 300
+/// A write gets at least this long, however little of the request's time is left.
+const WRITE_FLOOR_MS: u64 = 200
+
+struct Doc {
+    path: str
+    version: u64
+    hash: u64
+    /// The publish counter when the current text was sent.
+    sent_seq: u64
+    sent_at: u64
+    /// How many compiler checks had finished when the current text was sent.
+    sent_checks: u64
+}
+
+struct Diag {
+    problem: Problem
+    end_line: u64
+    end_char: u64
+    start_char: u64
+    raw: str
+}
+
+struct Published {
+    items: Vec<Diag>
+    seq: u64
+    at: u64
+}
+
+/// How long past its deadline a read may go on while messages are already waiting.
+const CATCH_UP_MS: u64 = 50
+
+/// One running server: what it was sent and what it has said.
+struct Session {
+    spec: Spec
+    root: str
+    clock: std.time.Timer
+    inbox: Inbox
+    next_id: u64
+    waiting: Set<u64>
+    replies: Map<u64, str>
+    docs: Map<str, Doc>
+    published: Map<str, Published>
+    seq: u64
+    init_id: u64
+    initialized: bool
+    quiescent: bool
+    ready_seen: bool
+    loading: u64
+    titles: Map<str, str>
+    checking: bool
+    checks: u64
+    checked_at: u64
+    /// `workspace/applyEdit` requests the server sent, as raw JSON.
+    applied: Vec<str>
+    stderr_tail: str
+    stalls: u64
+    dead: bool
+    /// When the request being served must be answered.
+    until: u64
+    /// rust-analyzer could not load the project.
+    broken: bool
+    /// When the last request ended.
+    idle_since: u64
+    /// Reading what arrived since then: it is that old, not new.
+    catching_up: bool
+}
+
+fn Session.new(spec: Spec, root: str, clock: std.time.Timer) -> Session {
+    Session {
+        spec: spec.clone(),
+        root: root.clone(),
+        clock,
+        inbox: Inbox.new(),
+        next_id: 1,
+        waiting: Set.new(),
+        replies: Map.new(),
+        docs: Map.new(),
+        published: Map.new(),
+        seq: 0,
+        init_id: 0,
+        initialized: false,
+        quiescent: false,
+        ready_seen: false,
+        loading: 0,
+        titles: Map.new(),
+        checking: false,
+        checks: 0,
+        checked_at: 0,
+        applied: [],
+        stderr_tail: "",
+        stalls: 0,
+        dead: false,
+        until: 0,
+        broken: false,
+        idle_since: 0,
+        catching_up: false,
+    }
+}
+
+fn Session.now(s: Session) -> u64 needs { std.sys.Clock } {
+    s.clock.elapsed_ms()
+}
+
+/// When the message being read arrived, as well as it can be known. A server keeps talking while
+/// nobody listens, and counting its settling time from the moment of reading would start it over.
+fn Session.heard_at(s: Session) -> u64 needs { std.sys.Clock } {
+    if s.catching_up { s.idle_since } else { s.now() }
+}
+
+fn bad_json() -> Unavailable {
+    .Failed("the server sent JSON that could not be read")
+}
+
+fn last_words(stderr: str) -> str {
+    let lines = stderr.trim().split("\n")
+    let kept: Vec<str> = []
+    let first = if lines.len() > REASON_LINES { lines.len() - REASON_LINES } else { 0 }
+    for i in first..lines.len() {
+        kept.push(lines[i].trim().clone())
+    }
+    let joined = std.text.join(kept, " / ")
+    if joined.len() > REASON_BYTES { joined[joined.floor_char_boundary(joined.len() - REASON_BYTES)..joined.len()].clone() } else { joined }
+}
+
+fn Session.died(mut s: Session, why: str) -> Unavailable {
+    s.dead = true
+    let tail = last_words(s.stderr_tail)
+    let said = if tail.is_empty() { "" } else { " ($tail)" }
+    .Failed("${s.spec.name} $why$said")
+}
+
+/// Writes all of `bytes` or gives up after `ns`. A server that stops reading would block the write
+/// for ever on Windows, so a watchdog cancels this scope to end it.
+fn guarded_write(mut io: std.sys.IoChild, bytes: [u8], ns: u64) -> bool needs { std.tasks.Tasks } {
+    scope {
+        let token = std.tasks.scope_token()
+        let done = std.sync.WaitFlag.new()
+        let dog = fork {
+            if !done.wait_timeout(ns) { token.cancel() }
+        }
+        let ok = try {
+            io.write_all(bytes)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        done.notify_all()
+        dog.join_ok()
+        std.sync.WaitFlag.close(move done)
+        ok
+    }
+}
+
+fn send(mut s: Session, mut io: std.sys.IoChild, body: str) needs { std.sys.Clock, std.tasks.Tasks } fails { Unavailable } {
+    if s.dead { fail s.died("has stopped") }
+    let bytes = std.bytes.of_str(frame(body))
+    let now = s.now()
+    let left = if s.until > now { s.until - now } else { 0 }
+    let limit = std.num.min(WRITE_LIMIT_MS, std.num.max(left, WRITE_FLOOR_MS))
+    if !guarded_write(mut io, bytes.view_of(), limit * 1_000_000) { fail s.died("stopped reading") }
+}
+
+fn notify(mut s: Session, mut io: std.sys.IoChild, method: str, params: str) needs { std.sys.Clock, std.tasks.Tasks } fails { Unavailable } {
+    let tail = if params.is_empty() { "" } else { ",\"params\":$params" }
+    send(mut s, mut io, "{\"jsonrpc\":\"2.0\",\"method\":\"$method\"$tail}")?
+}
+
+fn request(mut s: Session, mut io: std.sys.IoChild, method: str, params: str) -> u64 needs { std.sys.Clock, std.tasks.Tasks } fails { Unavailable } {
+    let id = s.next_id
+    s.next_id += 1
+    let tail = if params.is_empty() { "" } else { ",\"params\":$params" }
+    let _ = s.waiting.insert(id)
+    send(mut s, mut io, "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"$method\"$tail}")?
+    id
+}
+
+fn drain_stderr(mut s: Session, mut io: std.sys.IoChild) {
+    let buf = std.bytes.Bytes.new()
+    let n = io.read_stderr_within(mut buf, 0) catch { std.sys.IoError { .. } => 0 }
+    if n == 0 { return }
+    let text = buf.to_str() ?? ""
+    let joined = "${s.stderr_tail}$text"
+    s.stderr_tail = if joined.len() > STDERR_KEEP {
+        joined[joined.floor_char_boundary(joined.len() - STDERR_KEEP)..joined.len()].clone()
+    } else {
+        joined
+    }
+}
+
+/// Handles the next message. False when none arrived before `until`.
+fn step(mut s: Session, mut io: std.sys.IoChild, until: u64) -> bool needs { std.sys.Clock, std.tasks.Tasks } fails { Unavailable } {
+    if s.dead { fail s.died("has stopped") }
+    loop {
+        let next: Result<Option<str>, Unavailable> = try take_frame(mut s.inbox)
+        let frame: Option<str> = match next {
+            .Ok(found) => found.clone(),
+            .Err(why) => fail s.died("sent a message that could not be read: ${why.reason()}"),
+        }
+        if frame is .Some(body) {
+            dispatch(mut s, mut io, body)?
+            break true
+        }
+        let now = s.now()
+        let left = if until > now { until - now } else { 0 }
+        let got: Option<u64> = try {
+            .Some(io.read_stdout_within(mut s.inbox.bytes, left * 1_000_000)?)
+        } catch {
+            std.sys.IoError { kind, .. } => if kind is .TimedOut { .None } else { .Some(0) }
+        }
+        drain_stderr(mut s, mut io)
+        let .Some(n) = got else { break false }
+        if n == 0 { fail s.died("exited") }
+        if s.now() >= until + CATCH_UP_MS { break false }
+    }
+}
+
+/// Handles everything already sent and whatever arrives in the next `ms`.
+fn pump(mut s: Session, mut io: std.sys.IoChild, ms: u64) needs { std.sys.Clock, std.tasks.Tasks } fails { Unavailable } {
+    let until = s.now() + ms
+    while step(mut s, mut io, until)? {
+        if s.now() >= until + CATCH_UP_MS { break }
+    }
+}
+
+fn raw_text(bytes: [u8]) -> str {
+    std.text.from_utf8_slice(bytes) ?? "{}"
+}
+
+fn parse_diagnostics(s: Session, path: str, mut list: std.json.Cursor) -> Vec<Diag> fails { std.json.Bad } {
+    let out: Vec<Diag> = []
+    let file = short_path(s.root, path)
+    loop {
+        let .Some(d) = list.next_elem()? else { break }
+        let range = d.field("range")?
+        let start = range.field("start")?
+        let end = range.field("end")?
+        let line = start.field("line")?.as_u64()?
+        let start_char = start.field("character")?.as_u64()?
+        let severity = d.opt_u64("severity")? ?? 1
+        // Hints and notes are advice, not errors.
+        if severity > 2 { continue }
+        let code = if d.opt_field("code")? is .Some(c) {
+            if c.kind()? is .Str { c.as_str()? } else { "${c.as_u64()?}" }
+        } else {
+            ""
+        }
+        out.push(Diag {
+            problem: Problem {
+                at: Location { file: file.clone(), line: line + 1, column: start_char + 1 },
+                message: d.field("message")?.as_str()?,
+                is_error: severity == 1,
+                quick_fix: .None,
+                code,
+                line_text: "",
+            },
+            start_char,
+            end_line: end.field("line")?.as_u64()?,
+            end_char: end.field("character")?.as_u64()?,
+            raw: raw_text(d.raw()?),
+        })
+    }
+    out
+}
+
+fn publish(mut s: Session, params: std.json.Cursor) needs { std.sys.Clock } fails { std.json.Bad } {
+    let path = uri_path(params.field("uri")?.as_str()?)
+    let key = path_key(path)
+    let version = params.opt_u64("version")?
+    if version is .Some(v) {
+        if s.docs.get_view(key) is .Some(doc) {
+            if v < doc.version { return }
+        }
+    }
+    let list = params.field("diagnostics")?
+    let raw = list.raw()?
+    let text = std.text.from_utf8_slice(raw) catch { std.Malformed { .. } => "[]" }
+    let bytes = std.bytes.of_str(text)
+    let cursor = std.json.Cursor.new(bytes.view_of())
+    let items = parse_diagnostics(s, path, mut cursor)?
+    s.seq += 1
+    s.published.insert(key, Published { items, seq: s.seq, at: s.heard_at() })
+}
+
+fn progress(mut s: Session, params: std.json.Cursor) needs { std.sys.Clock } fails { std.json.Bad } {
+    let raw = params.field("token")?.raw()?
+    let token = std.text.from_utf8_slice(raw) ?? ""
+    let value = params.field("value")?
+    let kind = value.str_or("kind", "")?
+    let loads = if s.spec.ready is .Progress(title) { title.clone() } else { "" }
+    let is_check = token.contains("flycheck")
+    if kind == "begin" {
+        let title = value.str_or("title", "")?
+        if title == loads { s.loading += 1 }
+        if is_check { s.checking = true }
+        s.titles.insert(move token, move title)
+    } else if kind == "end" {
+        if s.titles.lookup(token) is .Some(title) {
+            if title == loads {
+                s.ready_seen = true
+                if s.loading > 0 { s.loading -= 1 }
+            }
+        }
+        if is_check {
+            s.checking = false
+            s.checks += 1
+            s.checked_at = s.heard_at()
+        }
+    }
+}
+
+struct Incoming {
+    method: str
+    id: str
+    body: str
+}
+
+fn answer_server(mut s: Session, mut io: std.sys.IoChild, incoming: Incoming) needs { std.sys.Clock, std.tasks.Tasks } fails { Unavailable, std.json.Bad } {
+    let root = std.json.Cursor.new(std.bytes.of_str(incoming.body).view_of())
+    let result = if incoming.method == "workspace/configuration" {
+        let items = root.field("params")?.field("items")?
+        let nulls: Vec<str> = []
+        loop {
+            let .Some(_) = items.next_elem()? else { break }
+            nulls.push("null")
+        }
+        "[${std.text.join(nulls, ",")}]"
+    } else if incoming.method == "workspace/applyEdit" {
+        let raw = root.field("params")?.field("edit")?.raw()?
+        s.applied.push(utf8(raw)?)
+        "{\"applied\":true}"
+    } else {
+        "null"
+    }
+    let id = incoming.id.clone()
+    send(mut s, mut io, "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}")?
+}
+
+fn route(mut s: Session, mut io: std.sys.IoChild, body: str) needs { std.sys.Clock, std.tasks.Tasks } fails { Unavailable, std.json.Bad } {
+    let bytes = std.bytes.of_str(body)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let id = root.opt_field("id")?
+    if root.opt_str("method")? is .Some(method) {
+        if id is .Some(i) {
+            let raw_id = utf8(i.raw()?)?
+            answer_server(mut s, mut io, Incoming { method, id: raw_id, body: body.clone() })?
+        } else if method == "textDocument/publishDiagnostics" {
+            publish(mut s, root.field("params")?)?
+        } else if method == "experimental/serverStatus" {
+            let status = root.field("params")?
+            s.quiescent = status.field("quiescent")?.as_bool()?
+            s.broken = status.str_or("health", "ok")? == "error"
+        } else if method == "$$/progress" {
+            progress(mut s, root.field("params")?)?
+        }
+    } else if id is .Some(i) {
+        let n = i.as_u64()?
+        if s.waiting.remove(n) {
+            if n == s.init_id && !s.initialized {
+                s.initialized = true
+                notify(mut s, mut io, "initialized", "{}")?
+                // pyright starts reading the project only once it has been configured.
+                if s.spec.name.contains("pyright") { notify(mut s, mut io, "workspace/didChangeConfiguration", "{\"settings\":{}}")? }
+            } else {
+                s.replies.insert(n, body.clone())
+            }
+        }
+    }
+}
+
+fn dispatch(mut s: Session, mut io: std.sys.IoChild, body: str) needs { std.sys.Clock, std.tasks.Tasks } fails { Unavailable } {
+    try { route(mut s, mut io, body)? } catch {
+        std.json.Bad { .. } => fail bad_json(),
+        e => fail e,
+    }
+}
+
+/// The `result` of request `id` as JSON. Gives up at `until`, leaving the server running unless it
+/// has ignored several requests in a row.
+fn reply(mut s: Session, mut io: std.sys.IoChild, id: u64, until: u64) -> str needs { std.sys.Clock, std.tasks.Tasks } fails { Unavailable } {
+    let started = s.now()
+    loop {
+        if s.replies.remove(id) is .Some(body) {
+            s.stalls = 0
+            break result_of(s, body)?
+        }
+        if s.now() >= until {
+            let _ = s.waiting.remove(id)
+            notify(mut s, mut io, "$$/cancelRequest", "{\"id\":$id}")?
+            if s.now() - started >= STALL_MS { s.stalls += 1 }
+            if s.stalls >= MAX_STALLS { fail s.died("stopped answering") }
+            fail Unavailable.NotReady { what: "${s.spec.name} did not answer in time" }
+        }
+        let _ = step(mut s, mut io, until)?
+    }
+}
+
+fn result_of(s: Session, body: str) -> str fails { Unavailable } {
+    let bytes = std.bytes.of_str(body)
+    let root = std.json.Cursor.new(bytes.view_of())
+    try {
+        if root.opt_field("error")? is .Some(e) {
+            let message = e.str_or("message", "unknown error")?
+            fail Unavailable.Failed { what: "${s.spec.name}: $message" }
+        }
+        if root.opt_field("result")? is .Some(r) { utf8(r.raw()?)? } else { "null" }
+    } catch {
+        std.json.Bad { .. } => fail bad_json(),
+        e => fail e,
+    }
+}
+
+fn ask(mut s: Session, mut io: std.sys.IoChild, method: str, params: str, until: u64) -> str needs { std.sys.Clock, std.tasks.Tasks } fails { Unavailable } {
+    let id = request(mut s, mut io, method, params)?
+    reply(mut s, mut io, id, until)?
+}
+
+fn start_handshake(mut s: Session, mut io: std.sys.IoChild) needs { std.sys.Clock, std.tasks.Tasks } fails { Unavailable } {
+    let uri = std.json.encode(to_uri(s.root))
+    let options = if s.spec.options.is_empty() { "null" } else { s.spec.options.clone() }
+    let capabilities = "{\"window\":{\"workDoneProgress\":true},\"workspace\":{\"configuration\":true,\"workspaceFolders\":true,\"applyEdit\":true,\"workspaceEdit\":{\"documentChanges\":true,\"resourceOperations\":[\"create\",\"rename\",\"delete\"]},\"fileOperations\":{\"willRename\":true}},\"textDocument\":{\"publishDiagnostics\":{\"versionSupport\":true},\"rename\":{},\"documentSymbol\":{\"hierarchicalDocumentSymbolSupport\":true},\"codeAction\":{\"codeActionLiteralSupport\":{\"codeActionKind\":{\"valueSet\":[\"quickfix\",\"refactor\",\"refactor.extract\",\"refactor.move\",\"source\",\"source.organizeImports\"]}}}},\"experimental\":{\"serverStatusNotification\":true}}"
+    let params = "{\"processId\":null,\"rootUri\":$uri,\"workspaceFolders\":[{\"uri\":$uri,\"name\":\"project\"}],\"initializationOptions\":$options,\"capabilities\":$capabilities}"
+    s.init_id = request(mut s, mut io, "initialize", params)?
+}
+
+fn loaded(s: Session) -> bool {
+    if !s.initialized { return false }
+    match s.spec.ready {
+        .Initialized => true,
+        .Quiescent => s.quiescent,
+        .Progress(_) => s.ready_seen && s.loading == 0,
+    }
+}
+
+fn not_ready(s: Session) -> Unavailable {
+    .NotReady("${s.spec.name} is still loading the project")
+}
+
+fn wait_initialized(mut s: Session, mut io: std.sys.IoChild, until: u64) needs { std.sys.Clock, std.tasks.Tasks } fails { Unavailable } {
+    while !s.initialized {
+        if s.now() >= until { fail not_ready(s) }
+        let _ = step(mut s, mut io, until)?
+    }
+}
+
+fn wait_loaded(mut s: Session, mut io: std.sys.IoChild, until: u64) needs { std.sys.Clock, std.tasks.Tasks } fails { Unavailable } {
+    pump(mut s, mut io, 0)?
+    while !loaded(s) || s.broken {
+        if s.broken && s.quiescent { fail Unavailable.NotReady { what: "${s.spec.name} could not load the project; its lock file may be out of date" } }
+        if s.now() >= until { fail not_ready(s) }
+        let _ = step(mut s, mut io, until)?
+    }
+}
+
+fn file_event(mut s: Session, mut io: std.sys.IoChild, path: str, kind: u64) needs { std.sys.Clock, std.tasks.Tasks } fails { Unavailable } {
+    let uri = std.json.encode(to_uri(path))
+    notify(mut s, mut io, "workspace/didChangeWatchedFiles", "{\"changes\":[{\"uri\":$uri,\"type\":$kind}]}")?
+}
+
+/// Makes the server's copy of `path` match the file on disk. True when something was sent.
+fn sync(mut s: Session, mut io: std.sys.IoChild, path: str) -> bool needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { Unavailable } {
+    // Anything already on its way describes the old text, so read it first.
+    pump(mut s, mut io, 0)?
+    let key = path_key(path)
+    let uri = std.json.encode(to_uri(path))
+    let .Some(text) = read_or_none(path) else {
+        if std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false } {
+            if s.docs.contains(key) { return false }
+            fail Unavailable.Failed { what: "$path is not UTF-8 text" }
+        }
+        if s.docs.remove(key).is_none() { return false }
+        let _ = s.published.remove(key)
+        notify(mut s, mut io, "textDocument/didClose", "{\"textDocument\":{\"uri\":$uri}}")?
+        file_event(mut s, mut io, path, 3)?
+        return true
+    }
+    let hash = std.hash.xxh64(std.bytes.of_str(text).view_of(), 0)
+    let encoded = std.json.encode(text.clone())
+    let now = s.now()
+    if s.docs.lookup(key) is .Some(doc) {
+        if doc.hash == hash { return false }
+        let version = doc.version + 1
+        s.docs.insert(key, Doc { path: slashed(path), version, hash, sent_seq: s.seq, sent_at: now, sent_checks: s.checks })
+        notify(mut s, mut io, "textDocument/didChange", "{\"textDocument\":{\"uri\":$uri,\"version\":$version},\"contentChanges\":[{\"text\":$encoded}]}")?
+        notify(mut s, mut io, "textDocument/didSave", "{\"textDocument\":{\"uri\":$uri}}")?
+        file_event(mut s, mut io, path, 2)?
+    } else {
+        let id = language_id(path)
+        s.docs.insert(key, Doc { path: slashed(path), version: 1, hash, sent_seq: 0, sent_at: now, sent_checks: 0 })
+        notify(mut s, mut io, "textDocument/didOpen", "{\"textDocument\":{\"uri\":$uri,\"languageId\":\"$id\",\"version\":1,\"text\":$encoded}}")?
+    }
+    true
+}
+
+/// Re-reads every open file.
+fn refresh(mut s: Session, mut io: std.sys.IoChild) needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { Unavailable } {
+    let paths: Vec<str> = []
+    for key in s.docs.keys_view() {
+        if s.docs.get_view(key) is .Some(doc) { paths.push(doc.path.clone()) }
+    }
+    for path in paths {
+        let _ = sync(mut s, mut io, path)?
+    }
+}
+
+/// Whether the diagnostics for `path` describe the text the server now has.
+fn settled(s: Session, path: str) -> bool needs { std.sys.Clock } {
+    let key = path_key(path)
+    let .Some(doc) = s.docs.lookup(key) else { return false }
+    if !loaded(s) { return false }
+    let now = s.now()
+    let published: (u64, u64) = match s.published.get_view(key) {
+        .Some(p) => (p.seq, p.at),
+        .None => (0, 0),
+    }
+    if s.spec.ready is .Quiescent {
+        // rust-analyzer says nothing about a clean file, so the compiler check is the signal.
+        let since = std.num.max(std.num.max(published.1, s.checked_at), doc.sent_at)
+        return !s.checking && s.checks > doc.sent_checks && now >= since + s.spec.settle_ms
+    }
+    published.0 > doc.sent_seq && now >= published.1 + s.spec.settle_ms
+}
+
+/// Waits until every file in `paths` has finished diagnostics. False when `until` passed first.
+fn wait_settled(mut s: Session, mut io: std.sys.IoChild, paths: Vec<str>, until: u64) -> bool needs { std.sys.Clock, std.tasks.Tasks } fails { Unavailable } {
+    loop {
+        let waiting = paths.any { p => !settled(s, p) }
+        if !waiting { break true }
+        let now = s.now()
+        if now >= until { break false }
+        let _ = step(mut s, mut io, if until < now + 50 { until } else { now + 50 })?
+    }
+}

@@ -1,0 +1,148 @@
+---
+import { FolderLock, ListChecks, Undo2 } from 'lucide-react';
+import { Callers } from '../components/Callers';
+import Footer from '../components/Footer.astro';
+import { Film } from '../components/Film';
+import { FirstMap } from '../components/FirstMap';
+import { Ground } from '../components/Ground';
+import { Hero } from '../components/Hero';
+import { Install } from '../components/Install';
+import { LongOutput } from '../components/LongOutput';
+import { Mistake } from '../components/Mistake';
+import { Notes } from '../components/Notes';
+import { PageThread } from '../components/PageThread';
+import { Power } from '../components/Power';
+import { SecondOpinion } from '../components/SecondOpinion';
+import { CatchesMistakes, LongOutputGetsCut, SaysWho, StartsWithAMap, TellOne, WhoCalls } from '../components/Titles';
+import { COMPARISONS, compareUrl } from '../data/compare';
+import { RELEASED } from '../data/release';
+import Layout from '../layouts/Layout.astro';
+import '../styles/landing.css';
+
+const icon = { size: 26, strokeWidth: 1.5, 'aria-hidden': true } as const;
+const rows = [
+  ['A map of your project, and shared notes', 'Yes', 'Yes'],
+  ['Callers, edits, undo and the rest of the 33 tools', 'Yes', 'Yes'],
+  ['New errors after each edit', 'Yes', 'Yes'],
+  ['The graph’s answer after a search for a name', 'Yes', 'Yes'],
+  ['Long output cut short', 'Yes', 'Only for tools it calls directly'],
+  ['Outlines of large files', 'Yes', 'No, Codex has no tool for reading files'],
+];
+---
+
+<Layout title="Vein: how your code fits together, for Claude Code and Codex" description="Vein shows Claude Code and Codex what calls what, tells them when an edit breaks something, and lets them share notes. It runs on your machine." markdown="/index.md">
+  <Hero client:load />
+  <main>
+    <PageThread client:idle />
+
+    <section class="film" aria-label="The film">
+      <div id="film" data-stop="film"><Film client:idle /></div>
+    </section>
+
+    <section class="demo" id="demos">
+      <div>
+        <StartsWithAMap client:idle />
+        <p class="say">Your first message brings a map along: which files matter most, what’s in them and who uses it. Your agent hasn’t opened a single file yet.</p>
+        <p class="hint">Fold the map back up. Good luck.</p>
+      </div>
+      <div data-stop="map"><FirstMap client:idle /></div>
+    </section>
+
+    <section class="demo">
+      <div>
+        <WhoCalls client:idle />
+        <p class="say">Before your agent changes a function, it can ask what depends on it. A language server checks the answer. Anything it can’t check is marked as a guess. Rename a function, and every place that uses it changes too.</p>
+        <p class="hint">Pick an underlined function, or rename it.</p>
+      </div>
+      <div data-stop="callers"><Callers client:idle /></div>
+    </section>
+
+    <section class="demo">
+      <div>
+        <CatchesMistakes client:idle />
+        <p class="say">When an edit breaks something, your agent finds out right after making it. It can take the edit back in one step.</p>
+        <p class="hint">Change the 42 to break the code.</p>
+      </div>
+      <div data-stop="mistake"><Mistake client:idle /></div>
+    </section>
+
+    <section class="demo">
+      <div>
+        <SaysWho client:idle />
+        <p class="say">Ask for a goal loop, and a fresh agent reviews the work after each round. It gets the goal and the code, and none of the excuses. This run is real. We left the change half-finished on purpose.</p>
+        <p class="hint">Get a second opinion.</p>
+      </div>
+      <div data-stop="review"><SecondOpinion client:idle /></div>
+    </section>
+
+    <section class="demo">
+      <div>
+        <LongOutputGetsCut client:idle />
+        <p class="say">Your agent reads the beginning and the end. The rest waits in a file in case it’s needed. Across 14 days of one developer’s Claude Code sessions, that’s 16.6% less tool output.</p>
+        <p class="hint">Drag to print more.</p>
+      </div>
+      <div data-stop="output"><LongOutput client:idle /></div>
+    </section>
+
+    <section class="demo">
+      <div>
+        <TellOne client:idle />
+        <p class="say">Claude Code and Codex share notes about your project, so you only have to explain things once.</p>
+        <p class="hint">Save the note, or write your own.</p>
+      </div>
+      <div data-stop="notes"><Notes client:idle /></div>
+    </section>
+
+    <section class="demo off"><Power client:idle /></section>
+
+    <section class="facts" aria-label="What works on each agent">
+      <table>
+        <thead>
+          <tr><td></td><th scope="col">Claude Code</th><th scope="col">Codex</th></tr>
+        </thead>
+        <tbody>
+          {
+            rows.map(([feature, claude, codex]) => (
+              <tr>
+                <th scope="row">{feature}</th>
+                <td>{claude}</td>
+                <td class:list={{ grey: codex === 'No' }}>{codex}</td>
+              </tr>
+            ))
+          }
+        </tbody>
+      </table>
+      <p>Vein also works when you run them in <a href="https://t3.codes">T3 Code</a>, so you can follow along from your phone.</p>
+    </section>
+
+    <section class="others">
+      <h2>How Vein compares</h2>
+      <ul>
+        {COMPARISONS.map(({ id, name, gist }) => <li><a href={compareUrl(id)}><b>Vein or {name}?</b><span>{gist}</span></a></li>)}
+      </ul>
+    </section>
+
+    <section class="end" id="install">
+      <Ground client:visible={{ rootMargin: '400px' }} />
+      {
+        RELEASED ? (
+          <div class="get">
+            <h2>Install Vein</h2>
+            <Install client:idle />
+          </div>
+        ) : (
+          <div class="get">
+            <h2>Not out yet</h2>
+            <p class="lead">You can’t download Vein yet. The first release will be for Windows x64, with one command to install it. There’s no Mac or Linux version for now.</p>
+          </div>
+        )
+      }
+      <ul class="steps">
+        <li><ListChecks {...icon} /><b>It asks first</b>Vein lists what it would change in Claude Code and Codex. Nothing happens until you say yes.</li>
+        <li><FolderLock {...icon} /><b>It stays on your machine</b>Vein listens only on 127.0.0.1 and keeps its data in <code>%LOCALAPPDATA%\vein</code>.</li>
+        <li><Undo2 {...icon} /><b>It leaves cleanly</b>Uninstall takes everything out again. A settings file nothing else has touched gets its old bytes back.</li>
+      </ul>
+      <Footer />
+    </section>
+  </main>
+</Layout>

@@ -1,0 +1,74 @@
+namespace vein.service
+
+// These run the indexer the way `run` does, on real folders in a temporary place.
+
+fn sh(root: str, args: Vec<str>) needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    std.sys.arg(mut cmd, "-C")
+    std.sys.arg(mut cmd, root)
+    for a in args { std.sys.arg(mut cmd, a) }
+    try { let _ = std.sys.Process.run(cmd)? } catch {
+        std.sys.IoError { .. } => assert false
+        std.sys.Nonzero { .. } => assert false
+    }
+}
+
+fn put(root: str, path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let full = "$root/$path"
+    std.sys.Fs.make_dir_all(vein.protocol.folder_of(full))?
+    std.sys.write_text(full, text)?
+}
+
+fn made_repo(root: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    put(root, "src/main.ts", "import { openShop } from './shop'\nopenShop()\n")?
+    put(root, "src/shop.ts", "export function openShop() {\n  return 1\n}\n")?
+    put(root, ".gitignore", "ignored.ts\n")?
+    put(root, "ignored.ts", "export function secretThing() {}\n")?
+    sh(root, ["init", "-q"])
+}
+
+fn drop_index(move index: std.sync.Mutex<Index>) {
+    let _ = std.sync.Mutex.into_inner(move index)
+}
+
+fn status(index: std.sync.Mutex<Index>, root: str) -> vein.graph.Status {
+    let text = match graph_call(index, vein.graph.METHOD_STATUS, std.json.encode(vein.graph.Query.new(root))) {
+        .Ok(result) => result.clone(),
+        .Err(why) => why.clone(),
+    }
+    let decoded: Option<vein.graph.Status> = try std.json.decode(text)
+    decoded ?? vein.graph.Status { ready: false, files: 0, symbols: 0, parsed: 0, ms: 0 }
+}
+
+test "a saved graph is loaded after a restart without reading unchanged files again" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, vein.grammars.TreeSitter } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-svc")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let data = std.r#test.TempDir.with_prefix("vein-data")?
+        defer std.r#test.TempDir.close(move data)?
+        let root = tidy_root(std.r#test.TempDir.path(tmp))
+        made_repo(root)?
+        let watcher = watch.Watch.open(watch_config())?
+        defer watch.Watch.close(move watcher)
+
+        let index = new_index()
+        defer drop_index(move index)
+        let indexer = new_indexer(std.r#test.TempDir.path(data))
+        want(index, root)
+        step(mut indexer, index, mut watcher, 0)
+        assert status(index, root).parsed == 2
+
+        let again = new_index()
+        defer drop_index(move again)
+        let restarted = new_indexer(std.r#test.TempDir.path(data))
+        open_project(mut restarted, again, root)
+        assert status(again, root).ready && status(again, root).parsed == 0 && status(again, root).files == 2
+        
+        // Nothing was written into the project itself.
+        let names: Vec<str> = []
+        for entry in std.sys.Fs.list(root)? { names.push(entry.name.clone()) }
+        assert names == [".git", ".gitignore", "ignored.ts", "src"]
+        assert std.sys.Fs.list(std.path.join(std.r#test.TempDir.path(data), "graph"))?.len() == 1
+
+    }
+}

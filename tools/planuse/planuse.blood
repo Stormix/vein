@@ -1,0 +1,60 @@
+namespace vein.planuse
+
+/// Claude plan units per token, against 1 for new input.
+pub const CLAUDE_CACHE_WRITE: f64 = 1.25
+pub const CLAUDE_CACHED_READ: f64 = 0.025
+pub const CLAUDE_OUTPUT: f64 = 5.0
+
+pub fn claude_units(input: u64, cache_write: u64, cached: u64, output: u64) -> f64 {
+    input.to_f64() + CLAUDE_CACHE_WRITE * cache_write.to_f64() + CLAUDE_CACHED_READ * cached.to_f64() + CLAUDE_OUTPUT * output.to_f64()
+}
+
+/// Codex plan credits per million tokens at standard speed, from OpenAI's Codex rate card
+/// (help.openai.com/en/articles/20001106-codex-rate-card), read 2026-12-29.
+@derive(Eq, Show, Copy)
+pub struct Credits {
+    pub input: f64
+    pub cached: f64
+    pub output: f64
+}
+
+struct Priced {
+    model: str
+    credits: Credits
+}
+
+fn priced(model: str, input: f64, cached: f64, output: f64) -> Priced {
+    Priced { model: model.clone(), credits: Credits { input, cached, output } }
+}
+
+fn rate_card() -> Vec<Priced> {
+    [
+        priced("gpt-6.3-astra", 200.0, 10.0, 1000.0),
+        priced("gpt-6.2-astra", 200.0, 10.0, 1000.0),
+        priced("gpt-6.2-sol", 50.0, 2.5, 250.0),
+        priced("gpt-6.1-sol", 50.0, 2.5, 250.0),
+        priced("gpt-6.1-terra", 25.0, 1.25, 125.0),
+        priced("gpt-6-astra", 250.0, 25.0, 1250.0),
+        priced("gpt-6-sol", 50.0, 5.0, 250.0),
+        priced("gpt-6-luna", 2.5, 0.25, 12.5),
+        priced("gpt-5.6-sol", 125.0, 12.5, 750.0),
+        priced("gpt-5.6-terra", 50.0, 5.0, 300.0),
+        priced("gpt-5.6-luna", 5.0, 0.5, 30.0),
+        priced("gpt-5.3-codex", 43.75, 4.375, 350.0),
+        priced("gpt-5.2", 43.75, 4.375, 350.0),
+    ]
+}
+
+/// The model's rate, also when its name carries a date.
+pub fn credits_for(model: str) -> Option<Credits> {
+    for entry in rate_card() {
+        if model == entry.model || model.starts_with("${entry.model}-20") { return .Some(entry.credits) }
+    }
+    .None
+}
+
+/// `input` includes the cached tokens, as Codex reports it.
+pub fn codex_units(rate: Credits, input: u64, cached: u64, output: u64) -> f64 {
+    let fresh = if input > cached { input - cached } else { 0 }
+    (rate.input * fresh.to_f64() + rate.cached * cached.to_f64() + rate.output * output.to_f64()) / 1000000.0
+}

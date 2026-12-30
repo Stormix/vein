@@ -1,0 +1,273 @@
+namespace vein.grammars
+
+// The other languages. Capture names are those of `queries.blood`, plus `import.path`: the module an
+// import names, with the `import.name` captures of the same match.
+
+const JAVASCRIPT_QUERY: str = r"
+(function_declaration name: (identifier) @name) @def.function
+(generator_function_declaration name: (identifier) @name) @def.function
+(class_declaration name: (identifier) @name) @def.class
+(method_definition name: (property_identifier) @name) @def.method
+(field_definition property: (property_identifier) @name value: (arrow_function)) @def.method
+(variable_declarator name: (identifier) @name value: (arrow_function)) @def.function
+(variable_declarator name: (identifier) @name value: (function_expression)) @def.function
+(program (lexical_declaration (variable_declarator name: (identifier) @name) @def.variable))
+(program (export_statement (lexical_declaration (variable_declarator name: (identifier) @name) @def.variable)))
+(program (variable_declaration (variable_declarator name: (identifier) @name) @def.variable))
+
+(program (lexical_declaration (variable_declarator name: (object_pattern (shorthand_property_identifier_pattern) @name @def.variable))))
+(program (export_statement (lexical_declaration (variable_declarator name: (object_pattern (shorthand_property_identifier_pattern) @name @def.variable @export.self)))))
+(field_definition property: (property_identifier) @name) @def.field
+(pair key: (property_identifier) @name value: (arrow_function)) @def.method
+(pair key: (property_identifier) @name value: (function_expression)) @def.method
+(assignment_expression left: (member_expression property: (property_identifier) @name) @cjs.left right: (function_expression)) @def.function
+(assignment_expression left: (member_expression property: (property_identifier) @name) @cjs.left right: (arrow_function)) @def.function
+(assignment_expression left: (member_expression) @cjs.left right: (identifier) @cjs.whole)
+(assignment_expression left: (member_expression) @cjs.left right: (object (shorthand_property_identifier) @cjs.value))
+(assignment_expression left: (member_expression) @cjs.left right: (object (pair value: (identifier) @cjs.value)))
+
+(export_statement declaration: (_) @export)
+(export_statement 'default' declaration: (function_declaration name: (identifier) @export.default))
+(export_statement 'default' declaration: (class_declaration name: (identifier) @export.default))
+(export_statement 'default' value: (identifier) @export.default)
+(export_statement (export_clause (export_specifier name: (identifier) @export.listed alias: (identifier) @export.as)))
+(export_statement declaration: (lexical_declaration (variable_declarator) @export))
+(export_statement (export_clause (export_specifier name: (identifier) @export.name)))
+(export_statement value: (identifier) @export.name)
+
+(import_statement source: (string) @import.source) @import
+(export_statement source: (string) @import.source) @import
+(import_clause (identifier) @import.default)
+(import_specifier name: (identifier) @import.name)
+(namespace_import (identifier) @import.namespace)
+(export_specifier name: (identifier) @import.reexport)
+(namespace_export (identifier) @import.namespace)
+(export_statement '*' @import.star)
+(call_expression function: (import) arguments: (arguments (string) @import.source)) @import
+(call_expression function: (identifier) @require.fn arguments: (arguments . (string) @require.source))
+
+(call_expression function: (identifier) @ref.call)
+(call_expression function: (member_expression property: (property_identifier) @ref.call))
+(new_expression constructor: (identifier) @ref.call)
+(jsx_opening_element name: (identifier) @ref.element)
+(jsx_self_closing_element name: (identifier) @ref.element)
+(identifier) @ref.name
+(shorthand_property_identifier) @ref.name
+"
+
+const PYTHON_QUERY: str = r"
+(function_definition name: (identifier) @name) @def.function
+(class_definition name: (identifier) @name) @def.class
+(module (expression_statement (assignment left: (identifier) @name) @def.variable))
+(class_definition body: (block (expression_statement (assignment left: (identifier) @name) @def.variable)))
+
+(import_statement name: (dotted_name) @import.path)
+(import_statement name: (aliased_import name: (dotted_name) @import.path alias: (identifier) @import.alias))
+(import_from_statement module_name: (_) @import.path name: (dotted_name) @import.name)
+(import_from_statement module_name: (_) @import.path name: (aliased_import name: (dotted_name) @import.name alias: (identifier) @import.alias))
+(import_from_statement module_name: (_) @import.path (wildcard_import) @import.name)
+
+(call function: (identifier) @ref.call)
+(call function: (attribute attribute: (identifier) @ref.call))
+(identifier) @ref.name
+"
+
+const GO_QUERY: str = r"
+(function_declaration name: (identifier) @name) @def.function
+(method_declaration name: (field_identifier) @name) @def.method
+(method_elem name: (field_identifier) @name) @def.method
+(type_declaration (type_spec name: (type_identifier) @name type: (struct_type)) @def.struct)
+(type_declaration (type_spec name: (type_identifier) @name type: (interface_type)) @def.interface)
+(type_declaration (type_spec name: (type_identifier) @name) @def.type)
+(const_declaration (const_spec name: (identifier) @name) @def.constant)
+(source_file (var_declaration (var_spec name: (identifier) @name) @def.variable))
+(source_file (var_declaration (var_spec_list (var_spec name: (identifier) @name) @def.variable)))
+(type_declaration (type_alias name: (type_identifier) @name) @def.type)
+
+(import_spec path: (interpreted_string_literal) @import.path)
+
+(call_expression function: (identifier) @ref.call)
+(call_expression function: (selector_expression field: (field_identifier) @ref.call))
+(type_identifier) @ref.type
+(identifier) @ref.name
+"
+
+const C_QUERY: str = r"
+(function_definition declarator: (function_declarator declarator: (identifier) @name)) @def.function
+(function_definition declarator: (pointer_declarator declarator: (function_declarator declarator: (identifier) @name))) @def.function
+(struct_specifier name: (type_identifier) @name body: (_)) @def.struct
+(union_specifier name: (type_identifier) @name body: (_)) @def.struct
+(enum_specifier name: (type_identifier) @name body: (_)) @def.enum
+(type_definition declarator: (type_identifier) @name) @def.type
+(preproc_def name: (identifier) @name) @def.constant
+(preproc_function_def name: (identifier) @name) @def.macro
+
+(preproc_include path: (_) @import.path)
+
+(call_expression function: (identifier) @ref.call)
+(call_expression function: (field_expression field: (field_identifier) @ref.call))
+(type_identifier) @ref.type
+(identifier) @ref.name
+"
+
+/// C++ is C plus classes, namespaces and qualified names.
+const CPP_QUERY_EXTRA: str = r"
+(class_specifier name: (type_identifier) @name body: (_)) @def.class
+(namespace_definition name: (namespace_identifier) @name) @def.module
+(function_definition declarator: (function_declarator declarator: (field_identifier) @name)) @def.method
+(function_definition declarator: (function_declarator declarator: (qualified_identifier name: (identifier) @name))) @def.method
+(call_expression function: (qualified_identifier name: (identifier) @ref.call))
+"
+
+const CSHARP_QUERY: str = r"
+(class_declaration name: (identifier) @name) @def.class
+(record_declaration name: (identifier) @name) @def.class
+(struct_declaration name: (identifier) @name) @def.struct
+(interface_declaration name: (identifier) @name) @def.interface
+(enum_declaration name: (identifier) @name) @def.enum
+(method_declaration name: (identifier) @name) @def.method
+(namespace_declaration name: (_) @name) @def.module
+(constructor_declaration name: (identifier) @name) @def.method
+(property_declaration name: (identifier) @name) @def.field
+(field_declaration (variable_declaration (variable_declarator name: (identifier) @name) @def.field))
+(delegate_declaration name: (identifier) @name) @def.type
+
+(using_directive (qualified_name) @import.path)
+(using_directive (identifier) @import.path)
+
+(invocation_expression function: (identifier) @ref.call)
+(invocation_expression function: (member_access_expression name: (identifier) @ref.call))
+(object_creation_expression type: (identifier) @ref.call)
+(identifier) @ref.name
+"
+
+const JAVA_QUERY: str = r"
+(class_declaration name: (identifier) @name) @def.class
+(record_declaration name: (identifier) @name) @def.class
+(interface_declaration name: (identifier) @name) @def.interface
+(enum_declaration name: (identifier) @name) @def.enum
+(method_declaration name: (identifier) @name) @def.method
+(constructor_declaration name: (identifier) @name) @def.method
+
+(import_declaration (scoped_identifier) @import.path)
+
+(method_invocation name: (identifier) @ref.call)
+(object_creation_expression type: (type_identifier) @ref.call)
+(type_identifier) @ref.type
+(identifier) @ref.name
+"
+
+const KOTLIN_QUERY: str = r"
+(class_declaration (type_identifier) @name) @def.class
+(object_declaration (type_identifier) @name) @def.class
+(function_declaration (simple_identifier) @name) @def.function
+(source_file (property_declaration (variable_declaration (simple_identifier) @name)) @def.variable)
+
+(import_header (identifier) @import.path)
+
+(call_expression (simple_identifier) @ref.call)
+(call_expression (navigation_expression (navigation_suffix (simple_identifier) @ref.call)))
+(type_identifier) @ref.type
+(simple_identifier) @ref.name
+"
+
+const SWIFT_QUERY: str = r"
+(class_declaration name: (type_identifier) @name) @def.class
+(protocol_declaration name: (type_identifier) @name) @def.interface
+(function_declaration name: (simple_identifier) @name) @def.function
+
+(import_declaration (identifier) @import.path)
+
+(call_expression (simple_identifier) @ref.call)
+(call_expression (navigation_expression suffix: (navigation_suffix suffix: (simple_identifier) @ref.call)))
+(type_identifier) @ref.type
+(simple_identifier) @ref.name
+"
+
+const PHP_QUERY: str = r"
+(function_definition name: (name) @name) @def.function
+(method_declaration name: (name) @name) @def.method
+(class_declaration name: (name) @name) @def.class
+(interface_declaration name: (name) @name) @def.interface
+(trait_declaration name: (name) @name) @def.trait
+(enum_declaration name: (name) @name) @def.enum
+
+(namespace_use_clause (qualified_name) @import.path)
+
+(function_call_expression function: (name) @ref.call)
+(member_call_expression name: (name) @ref.call)
+(scoped_call_expression name: (name) @ref.call)
+(object_creation_expression (name) @ref.call)
+(name) @ref.name
+"
+
+const RUBY_QUERY: str = r"
+(method name: (_) @name) @def.method
+(singleton_method name: (_) @name) @def.method
+(class name: (constant) @name) @def.class
+(module name: (constant) @name) @def.module
+(program (assignment left: (constant) @name) @def.constant)
+
+(call method: (identifier) @require.fn arguments: (argument_list (string) @require.source))
+
+(call method: (identifier) @ref.call)
+(constant) @ref.type
+(identifier) @ref.name
+"
+
+const LUA_QUERY: str = r"
+(function_declaration name: (identifier) @name) @def.function
+(function_declaration name: (dot_index_expression field: (identifier) @name)) @def.function
+(function_declaration name: (method_index_expression method: (identifier) @name)) @def.method
+(assignment_statement (variable_list name: (dot_index_expression field: (identifier) @name)) (expression_list value: (function_definition))) @def.function
+
+(function_call name: (identifier) @require.fn arguments: (arguments (string) @require.source))
+
+(function_call name: (identifier) @ref.call)
+(function_call name: (dot_index_expression field: (identifier) @ref.call))
+(function_call name: (method_index_expression method: (identifier) @ref.call))
+(identifier) @ref.name
+"
+
+const BASH_QUERY: str = r"
+(function_definition name: (word) @name) @def.function
+(program (variable_assignment name: (variable_name) @name) @def.variable)
+
+(command name: (command_name (word) @ref.call))
+(command name: (command_name) @require.fn argument: (word) @require.source)
+(command name: (command_name) @require.fn argument: (string) @require.source)
+"
+
+const SQL_QUERY: str = r"
+(create_table (object_reference name: (identifier) @name)) @def.struct
+(create_view (object_reference name: (identifier) @name)) @def.type
+(create_function (object_reference name: (identifier) @name)) @def.function
+
+(relation (object_reference name: (identifier) @ref.name))
+"
+
+const HTML_QUERY: str = r"
+(attribute (attribute_name) @id.attribute (quoted_attribute_value (attribute_value) @name)) @def.element
+"
+
+const CSS_QUERY: str = r"
+(rule_set (selectors (class_selector (class_name) @name))) @def.rule
+(rule_set (selectors (id_selector (id_name) @name))) @def.rule
+(keyframes_statement (keyframes_name) @name) @def.rule
+(declaration (property_name) @name) @def.property
+"
+
+const JSON_QUERY: str = r"
+(document (object (pair key: (string (string_content) @name)) @def.key))
+"
+
+const YAML_QUERY: str = r"
+(stream (document (block_node (block_mapping (block_mapping_pair key: (flow_node) @name) @def.key))))
+"
+
+const TOML_QUERY: str = r"
+(document (table (bare_key) @name) @def.key)
+(document (table (dotted_key) @name) @def.key)
+(document (table_array_element (bare_key) @name) @def.key)
+(document (pair (bare_key) @name) @def.key)
+"

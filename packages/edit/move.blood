@@ -1,0 +1,213 @@
+namespace vein.edit
+
+/// `crate::a::b` for `src/a/b.rs`, relative to the folder that holds `src`.
+fn module_path(file: str) -> Option<str> {
+    let at = if file.starts_with("src/") { 4 } else {
+        let found: Option<u64> = try file.find("/src/")
+        let .Some(i) = found else { return .None }
+        i + 5
+    }
+    if !file.ends_with(".rs") { return .None }
+    let inner = file[at..file.len() - 3].clone()
+    let parts = inner.split("/")
+    let out: Vec<str> = ["crate"]
+    for i in 0..parts.len() {
+        let part = parts[i].clone()
+        let last = i + 1 == parts.len()
+        if last && (part == "mod" || (i == 0 && (part == "lib" || part == "main"))) { continue }
+        out.push(part)
+    }
+    .Some(std.text.join(out, "::"))
+}
+
+struct Moved {
+    name: str
+    old: str
+    new: str
+}
+
+fn parent_module(path: str) -> str {
+    let parts = path.split("::")
+    if parts.len() < 2 { return path.clone() }
+    path[0..path.len() - parts[parts.len() - 1].len() - 2].clone()
+}
+
+/// The ways a file in module `here` can write the module `old`.
+fn spellings(old: str, here: str) -> Vec<str> {
+    let out: Vec<str> = [old.clone()]
+    if here == "crate" && old.starts_with("crate::") {
+        out.push(old[7..old.len()].clone())
+        out.push("self::${old[7..old.len()]}")
+    } else if here != "crate" && parent_module(here) == parent_module(old) {
+        let parts = old.split("::")
+        out.push("super::${parts[parts.len() - 1]}")
+    }
+    out
+}
+
+/// `text` with the path `from` written as `to`, leaving longer paths that only end or start with it.
+fn replace_path(text: str, from: str, to: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let done: u64 = 0
+    for at in 0..text.len() {
+        let end = at + from.len()
+        if at < done || end > text.len() || !text.is_char_boundary(at) || !text.is_char_boundary(end) || text[at..end] != from { continue }
+        if at > 0 && (is_word(text.byte(at - 1)) || text.byte(at - 1) == ':') { continue }
+        if end < text.len() && is_word(text.byte(end)) { continue }
+        out.push_str(text[done..at])
+        out.push_str(to)
+        done = end
+    }
+    out.push_str(text[done..text.len()])
+    out.to_str() catch { std.Malformed { .. } => text.clone() }
+}
+
+/// Points this file's imports and paths of the moved item at its new module.
+fn repoint(content: str, moved: Moved, here: str, is_target: bool) -> str {
+    let text = content.clone()
+    for old in spellings(moved.old, here) {
+        text = repoint_one(text, Moved { name: moved.name.clone(), old: old.clone(), new: moved.new.clone() }, is_target)
+    }
+    text
+}
+
+fn repoint_one(content: str, moved: Moved, is_target: bool) -> str {
+    let name = moved.name.clone()
+    let old = moved.old.clone()
+    let new = moved.new.clone()
+    let out: Vec<str> = []
+    let imported = false
+    for line in lines_of(content) {
+        let text = line.trim().clone()
+        let public = if text.starts_with("pub use ") { "pub " } else { "" }
+        let body = if text.starts_with("pub use ") { text[8..text.len()].clone() } else if text.starts_with("use ") { text[4..text.len()].clone() } else { "" }
+        if body == "$old::$name;" {
+            imported = true
+            if !is_target { out.push("${indent_of(line)}${public}use $new::$name;${carriage(line)}") }
+            continue
+        }
+        let prefix = "$old::{"
+        if body.starts_with(prefix) && body.ends_with("};") {
+            let names: Vec<str> = []
+            let inner = body[prefix.len()..body.len() - 2].clone()
+            for n in inner.split(",") {
+                if !n.trim().is_empty() { names.push(n.trim().clone()) }
+            }
+            if names.contains(name) {
+                imported = true
+                names.retain { n => n != name }
+                if names.len() == 1 { out.push("${indent_of(line)}${public}use $old::${names[0]};${carriage(line)}") }
+                else if names.len() > 1 { out.push("${indent_of(line)}${public}use $old::{${std.text.join(names, ", ")}};${carriage(line)}") }
+                if !is_target { out.push("${indent_of(line)}${public}use $new::$name;${carriage(line)}") }
+                continue
+            }
+        }
+        out.push(replace_path(line, "$old::$name", "$new::$name"))
+    }
+    let text = joined(content, out)
+    let short_old = old.split("::")
+    let module = short_old[short_old.len() - 1].clone()
+    let qualified = "$module::$name"
+    if imported { text } else { replace_path(text, qualified, "$new::$name") }
+}
+
+/// Whether `name` appears in `content` without a path in front and without an import of it.
+fn needs_import(content: str, name: str) -> bool {
+    for line in lines_of(content) {
+        let text = line.trim()
+        if (text.starts_with("use ") || text.starts_with("pub use ")) && words(line).contains(name) { return false }
+    }
+    let bare = content.replace("::$name", "")
+    words(bare).contains(name)
+}
+
+/// Adds `line` after the file's leading inner comments, attributes and `mod` lines.
+fn add_use(content: str, line: str) -> str {
+    let lines = lines_of(content)
+    let at = loop (i: u64 = 0) {
+        if i >= lines.len() { break i }
+        let t = lines[i].trim()
+        let header = t.starts_with("//!") || t.starts_with("#!") || t.starts_with("mod ") || t.starts_with("pub mod ") || t.is_empty()
+        if !header { break i }
+        continue(i + 1)
+    }
+    let out: Vec<str> = []
+    for i in 0..at {
+        out.push(lines[i].clone())
+    }
+    out.push("$line${if lines.is_empty() { "" } else { carriage(lines[0]) }}")
+    for i in at..lines.len() {
+        out.push(lines[i].clone())
+    }
+    joined(content, out)
+}
+
+/// rust-analyzer cannot move an item, so this cuts it, appends it to the target module and points
+/// the imports at its new home.
+fn move_rust(job: Job, mut pool: vein.lsp.Pool, file: str, name: str, target: str) -> Vec<vein.lsp.Rewrite> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { Refused } {
+    let span = span_of(job, mut pool, file, name)?
+    let others = mentioning(job.root, file, name)?
+    let uses = vein.lsp.references(mut pool, job.root, span.name_at, others, job.budget_ms) catch { why => fail refused(why) }
+    let from = vein.lsp.full_path(job.root, file)
+    let to = vein.lsp.full_path(job.root, target)
+    let .Some(source) = read_file(from)? else { fail Refused { what: "$file does not exist" } }
+    let .Some(destination) = read_file(to)? else { fail Refused { what: "$target must already be a module of the crate" } }
+    let .Some(old) = module_path(vein.lsp.short_path(job.root, from)) else { fail Refused { what: "$file is not under src/" } }
+    let .Some(new) = module_path(vein.lsp.short_path(job.root, to)) else { fail Refused { what: "$target is not under src/" } }
+    let moved = Moved { name: name.clone(), old, new }
+    whole_lines(source, span)?
+    let lines = lines_of(source)
+    let top = attached_start(lines, span.first_line - 1)
+    if indent_of(lines[span.first_line - 1]) != "" { fail Refused { what: "only top-level items can be moved" } }
+    let item: Vec<str> = []
+    for i in top..span.last_line {
+        let line = lines[i].clone()
+        let starts = i >= span.first_line - 1 && i < span.name_at.line
+        let private = starts && (line.starts_with("fn ") || line.starts_with("struct ") || line.starts_with("enum ") || line.starts_with("const ") || line.starts_with("trait ") || line.starts_with("type "))
+        item.push(if private { "pub(crate) $line" } else { line })
+    }
+    let left = without_span(source, span, Target { root: job.root.clone(), file: file.clone(), name: name.clone() })?
+    left = repoint(left, moved, moved.old, false)
+    if needs_import(left, name) { left = add_use(left, "use ${moved.new}::$name;") }
+    let grown = repoint(destination, moved, moved.new, true)
+    if !grown.is_empty() && !grown.ends_with("\n") { grown.push("\n") }
+    if !grown.is_empty() { grown.push("\n") }
+    grown.push(std.text.join(item, "\n"))
+    grown.push("\n")
+    let out: Vec<vein.lsp.Rewrite> = [
+        vein.lsp.Rewrite { file: from.clone(), before: .Some(source), after: .Some(left) },
+        vein.lsp.Rewrite { file: to.clone(), before: .Some(destination), after: .Some(grown) },
+    ]
+    let seen: Vec<str> = [vein.lsp.path_key(from), vein.lsp.path_key(to)]
+    for u in uses {
+        let path = vein.lsp.full_path(job.root, u.file)
+        if seen.contains(vein.lsp.path_key(path)) { continue }
+        seen.push(vein.lsp.path_key(path))
+        let .Some(content) = read_file(path)? else { continue }
+        let here = module_path(vein.lsp.short_path(job.root, path)) ?? "crate"
+        let after = repoint(content, moved, here, false)
+        if after != content { out.push(vein.lsp.Rewrite { file: path, before: .Some(content), after: .Some(after) }) }
+    }
+    out
+}
+
+/// Moves the top-level definition `name` from `file` into `target` and updates imports.
+pub fn move_symbol(job: Job, mut pool: vein.lsp.Pool, file: str, name: str, target: str) -> Vec<Change> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { Refused } {
+    let _ = vein.lsp.confine(job.root, target) catch { vein.lsp.Outside { why } => fail Refused { what: why.clone() } }
+    let language = vein.lsp.language_of(file) ?? ""
+    let rewrites = if language == "rust" {
+        move_rust(job, mut pool, file, name, target)?
+    } else if language == "typescript" {
+        let span = span_of(job, mut pool, file, name)?
+        let selection = vein.lsp.Selection {
+            file: file.clone(),
+            start: vein.lsp.Location { file: file.clone(), line: span.first_line, column: span.first_column },
+            end: vein.lsp.Location { file: file.clone(), line: span.last_line, column: span.last_column },
+        }
+        let steps = try vein.lsp.move_symbol(mut pool, job.root, selection, target, job.budget_ms)
+        planned(job.root, steps)?
+    } else {
+        fail Refused { what: "moving a symbol is supported for TypeScript, JavaScript and Rust" }
+    }
+    finish(job, "move of $name", rewrites)?
+}

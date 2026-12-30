@@ -1,0 +1,54 @@
+namespace vein.lsp
+
+priv fn mklink(flag: str, link: str, target: str) -> bool needs { std.sys.Process } {
+    let windows = link.replace("/", "\\")
+    let goal = target.replace("/", "\\")
+    let cmd = std.sys.Command.win_shell("cmd.exe", "mklink $flag \"$windows\" \"$goal\"")
+    cmd.stdout = .Null
+    cmd.stderr = .Null
+    try {
+        let _ = std.sys.Process.run(cmd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+        std.sys.Nonzero { .. } => false
+    }
+}
+
+priv fn refused(root: str, path: str) -> bool needs { std.sys.Fs } {
+    let answer: Result<str, Outside> = try confine(root, path)
+    answer.is_err()
+}
+
+test "only plain files inside the project can be edited" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-lsp")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = slashed(tmp.path())
+        let root = "$base/proj"
+        for dir in ["$root/src", "$root/node_modules/pkg", "$root/.git", "$root/LongDirectoryName", "$base/proj-sibling", "$base/outside"] {
+            std.sys.Fs.make_dir_all(dir)?
+        }
+        std.sys.write_text("$root/src/a.ts", "x")?
+        std.sys.write_text("$root/LongDirectoryName/a.ts", "x")?
+        std.sys.write_text("$base/outside/out.ts", "x")?
+        let linked = mklink("/J", "$root/link", "$base/outside")
+        assert linked
+        for path in ["src/a.ts", "src/new.ts", "new/deeper/new.ts", "$root/SRC/A.TS"] {
+            assert !refused(root, path)
+        }
+        for path in [
+            "node_modules/pkg/index.ts", "Node_Modules/pkg/index.ts", ".git/config", "link/out.ts", "link/new.ts",
+            "..", "sub/..", "src/../../x.ts", "src/./a.ts", "src/a.ts::$$DATA", "src/a.ts:stream", "untitled:x.ts", "C:foo.ts",
+            "$base/proj-sibling/x.ts", "$base/outside/out.ts", "src/a.ts.", "src /a.ts",
+        ] {
+            assert refused(root, path)
+        }
+        // Volumes can have short names turned off, and then this entry does not exist.
+        if std.sys.Fs.exists("$root/LONGDI~1/a.ts")? { assert refused(root, "LONGDI~1/a.ts") }
+        for path in ["node_modules/pkg/index.ts", "link/out.ts", "$base/proj-sibling/x.ts"] {
+            let planned: Result<Vec<Rewrite>, Unavailable> = try preview(root, [Step.Create(path.clone())])
+            assert planned.is_err()
+        }
+    }
+}

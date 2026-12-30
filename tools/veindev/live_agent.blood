@@ -1,0 +1,401 @@
+namespace veindev
+
+/// What one agent run used, read from the files it left in its throwaway home.
+pub struct Usage {
+    pub models: Vec<str>
+    pub effort: str
+    pub input: u64
+    pub cache_write: u64
+    pub cached: u64
+    pub output: u64
+    pub units: f64
+    pub turns: u64
+    pub tool_calls: u64
+    pub vein_calls: u64
+    pub cut_results: u64
+    pub asked_again: u64
+    pub looked_outside: bool
+    pub rate_limited: bool
+    /// The agent said it was done.
+    pub finished: bool
+}
+
+pub fn Usage.none() -> Usage {
+    Usage { models: [], effort: "", input: 0, cache_write: 0, cached: 0, output: 0, units: 0.0, turns: 0, tool_calls: 0, vein_calls: 0, cut_results: 0, asked_again: 0, looked_outside: false, rate_limited: false, finished: false }
+}
+
+/// What to look for while reading a run.
+pub struct Watched {
+    /// Where Vein saves what it cut, with `/`.
+    pub outputs: str
+    /// The repository the task was copied from, with `/`.
+    pub source: str
+}
+
+struct Seen {
+    cut_inputs: Set<str>
+    inputs: Map<str, str>
+}
+
+fn slashed(text: str) -> str { text.replace("\\\\", "/").replace("\\", "/") }
+
+fn saw_call(id: str, input: str, watched: Watched, mut seen: Seen, mut u: Usage) {
+    u.tool_calls += 1
+    if input.starts_with("mcp__vein__") { u.vein_calls += 1 }
+    let flat = slashed(input)
+    if !watched.source.is_empty() && flat.contains(watched.source) { u.looked_outside = true }
+    if (!watched.outputs.is_empty() && flat.contains(watched.outputs)) || seen.cut_inputs.contains(input) { u.asked_again += 1 }
+    seen.inputs.insert(id.clone(), input.clone())
+}
+
+fn saw_result(id: str, text: str, mut seen: Seen, mut u: Usage) {
+    if !text.contains("[vein: ") { return }
+    u.cut_results += 1
+    if seen.inputs.lookup(id) is .Some(input) { let _ = seen.cut_inputs.insert(input) }
+}
+
+fn is_rate_limit(text: str) -> bool {
+    text.contains("429") || text.contains("rate limit") || text.contains("rate_limit") || text.contains("usage limit")
+}
+
+fn add_model(mut models: Vec<str>, name: str) {
+    if !name.is_empty() && name != "<synthetic>" && !models.contains(name) { models.push(name.clone()) }
+}
+
+/// Claude Code's `stream-json` output. Its final line totals every model the run used.
+pub fn claude_usage(stream: str, watched: Watched) -> Usage {
+    let u = Usage.none()
+    let seen = Seen { cut_inputs: Set.new(), inputs: Map.new() }
+    for line in stream.lines() {
+        let r = try claude_event(line, watched, mut seen, mut u)
+        if r.is_err() { continue }
+    }
+    u
+}
+
+fn claude_event(line: str, watched: Watched, mut seen: Seen, mut u: Usage) fails { std.json.Bad } {
+    let c = std.json.Cursor.new(line)
+    let kind = c.str_or("type", "")?
+    if kind == "result" {
+        u.turns = c.u64_or("num_turns", 0)?
+        if c.bool_or("is_error", false)? {
+            if is_rate_limit(line) { u.rate_limited = true }
+        } else {
+            u.finished = true
+        }
+        let .Some(models) = c.opt_field("modelUsage")? else { return }
+        let fields = models
+        while fields.next_field()? is .Some(f) {
+            add_model(mut u.models, f.key_str()?)
+            let input = f.value.u64_or("inputTokens", 0)?
+            let write = f.value.u64_or("cacheCreationInputTokens", 0)?
+            let cached = f.value.u64_or("cacheReadInputTokens", 0)?
+            let output = f.value.u64_or("outputTokens", 0)?
+            u.input += input
+            u.cache_write += write
+            u.cached += cached
+            u.output += output
+            u.units = u.units + vein.planuse.claude_units(input, write, cached, output)
+        }
+        return
+    }
+    if kind != "assistant" && kind != "user" { return }
+    let .Some(message) = c.opt_field("message")? else { return }
+    let .Some(content) = message.opt_field("content")? else { return }
+    if content.kind()? is .Array {} else { return }
+    let items = content
+    while items.next_elem()? is .Some(item) {
+        let what = item.str_or("type", "")?
+        if what == "tool_use" {
+            let input = if item.opt_field("input")? is .Some(v) { vein.harness.raw_text(v)? } else { "{}" }
+            saw_call(item.str_or("id", "")?, "${item.str_or("name", "")?} $input", watched, mut seen, mut u)
+        } else if what == "tool_result" {
+            let text = if item.opt_field("content")? is .Some(v) { vein.harness.raw_text(v)? } else { "" }
+            saw_result(item.str_or("tool_use_id", "")?, text, mut seen, mut u)
+        }
+    }
+}
+
+/// One Codex rollout file from the run's home: its own thread's totals and calls. A run with
+/// subagents has one file each, so results add up across them.
+pub fn codex_usage(rollout: str, watched: Watched, mut u: Usage) {
+    let seen = Seen { cut_inputs: Set.new(), inputs: Map.new() }
+    let total = Totals { input: 0, cache_write: 0, cached: 0, output: 0, seen: 0, model: "" }
+    for line in rollout.lines() {
+        let r = try codex_event(line, watched, mut seen, mut total, mut u)
+        if r.is_err() { continue }
+    }
+    u.input += if total.input > total.cached { total.input - total.cached } else { 0 }
+    u.cache_write += total.cache_write
+    u.cached += total.cached
+    u.output += total.output
+}
+
+struct Totals {
+    input: u64
+    cache_write: u64
+    cached: u64
+    output: u64
+    seen: u64
+    model: str
+}
+
+fn codex_event(line: str, watched: Watched, mut seen: Seen, mut total: Totals, mut u: Usage) fails { std.json.Bad } {
+    let c = std.json.Cursor.new(line)
+    let kind = c.str_or("type", "")?
+    let .Some(payload) = c.opt_field("payload")? else { return }
+    let what = payload.str_or("type", "")?
+    if kind == "turn_context" {
+        total.model = payload.str_or("model", total.model)?
+        u.effort = payload.str_or("effort", u.effort)?
+        add_model(mut u.models, total.model)
+    } else if what == "token_count" {
+        let .Some(info) = payload.opt_field("info")? else { return }
+        if info.kind()? is .Object {} else { return }
+        let all = info.field("total_token_usage")?
+        let tokens = all.u64_or("total_tokens", 0)?
+        if tokens == total.seen { return }
+        total.seen = tokens
+        total.input = all.u64_or("input_tokens", 0)?
+        total.cache_write = all.u64_or("cache_write_input_tokens", 0)?
+        total.cached = all.u64_or("cached_input_tokens", 0)?
+        total.output = all.u64_or("output_tokens", 0)?
+        u.turns += 1
+        let last = info.field("last_token_usage")?
+        if vein.planuse.credits_for(total.model) is .Some(rate) {
+            u.units = u.units + vein.planuse.codex_units(rate, last.u64_or("input_tokens", 0)?, last.u64_or("cached_input_tokens", 0)?, last.u64_or("output_tokens", 0)?)
+        }
+    } else if what == "item_completed" {
+        // Calls made from inside a script show up only here. `vein_hook` is Vein's own.
+        let .Some(item) = payload.opt_field("item")? else { return }
+        if item.str_or("type", "")? == "McpToolCall" && item.str_or("server", "")? == "vein" && item.str_or("tool", "")? != "vein_hook" {
+            u.vein_calls += 1
+        }
+    } else if what == "function_call" || what == "custom_tool_call" {
+        let input = payload.str_or(if what == "function_call" { "arguments" } else { "input" }, "")?
+        saw_call(payload.str_or("call_id", "")?, "${payload.str_or("name", "")?} $input", watched, mut seen, mut u)
+    } else if what == "function_call_output" || what == "custom_tool_call_output" {
+        let text = if payload.opt_field("output")? is .Some(v) { vein.harness.raw_text(v)? } else { "" }
+        saw_result(payload.str_or("call_id", "")?, text, mut seen, mut u)
+    }
+}
+
+/// Codex's `--json` output says whether the run ended well.
+pub fn codex_outcome(stream: str, mut u: Usage) {
+    for line in stream.lines() {
+        let found: Option<str> = try event_type(line)
+        let kind = found ?? ""
+        if kind == "turn.completed" { u.finished = true }
+        if kind == "turn.failed" || kind == "error" {
+            u.finished = false
+            if is_rate_limit(line) { u.rate_limited = true }
+        }
+    }
+}
+
+fn event_type(line: str) -> str fails { std.json.Bad } {
+    std.json.Cursor.new(line).str_or("type", "")?
+}
+
+pub fn status_of(u: Usage, ended: Ended) -> str {
+    if ended.timed_out { "timeout" }
+    else if u.rate_limited && !u.finished { "rate-limited" }
+    else if !u.finished || !ended.exited_well { "crash" }
+    else { "ok" }
+}
+
+@derive(Copy)
+pub struct Ended {
+    pub timed_out: bool
+    pub exited_well: bool
+    pub ms: u64
+}
+
+struct Launch {
+    agent: str
+    model: str
+    hooks: bool
+    prompt: str
+    repo: str
+    dir: str
+    limit_ms: u64
+}
+
+/// Starts the agent headless in `repo` with the task on stdin and its output in files.
+fn start_agent(launch: Launch, env: Vec<str>) -> Ended needs { std.sys.Process, std.sys.Clock } {
+    let Launch { agent, model, hooks, prompt, repo, dir, limit_ms } = launch
+    let cmd = if agent == "claude" {
+        let c = std.sys.command("claude.exe")
+        for a in ["-p", "--output-format", "stream-json", "--verbose", "--dangerously-skip-permissions", "--setting-sources", "user"] { std.sys.arg(mut c, a) }
+        c
+    } else {
+        let c = std.sys.command("codex.exe")
+        for a in ["exec", "--json", "--dangerously-bypass-approvals-and-sandbox", "--skip-git-repo-check"] { std.sys.arg(mut c, a) }
+        if hooks { std.sys.arg(mut c, "--dangerously-bypass-hook-trust") }
+        c
+    }
+    if !model.is_empty() {
+        std.sys.arg(mut cmd, "--model")
+        std.sys.arg(mut cmd, model)
+    }
+    if agent == "codex" { std.sys.arg(mut cmd, "-") }
+    cmd.cwd = repo.clone()
+    cmd.env = .Some(env.clone())
+    let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .File { path: std.path.join(dir, "stdout.jsonl"), append: true }, stderr: .File { path: std.path.join(dir, "stderr.txt"), append: true }, own_group: true, reset_sigpipe: true }
+    let started = std.sys.Clock.now()
+    let ended = try {
+        let child = std.sys.spawn_io(cmd, options)?
+        let wrote = try child.write_all(prompt)
+        child.close_stdin()
+        let sent = wrote.is_ok()
+        let exit: Option<std.sys.Exit> = within(move child, limit_ms)
+        if exit is .Some(status) {
+            Ended { timed_out: false, exited_well: sent && status is .Code { code: 0 }, ms: 0 }
+        } else {
+            Ended { timed_out: true, exited_well: false, ms: 0 }
+        }
+    } catch {
+        std.sys.IoError { .. } => Ended { timed_out: false, exited_well: false, ms: 0 }
+    }
+    Ended { ms: (std.sys.Clock.now() - started) / 1000000, ..ended }
+}
+
+const GRAPH_WAIT_NS: u64 = 300000000000
+
+/// Asks for the project map until the graph can answer, and says how long that took. The graph
+/// is built before the agent starts, so its time is reported apart from the run's.
+fn graph_build(program: str, repo: str, env: Vec<str>) -> Option<u64> needs { std.sys.Process, std.sys.Clock } {
+    let cmd = std.sys.command(program)
+    std.sys.arg(mut cmd, "mcp")
+    cmd.cwd = repo.clone()
+    cmd.env = .Some(env.clone())
+    let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: false, reset_sigpipe: true }
+    let started = std.sys.Clock.now()
+    let took: Option<u64> = .None
+    try {
+        let child = std.sys.spawn_io(cmd, options)?
+        let buf = std.bytes.Bytes.new()
+        while std.sys.Clock.now() - started < GRAPH_WAIT_NS {
+            let wrote = try child.write_all("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"map\",\"arguments\":{}}}\n")
+            if wrote.is_err() || !read_reply(mut child, mut buf) { break }
+            if (buf.to_str() ?? "").contains("\"isError\":false") {
+                took = .Some((std.sys.Clock.now() - started) / 1000000)
+                break
+            }
+            std.sys.Clock.sleep(std.time.millis(500))
+        }
+        std.sys.IoChild.abort(move child)
+    } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    took
+}
+
+fn rollouts(dir: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    let listed: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => [] }
+    for entry in listed {
+        let path = std.path.join(dir, entry.name)
+        if entry.kind == .Dir { rollouts(path, mut out) }
+        else if entry.name.ends_with(".jsonl") { out.push(path) }
+    }
+}
+
+/// The task as the agent gets it.
+pub fn agent_prompt(task: Task) -> str {
+    "${task.prompt}\n\nWork only inside the current directory. Make the change and check it yourself. Do not commit."
+}
+
+/// `vein install` writes the program's own path into the home, so it has to be a full one.
+fn absolute(path: str) -> str needs { std.sys.Process } {
+    if vein.harness.is_absolute(path) { return path.clone() }
+    let root = git(["rev-parse", "--show-toplevel"]) ?? ""
+    if root.trim().is_empty() { path.clone() } else { std.path.join(root.trim(), path) }
+}
+
+/// Sets up a copy of the task and a home, runs the agent once and grades what it left.
+fn one_run(options: LiveOptions, task: Task, agent: str, side: str, attempt: u64) -> RunRecord needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let record = RunRecord {
+        task: task.id.clone(), agent: agent.clone(), side: side.clone(), attempt, status: "crash", passed: false, models: "", effort: "",
+        input: 0, cache_write: 0, cached: 0, output: 0, plan_units: 0.0, wall_ms: 0, turns: 0, tool_calls: 0,
+        vein_calls: 0, cut_results: 0, asked_again: 0, graph_ms: .None, looked_outside: false,
+    }
+    let stamp = std.sys.Clock.now() / 1000000
+    let dir = std.path.join(options.out, "runs/${task.id}-$agent-$side-$attempt-$stamp")
+    let repo = std.path.join(dir, "repo")
+    let home = std.path.join(dir, "home")
+    let vein_home = std.path.join(dir, "vein")
+    let with_vein = side == "with"
+    if !checkout(task.repo, task.parent, repo) {
+        say("  could not check out the task")
+        return record
+    }
+    let log = std.path.join(dir, "setup.log")
+    if !task.setup.is_empty() && !shell(task.setup, repo, log, SETUP_LIMIT_MS, agent_env("", "", "")) {
+        say("  setup failed, see $log")
+        return record
+    }
+    let from = if agent == "claude" { options.claude_from.clone() } else { options.codex_from.clone() }
+    if !make_home(Home { agent: agent.clone(), from, to: home.clone(), env_key: options.env_key.clone() }) {
+        say("  could not make the home")
+        return record
+    }
+    let env = agent_env(if agent == "claude" { home.clone() } else { "" }, if agent == "codex" { home.clone() } else { "" }, if with_vein { vein_home.clone() } else { "" })
+    let program = absolute(options.vein)
+    if with_vein {
+        let flag = if agent == "claude" { "--claude-home" } else { "--codex-home" }
+        let installed = run_vein(program, ["install", flag.clone(), home.clone(), "--yes", "--no-service"], env)
+            && run_vein(program, ["service", "start"], env)
+        if !installed {
+            say("  could not install or start Vein from $program")
+            return record
+        }
+    }
+    if with_vein { record.graph_ms = graph_build(program, repo, env) }
+    let model = if agent == "claude" { options.claude_model.clone() } else { options.codex_model.clone() }
+    let ended = start_agent(Launch { agent: agent.clone(), model, hooks: with_vein, prompt: agent_prompt(task), repo: repo.clone(), dir: dir.clone(), limit_ms: task.agent_minutes * 60000 }, env)
+    if with_vein && !run_vein(program, ["service", "stop"], env) { say("  the service did not stop") }
+    let watched = Watched { outputs: if with_vein { slashed(std.path.join(vein_home, "outputs")) } else { "" }, source: slashed(task.repo) }
+    let stream = std.sys.Fs.read_text(std.path.join(dir, "stdout.jsonl")) ?? ""
+    let usage = if agent == "claude" {
+        claude_usage(stream, watched)
+    } else {
+        let u = Usage.none()
+        let files: Vec<str> = []
+        rollouts(std.path.join(home, "sessions"), mut files)
+        for file in files { codex_usage(std.sys.Fs.read_text(file) ?? "", watched, mut u) }
+        codex_outcome(stream, mut u)
+        u
+    }
+    let graded = grade(task, repo, std.path.join(dir, "test.log"), agent_env("", "", ""))
+    record.status = status_of(usage, ended)
+    record.passed = graded.passed
+    record.models = std.text.join(usage.models, ",")
+    record.effort = if agent == "claude" { vein.harness.string_at(std.sys.Fs.read_text(std.path.join(home, "settings.json")) ?? "", "effortLevel") ?? "" } else { usage.effort.clone() }
+    record.input = usage.input
+    record.cache_write = usage.cache_write
+    record.cached = usage.cached
+    record.output = usage.output
+    record.plan_units = usage.units
+    record.wall_ms = ended.ms
+    record.turns = usage.turns
+    record.tool_calls = usage.tool_calls
+    record.vein_calls = usage.vein_calls
+    record.cut_results = usage.cut_results
+    record.asked_again = usage.asked_again
+    record.looked_outside = usage.looked_outside
+    record
+}
+
+fn run_vein(program: str, args: Vec<str>, env: Vec<str>) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    cmd.env = .Some(env.clone())
+    std.sys.timeout(mut cmd, 60000000000)
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true }
+    try {
+        let child = std.sys.spawn_io(cmd, options)?
+        std.sys.IoChild.close_exit(move child)? is .Code { code: 0 }
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}

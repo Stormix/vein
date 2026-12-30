@@ -1,0 +1,379 @@
+namespace vein.grammars
+
+test "languages are found by file extension" {
+    assert language_for("src/App.TSX") == .Some(.Tsx)
+    assert language_for("a/b/lib.rs") == .Some(.Rust)
+    assert language_for("main.blood") == .Some(.Blood)
+    assert language_for("x.d.ts") == .Some(.TypeScript)
+    assert language_for("Makefile") == .None
+    assert language_for("notes.xyz") == .None
+}
+
+const TS_SAMPLE: str = r"import def, { makeWidget as build, type Shape } from './widget'
+import type { Config } from './config'
+import * as path from 'node:path'
+export * from './barrel'
+export { helper } from './helper'
+const fs = require('node:fs')
+
+export class Panel {
+    render(shape: Shape): void {
+        build(path.join('a'))
+    }
+}
+
+export const toTitle = (s: string): string => s
+const LIMIT = 3
+
+export function open(
+    config: Config,
+): Panel {
+    return new Panel()
+}
+"
+
+test "TypeScript definitions have kinds, line ranges, export marks and signatures" {
+    provide { TreeSitter } {
+        let facts = parse(.TypeScript, TS_SAMPLE)?
+        let got: Vec<str> = []
+        for d in facts.definitions { got.push("${d.kind} ${d.name} ${d.first_line}-${d.last_line} ${d.exported}") }
+        assert std.text.join(got, "; ") == "class Panel 8-12 true; method render 9-11 false; function toTitle 14-14 true; variable LIMIT 15-15 false; function open 17-21 true"
+        assert facts.definitions[4].signature == "export function open( config: Config, ): Panel"
+    }
+}
+
+test "TypeScript imports keep names, aliases, type-only marks and re-exports" {
+    provide { TreeSitter } {
+        let facts = parse(.TypeScript, TS_SAMPLE)?
+        let got: Vec<str> = []
+        for i in facts.imports {
+            let names: Vec<str> = []
+            for n in i.names { names.push("${n.name}:${n.local}:${n.type_only}") }
+            got.push("${i.source} [${std.text.join(names, " ")}] ${i.reexport} ${i.star}")
+        }
+        assert std.text.join(got, "; ") == "./widget [default:def:false makeWidget:build:false Shape:Shape:true] false false; ./config [Config:Config:true] false false; node:path [*:path:false] false false; ./barrel [] true true; ./helper [helper:helper:false] true false; node:fs [] false false"
+    }
+}
+
+test "TypeScript calls and type uses are mentioned with their lines" {
+    provide { TreeSitter } {
+        let facts = parse(.TypeScript, TS_SAMPLE)?
+        let calls: Vec<str> = []
+        for m in facts.mentions {
+            if m.kind == .Call { calls.push("${m.name}@${m.line}") }
+        }
+        assert std.text.join(calls, " ") == "require@6 build@10 join@10 Panel@20"
+        assert facts.mentions.filter { m => m.name == "Config" && m.kind == .Type }.len() == 1
+    }
+}
+
+test "TSX elements that name components count as calls and HTML tags do not" {
+    provide { TreeSitter } {
+        let facts = parse(.Tsx, "export function App() {\n  return <div><Panel title=\"x\" /></div>\n}\n")?
+        let calls: Vec<str> = []
+        for m in facts.mentions {
+            if m.kind == .Call { calls.push(m.name.clone()) }
+        }
+        assert std.text.join(calls, " ") == "Panel"
+        assert facts.definitions.len() == 1
+    }
+}
+
+const RUST_SAMPLE: str = r"use crate::store::{self, Database, Row as Line, query::*};
+pub use super::widget::Widget;
+mod helpers;
+
+pub struct Panel {
+    rows: Vec<Line>,
+}
+
+impl Panel {
+    pub fn open(path: &str) -> Self {
+        let db = Database::open(path);
+        db.rows();
+        println!(x);
+        helpers::load()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    fn check() {}
+}
+"
+
+test "Rust definitions have kinds, line ranges and visibility" {
+    provide { TreeSitter } {
+        let got: Vec<str> = []
+        for d in parse(.Rust, RUST_SAMPLE)?.definitions { got.push("${d.kind} ${d.name} ${d.first_line}-${d.last_line} ${d.exported}") }
+        assert std.text.join(got, "; ") == "module helpers 3-3 false; struct Panel 5-7 true; impl Panel 9-16 false; method open 10-15 true; module tests 19-21 false; function check 20-20 false"
+    }
+}
+
+test "Rust use trees and mod lines become imports" {
+    provide { TreeSitter } {
+        let got: Vec<str> = []
+        for i in parse(.Rust, RUST_SAMPLE)?.imports {
+            let names: Vec<str> = []
+            for n in i.names { names.push("${n.name}:${n.local}") }
+            got.push("${i.source} [${std.text.join(names, " ")}] ${i.reexport} ${i.star} ${i.child_module}")
+        }
+        assert std.text.join(got, "; ") == "helpers [] false false true; crate::store [self:store Database:Database Row:Line] false false false; crate::store::query [] false true false; super::widget [Widget:Widget] true false false"
+    }
+}
+
+test "Rust calls include paths, methods and macros" {
+    provide { TreeSitter } {
+        let calls: Vec<str> = []
+        for m in parse(.Rust, RUST_SAMPLE)?.mentions {
+            if m.kind == .Call { calls.push(m.name.clone()) }
+        }
+        assert std.text.join(calls, " ") == "open rows println load"
+    }
+}
+
+test "outline gives names, kinds and line ranges" {
+    provide { TreeSitter } {
+        let rows = outline(.Rust, "fn one() {\n}\n\nenum Two { A }\n")?
+        assert rows == [Outline { name: "one", kind: "function", first_line: 1, last_line: 2 }, Outline { name: "Two", kind: "enum", first_line: 4, last_line: 4 }, Outline { name: "A", kind: "constant", first_line: 4, last_line: 4 }]
+    }
+}
+
+test "broken code still gives what parsed" {
+    provide { TreeSitter } {
+        let rows = outline(.TypeScript, "function ok() {}\nfunction broken( {\n")?
+        assert rows.len() >= 1 && rows[0].name == "ok"
+    }
+}
+
+test "a language without a grammar says so" {
+    provide { TreeSitter } {
+        assert !supported(.Markdown)
+        assert (try outline(.Markdown, "# x")).is_err()
+    }
+}
+
+fn names_in(source: str) -> u64 needs { TreeSitter } {
+    let rows = outline(.TypeScript, source) ?? []
+    rows.len()
+}
+
+test "two threads parse at the same time" {
+    provide { TreeSitter, std.tasks.PoolTasks } {
+        scope {
+            let a = fork { names_in("function one() {}\n") }
+            let b = fork { names_in("function two() {}\nfunction three() {}\n") }
+            assert std.tasks.Task.join_ok(move a) == 1
+            assert std.tasks.Task.join_ok(move b) == 2
+        }
+    }
+}
+
+// One made-up source file per language, in `tests/fixtures/repos/languages`.
+
+fn read_fixture(name: str) -> Facts needs { TreeSitter, std.sys.Fs } fails { std.sys.IoError, std.Malformed, vein.protocol.NotReady } {
+    let language = language_for(name) ?? .Markdown
+    parse(language, std.sys.Fs.read_text("tests/fixtures/repos/languages/$name")?)?
+}
+
+/// `kind name first-last` of every definition, `+` for one other files can see; then the imported
+/// modules; then the calls.
+fn summary(facts: Facts) -> str {
+    let defs: Vec<str> = []
+    for d in facts.definitions {
+        let mark = if d.exported { "+" } else { "" }
+        defs.push("$mark${d.kind} ${d.name} ${d.first_line}-${d.last_line}")
+    }
+    let imports: Vec<str> = []
+    for i in facts.imports { imports.push(i.source.clone()) }
+    let calls: Vec<str> = []
+    for m in facts.mentions {
+        if m.kind == .Call { calls.push(m.name.clone()) }
+    }
+    "${std.text.join(defs, ", ")} | ${std.text.join(imports, " ")} | ${std.text.join(calls, " ")}"
+}
+
+test "TypeScript, TSX and JavaScript files give symbols, imports and calls" {
+    provide { TreeSitter, std.sys.Host } {
+        assert summary(read_fixture("app.js")?) == "+class Cart 2-4, method add 3-3, +function total 5-5, function hidden 6-6 | ./helper | helper"
+    }
+}
+
+test "Rust, Go and Python files give symbols, imports and calls" {
+    provide { TreeSitter, std.sys.Host } {
+        assert summary(read_fixture("app.go")?) == "+struct Cart 5-7, +interface Store 9-11, +method Load 10-10, +constant Limit 13-13, +method Add 15-17, function helper 19-19 | example.com/shop/price | Of"
+        assert summary(read_fixture("app.py")?) == "+variable LIMIT 4-4, +class Cart 7-9, +method add 8-9, function _private 12-13 | os.path .models | append User"
+    }
+}
+
+test "C, C++, C#, Java, Kotlin and Swift files give symbols, imports and calls" {
+    provide { TreeSitter, std.sys.Host } {
+        assert summary(read_fixture("app.c")?) == "+constant LIMIT 2-3, +struct cart 4-6, +type item_id 8-8, function hidden 10-10, +function cart_add 12-14 | shop.h | hidden"
+        assert summary(read_fixture("app.cpp")?) == "+module shop 3-11, +class Cart 5-9, +method add 7-7 | <vector> | push_back"
+        assert summary(read_fixture("app.cs")?) == "module Shop 3-12, +class Cart 5-9, +method Add 7-7, method Log 8-8, +interface IStore 11-11 | System.Text | Log"
+        assert summary(read_fixture("App.java")?) == "+class App 3-9, +method add 4-6, enum Kind 8-8 | com.shop.price.Price | of"
+        assert summary(read_fixture("app.kt")?) == "+variable limit 3-3, +class Cart 5-9, +method add 6-8, function hidden 11-11 | com.shop.price.Price | of"
+        assert summary(read_fixture("app.swift")?) == "+interface Store 3-3, +class Cart 5-9, +method add 6-8, function log 11-11 | Foundation | log"
+    }
+}
+
+test "PHP, Ruby, Lua, Bash and SQL files give symbols" {
+    provide { TreeSitter, std.sys.Host } {
+        assert summary(read_fixture("app.php")?) == "+interface Store 4-4, +class Cart 6-10, +method add 7-9, +function money_of 12-12 | Shop\\Price\\Money | money_of"
+        assert summary(read_fixture("app.rb")?) == "+module Shop 3-11, +class Cart 6-10, +method add 7-9 | ./price | require_relative price_of"
+        assert summary(read_fixture("app.lua")?) == "function hidden 3-3, +function add 5-7 | price | require of"
+        assert summary(read_fixture("app.sh")?) == "+variable LIMIT 2-2, +function build 4-6 |  | compile"
+        assert summary(read_fixture("app.sql")?) == "+struct carts 1-1, +type open_carts 3-3 |  | "
+    }
+}
+
+test "HTML, CSS, Vue and Svelte files give symbols" {
+    provide { TreeSitter, std.sys.Host } {
+        assert summary(read_fixture("app.html")?) == "+element main 2-2, +element checkout 3-3 |  | "
+        assert summary(read_fixture("app.css")?) == "+rule cart 1-3, +property --gap 2-2, +rule checkout 5-5, +rule pulse 7-7 |  | "
+        assert summary(read_fixture("App.vue")?) == "function addItem 7-7 | ./CartList.vue | CartList"
+        assert summary(read_fixture("App.svelte")?) == "function toggle 3-3 | ./Badge.svelte | Badge"
+    }
+}
+
+test "config formats are read" {
+    provide { TreeSitter, std.sys.Host } {
+        assert summary(read_fixture("app.json")?) == "+key name 1-1, +key scripts 1-1 |  | "
+        assert summary(read_fixture("app.yaml")?) == "+key name 1-1, +key services 2-5 |  | "
+        assert summary(read_fixture("app.toml")?) == "+key title 1-1, +key package 3-5 |  | "
+    }
+}
+
+test "Blood files give definitions with line ranges without a grammar" {
+    provide { TreeSitter, std.sys.Host } {
+        assert summary(read_fixture("app.blood")?) == "+constant LIMIT 3-3, +struct Cart 5-7, +function add 10-12, function clean 14-18, function an item is added 20-22 |  | push clean trim clone"
+    }
+}
+
+// Review round: each of these failed before its fix.
+
+fn names_of(language: Language, source: str) -> str needs { TreeSitter } fails { vein.protocol.NotReady } {
+    let out: Vec<str> = []
+    for d in parse(language, source)?.definitions { out.push("${d.kind} ${d.name}") }
+    std.text.join(out, ", ")
+}
+
+test "a very deeply nested use tree is cut off instead of overflowing" {
+    provide { TreeSitter } {
+        let deep = std.bytes.Bytes.new()
+        deep.push_str("use ")
+        for _ in 0..20000 { deep.push_str("a::{\n") }
+        deep.push_str("b")
+        for _ in 0..20000 { deep.push_byte('}') }
+        deep.push_str(";\nfn after() {}\n")
+        let facts = parse(.Rust, deep.to_str()?)?
+        assert facts.definitions.len() == 1
+    }
+}
+
+test "TypeScript destructured exports, declare const, members, fields and namespace constants are definitions" {
+    provide { TreeSitter } {
+        let source = "export const { alpha, beta: gamma } = box\nexport const [delta] = list\ndeclare const epsilon: number\nenum Color { Red, Green = 2 }\ninterface Shape { area(): number }\nabstract class Base { abstract run(): void; count = 0 }\nconst api = { load: () => 1 }\nnamespace Space { export const inner = 1 }\n"
+        assert names_of(.TypeScript, source)? == "variable alpha, variable gamma, variable delta, variable epsilon, enum Color, constant Red, constant Green, interface Shape, method area, class Base, method run, field count, variable api, method load, module Space, variable inner"
+        let exported = parse(.TypeScript, "export const { alpha } = box\nexport enum Color { Red }\n")?
+        for d in exported.definitions { assert d.exported }
+    }
+}
+
+test "annotated Java, C# and Kotlin definitions start after the annotations" {
+    provide { TreeSitter } {
+        let java = parse(.Java, "class A {\n    @Override\n    @SuppressWarnings(\"x\")\n    public void run() {}\n}\n")?
+        assert java.definitions[1].signature == "public void run()" && java.definitions[1].first_line == 4 && java.definitions[1].exported
+        let sharp = parse(.CSharp, "class A {\n    [Obsolete(\"x\")]\n    public void Run() {}\n}\n")?
+        assert sharp.definitions[1].signature == "public void Run()" && sharp.definitions[1].first_line == 3 && sharp.definitions[1].exported
+        let kotlin = parse(.Kotlin, "@Composable\nfun Screen() {}\n")?
+        assert kotlin.definitions[0].signature == "fun Screen()" && kotlin.definitions[0].first_line == 2
+    }
+}
+
+test "only custom properties and selectors are CSS definitions" {
+    provide { TreeSitter } {
+        assert names_of(.Css, ".cart { color: red; --gap: 1px; }\n#pay { color: blue; }\n")? == "rule cart, property --gap, rule pay"
+    }
+}
+
+test "an import with attributes still names its source" {
+    provide { TreeSitter } {
+        let facts = parse(.TypeScript, "import { data } from './data' with { type: 'macro' }\n")?
+        assert facts.imports.len() == 1 && facts.imports[0].source == "./data"
+    }
+}
+
+test "Lua table functions, Go grouped variables and aliases, and C# members are definitions" {
+    provide { TreeSitter } {
+        assert names_of(.Lua, "M.foo = function(a) end\n")? == "function foo"
+        assert names_of(.Go, "package a\nvar (\n\tOne = 1\n\tTwo = 2\n)\ntype Id = string\n")? == "variable One, variable Two, type Id"
+        assert names_of(.CSharp, "class A {\n  public A() {}\n  public int Size { get; set; }\n  public const int Max = 3;\n}\ndelegate void Done();\n")? == "class A, method A, field Size, field Max, type Done"
+    }
+}
+
+test "Rust calls inside macros are calls" {
+    provide { TreeSitter } {
+        let calls: Vec<str> = []
+        for m in parse(.Rust, "fn t() { assert_eq!(compute(1), other.value()); }\n")?.mentions {
+            if m.kind == .Call { calls.push(m.name.clone()) }
+        }
+        assert std.text.join(calls, " ") == "assert_eq compute value"
+    }
+}
+
+test "hostile sources end in time instead of holding the indexer" {
+    provide { TreeSitter, std.sys.Host } {
+        let brackets = std.bytes.Bytes.new()
+        for _ in 0..200000 { brackets.push_byte('[') }
+        let started = std.sys.Clock.now()
+        let _ = outline(.TypeScript, brackets.to_str()?) ?? []
+        let line = std.bytes.Bytes.new()
+        for i in 0..60000 { line.push_str("function f(){return 1};") }
+        let _ = outline(.JavaScript, line.to_str()?) ?? []
+        assert std.sys.Clock.now() - started < 8000000000
+    }
+}
+
+test "a skipped file says why: minified, too large or too slow" {
+    provide { TreeSitter } {
+        let line = std.bytes.Bytes.new()
+        for _ in 0..2000 { line.push_str("function f(){return 1};") }
+        assert parse(.JavaScript, line.to_str()?)?.skipped == "minified"
+        let big = std.bytes.Bytes.new()
+        while big.len() <= MAX_SOURCE_BYTES { big.push_str("// padding padding padding padding\n") }
+        assert parse(.TypeScript, big.to_str()?)?.skipped == "too large"
+        // Short lines, so it is not taken for a bundle, and nested far too deep to parse in time.
+        let brackets = std.bytes.Bytes.new()
+        for _ in 0..3000 {
+            for _ in 0..200 { brackets.push_byte('[') }
+            brackets.push_byte('\n')
+        }
+        let facts = parse(.TypeScript, brackets.to_str()?)?
+        assert facts.skipped == "too slow to parse" || facts.skipped == ""
+        assert parse(.TypeScript, "const ok = 1\n")?.skipped == ""
+    }
+}
+
+test "a declaration file of a few megabytes is read whole" {
+    provide { TreeSitter } {
+        let text = std.bytes.Bytes.new()
+        for i in 0..40000 { text.push_str("export declare const value$i: number\n") }
+        assert text.len() > 1500000
+        assert parse(.TypeScript, text.to_str()?)?.definitions.len() == 40000
+    }
+}
+
+test "a header with C++ in it is parsed as C++" {
+    assert language_of("a.h", "#include <x>\nclass Cart {\n public:\n  int n;\n};\n") == .Some(.Cpp)
+    assert language_of("a.h", "int add(int a);\n") == .Some(.C)
+    assert language_of("a.c", "// std::vector\n") == .Some(.C)
+}
+
+test "Rust variants, Go interface methods and Python class attributes are definitions" {
+    provide { TreeSitter } {
+        assert names_of(.Rust, "enum Color { Red, Green(u8) }\n")? == "enum Color, constant Red, constant Green"
+        assert names_of(.Go, "package a\ntype Store interface {\n\tLoad() error\n}\n")? == "interface Store, method Load"
+        assert names_of(.Python, "class Cart:\n    limit = 3\n")? == "class Cart, variable limit"
+    }
+}

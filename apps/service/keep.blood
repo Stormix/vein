@@ -1,0 +1,81 @@
+namespace vein.service
+
+// The service's background work beside indexing: writing what hooks left behind, and looking after
+// the language servers.
+
+const KEEP_EVERY_MS: i64 = 200
+const SERVERS_EVERY_NS: u64 = 5000000000
+const TIDY_EVERY_NS: u64 = 21600000000000
+
+/// Runs until the service stops, then writes what is left.
+fn keep(server: Server, brain: Brain) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+    let servers_at: u64 = 0
+    let tidy_at: u64 = 0
+    loop {
+        let stopping = server.stop.load(.SeqCst)
+        write_later(server, brain)
+        if stopping { break }
+        let now = std.sys.Clock.now()
+        if now >= tidy_at {
+            tidy_at = now + TIDY_EVERY_NS
+            if !vein.hooks.tidy(server.dir, wall_ms()) { std.sys.Stdio.eprintln("vein-service: some old files could not be deleted") }
+            let pruned = try vein.edit.prune(vein.edit.Journal.new(server.dir), wall_ms())
+            if pruned.is_err() { std.sys.Stdio.eprintln("vein-service: some old undo entries could not be deleted") }
+            let forgot = brain.store.with { mut store =>
+                try {
+                    vein.store.forget_logs(mut store, wall_ms())?
+                    vein.store.forget_state(mut store, wall_ms())?
+                }
+            }
+            if forgot.is_err() { std.sys.Stdio.eprintln("vein-service: old logs could not be deleted") }
+        }
+        if now >= servers_at {
+            servers_at = now + SERVERS_EVERY_NS
+            // A call that uses the servers right now keeps them alive and read by itself.
+            let _ = brain.servers.try_with { mut pool =>
+                vein.lsp.drain(mut pool)
+                vein.lsp.sweep(mut pool)
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(KEEP_EVERY_MS))
+    }
+}
+
+/// Everything hooks left to write.
+fn write_later(server: Server, brain: Brain) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+    let files = brain.live.with { mut live => live.take_unsaved() }
+    let wrote = try vein.hooks.write_state(files)
+    if wrote.is_err() { std.sys.Stdio.eprintln("vein-service: could not write the session files") }
+    let has_log = brain.later.with { mut later => !later.log.is_empty() }
+    if has_log { brain.store.with { mut store => write_log(mut store, brain) } }
+    let used: Vec<u64> = brain.later.with { mut later => std.mem.take(mut later.notes_used) }
+    if !used.is_empty() {
+        let now_ms = wall_ms()
+        brain.store.with { mut store =>
+            for id in used {
+                let marked = try vein.memory.mark_used(mut store, id, now_ms)
+                if marked.is_err() { std.sys.Stdio.eprintln("vein-service: could not mark a note as used") }
+            }
+        }
+    }
+    let counted = brain.later.with { mut later => std.mem.replace(mut later.stats, false) }
+    if counted {
+        let text = brain.counted.with { mut s => std.json.encode(s) }
+        try { std.sys.Fs.write_atomic(stats_file(server.dir), std.bytes.of_str(text))? } catch {
+            std.sys.IoError { path, .. } => std.sys.Stdio.eprintln("vein-service: could not write $path")
+        }
+    }
+    let warm: Vec<Warm> = brain.later.with { mut later => std.mem.take(mut later.warm) }
+    for w in warm {
+        if warm_server(server, brain, w) || w.tries == 0 { continue }
+        let again = Warm { root: w.root.clone(), file: w.file.clone(), tries: w.tries - 1 }
+        brain.later.with { mut later => later.warm.push(again.clone()) }
+    }
+}
+
+/// Writes the waiting log entries. The caller holds the database, so they keep their order.
+fn write_log(mut store: vein.store.Store, brain: Brain) needs { std.sys.Fs, std.sys.Stdio } {
+    let items: Vec<vein.memory.LogItem> = brain.later.with { mut later => std.mem.take(mut later.log) }
+    let added = try vein.memory.record(mut store, items)
+    if added.is_err() { std.sys.Stdio.eprintln("vein-service: could not write the running log") }
+}

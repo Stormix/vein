@@ -1,0 +1,4 @@
+name: shop
+services:
+  web:
+    port: 80

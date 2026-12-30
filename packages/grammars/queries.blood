@@ -1,0 +1,114 @@
+namespace vein.grammars
+
+// One query set per language. The capture names are the contract with `facts.blood`:
+//   def.<kind> + name   a definition
+//   export, export.mark, export.name   what is visible outside the file
+//   import, import.*    an import and its parts, matched to each other by position
+//   use, mod            Rust `use` and `mod` lines
+//   ref.*               a call, type or plain name
+
+const TYPESCRIPT_QUERY: str = r"
+(function_declaration name: (identifier) @name) @def.function
+(generator_function_declaration name: (identifier) @name) @def.function
+(function_signature name: (identifier) @name) @def.function
+(class_declaration name: (type_identifier) @name) @def.class
+(abstract_class_declaration name: (type_identifier) @name) @def.class
+(interface_declaration name: (type_identifier) @name) @def.interface
+(type_alias_declaration name: (type_identifier) @name) @def.type
+(enum_declaration name: (identifier) @name) @def.enum
+(internal_module name: (identifier) @name) @def.module
+(method_definition name: (property_identifier) @name) @def.method
+(method_definition name: (private_property_identifier) @name) @def.method
+(public_field_definition name: (property_identifier) @name value: (arrow_function)) @def.method
+(variable_declarator name: (identifier) @name value: (arrow_function)) @def.function
+(variable_declarator name: (identifier) @name value: (function_expression)) @def.function
+(program (lexical_declaration (variable_declarator name: (identifier) @name) @def.variable))
+(program (export_statement (lexical_declaration (variable_declarator name: (identifier) @name) @def.variable)))
+(program (variable_declaration (variable_declarator name: (identifier) @name) @def.variable))
+(program (export_statement (variable_declaration (variable_declarator name: (identifier) @name) @def.variable)))
+
+(program (lexical_declaration (variable_declarator name: (object_pattern (shorthand_property_identifier_pattern) @name @def.variable))))
+(program (lexical_declaration (variable_declarator name: (object_pattern (pair_pattern value: (identifier) @name @def.variable)))))
+(program (lexical_declaration (variable_declarator name: (array_pattern (identifier) @name @def.variable))))
+(program (export_statement (lexical_declaration (variable_declarator name: (object_pattern (shorthand_property_identifier_pattern) @name @def.variable @export.self)))))
+(program (export_statement (lexical_declaration (variable_declarator name: (object_pattern (pair_pattern value: (identifier) @name @def.variable @export.self))))))
+(program (export_statement (lexical_declaration (variable_declarator name: (array_pattern (identifier) @name @def.variable @export.self)))))
+(ambient_declaration (lexical_declaration (variable_declarator name: (identifier) @name) @def.variable))
+(export_statement (ambient_declaration (lexical_declaration (variable_declarator) @export)))
+(enum_body (property_identifier) @name @def.constant)
+(enum_body (enum_assignment name: (property_identifier) @name) @def.constant)
+(method_signature name: (property_identifier) @name) @def.method
+(abstract_method_signature name: (property_identifier) @name) @def.method
+(public_field_definition name: (property_identifier) @name) @def.field
+(pair key: (property_identifier) @name value: (arrow_function)) @def.method
+(pair key: (property_identifier) @name value: (function_expression)) @def.method
+(internal_module body: (statement_block (lexical_declaration (variable_declarator name: (identifier) @name) @def.variable)))
+(internal_module body: (statement_block (export_statement (lexical_declaration (variable_declarator name: (identifier) @name) @def.variable))))
+
+(export_statement declaration: (_) @export)
+(export_statement 'default' declaration: (function_declaration name: (identifier) @export.default))
+(export_statement 'default' declaration: (class_declaration name: (type_identifier) @export.default))
+(export_statement 'default' value: (identifier) @export.default)
+(export_statement (export_clause (export_specifier name: (identifier) @export.listed alias: (identifier) @export.as)))
+(export_statement declaration: (lexical_declaration (variable_declarator) @export))
+(export_statement declaration: (variable_declaration (variable_declarator) @export))
+(export_statement (export_clause (export_specifier name: (identifier) @export.name)))
+(export_statement value: (identifier) @export.name)
+
+(import_statement source: (string) @import.source) @import
+(export_statement source: (string) @import.source) @import
+(import_statement 'type' @import.typeonly)
+(export_statement 'type' @import.typeonly)
+(import_specifier 'type' name: (identifier) @import.typename)
+(import_clause (identifier) @import.default)
+(import_specifier name: (identifier) @import.name)
+(namespace_import (identifier) @import.namespace)
+(export_specifier name: (identifier) @import.reexport)
+(namespace_export (identifier) @import.namespace)
+(export_statement '*' @import.star)
+(call_expression function: (import) arguments: (arguments (string) @import.source)) @import
+(call_expression function: (identifier) @require.fn arguments: (arguments . (string) @require.source))
+
+(call_expression function: (identifier) @ref.call)
+(call_expression function: (member_expression property: (property_identifier) @ref.call))
+(new_expression constructor: (identifier) @ref.call)
+(type_identifier) @ref.type
+(identifier) @ref.name
+(shorthand_property_identifier) @ref.name
+"
+
+/// TSX is TypeScript plus elements that name components.
+const TSX_QUERY_EXTRA: str = r"
+(jsx_opening_element name: (identifier) @ref.element)
+(jsx_self_closing_element name: (identifier) @ref.element)
+"
+
+const RUST_QUERY: str = r"
+(function_item name: (identifier) @name) @def.function
+(function_signature_item name: (identifier) @name) @def.function
+(struct_item name: (type_identifier) @name) @def.struct
+(union_item name: (type_identifier) @name) @def.struct
+(enum_item name: (type_identifier) @name) @def.enum
+(enum_variant name: (identifier) @name) @def.constant
+(trait_item name: (type_identifier) @name) @def.trait
+(type_item name: (type_identifier) @name) @def.type
+(const_item name: (identifier) @name) @def.constant
+(static_item name: (identifier) @name) @def.variable
+(mod_item name: (identifier) @name) @def.module
+(macro_definition name: (identifier) @name) @def.macro
+(impl_item type: (_) @name) @def.impl
+
+(visibility_modifier) @export.mark
+
+(use_declaration) @use
+(mod_item name: (identifier) @mod !body)
+(mod_item body: (declaration_list) @mod.body)
+(token_tree (identifier) @ref.call . (token_tree))
+
+(call_expression function: (identifier) @ref.call)
+(call_expression function: (scoped_identifier name: (identifier) @ref.call))
+(call_expression function: (field_expression field: (field_identifier) @ref.call))
+(macro_invocation macro: (identifier) @ref.call)
+(type_identifier) @ref.type
+(identifier) @ref.name
+"

@@ -1,0 +1,204 @@
+namespace vein.replay
+
+/// What the real service adds to searches and prompts. It answers from the repository as it is
+/// today, not as it was during the session, so this is an estimate.
+pub struct GraphTally {
+    pub repos: u64
+    pub not_ready: u64
+    pub skipped: u64
+    pub searches: u64
+    pub answered: u64
+    pub replaced: u64
+    pub before: u64
+    pub after: u64
+    pub added: u64
+    pub prompts: u64
+    pub prompts_answered: u64
+    pub prompt_chars: u64
+}
+
+pub fn GraphTally.new() -> GraphTally {
+    GraphTally { repos: 0, not_ready: 0, skipped: 0, searches: 0, answered: 0, replaced: 0, before: 0, after: 0, added: 0, prompts: 0, prompts_answered: 0, prompt_chars: 0 }
+}
+
+pub struct Service {
+    pub program: str
+    pub env: Vec<str>
+}
+
+const READY_WAIT_NS: u64 = 120000000000
+
+/// A folder under a work folder, which Vein never opens.
+pub fn is_work(path: str) -> bool {
+    for part in path.replace("\\", "/").split("/") {
+        if std.text.eq_ignore_ascii_case(part, "work") || part.ends_with("-work") || part.ends_with("-Work") { return true }
+    }
+    false
+}
+
+/// The repository around `cwd`, when it still exists and may be read.
+fn repo_of(cwd: str) -> Option<str> needs { std.sys.Fs } {
+    let dir = cwd.replace("\\", "/")
+    while !dir.is_empty() {
+        if is_work(dir) { return .None }
+        if std.sys.Fs.exists(std.path.join(dir, ".git")) ?? false { return .Some(dir) }
+        dir = vein.protocol.folder_of(dir)
+    }
+    .None
+}
+
+/// Sends the searches and prompts of one transcript to the running service.
+pub fn ask_graph(service: Service, agent: vein.protocol.Agent, items: Vec<Item>, session: u64, mut seen: Set<u64>, mut repos: Map<str, bool>, mut tally: GraphTally) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    for item in items {
+        match item {
+            .Result(r) => {
+                if r.mode != .Direct || r.hook.is_empty() || !seen.insert(hash(r.id)) { continue }
+                let found: Option<vein.protocol.HookEvent> = try vein.harness.parse(agent, r.hook)
+                let .Some(event) = found else { continue }
+                if vein.hooks.searched_name(event).is_none() { continue }
+                if !ready(service, event.cwd, mut repos, mut tally) { continue }
+                tally.searches += 1
+                tally.before += r.visible
+                let reply = hook(service, agent, with_session(r.hook, session))
+                let replacement: Option<u64> = replaced_chars(reply)
+                let added = added_chars(reply)
+                if replacement.is_some() || added > 0 { tally.answered += 1 }
+                if replacement is .Some(n) {
+                    tally.replaced += 1
+                    tally.after += n
+                } else {
+                    tally.after += r.visible
+                }
+                tally.added += added
+            }
+            .Prompt(p) => {
+                if !ready(service, p.cwd, mut repos, mut tally) { continue }
+                tally.prompts += 1
+                let input = "{"
+                vein.harness.push_field(mut input, "hook_event_name", "UserPromptSubmit")
+                vein.harness.push_field(mut input, "session_id", "replay-$session")
+                vein.harness.push_field(mut input, "cwd", p.cwd)
+                vein.harness.push_field(mut input, "prompt", p.text)
+                input.push("}")
+                let added = added_chars(hook(service, agent, input))
+                if added > 0 {
+                    tally.prompts_answered += 1
+                    tally.prompt_chars += added
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Each transcript is its own conversation to the service, which answers a search only once in each.
+fn with_session(input: str, session: u64) -> str {
+    input.replace("\"session_id\":", "\"session_id\":\"replay-$session\",\"was\":")
+}
+
+fn ready(service: Service, cwd: str, mut repos: Map<str, bool>, mut tally: GraphTally) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let .Some(repo) = repo_of(cwd) else {
+        tally.skipped += 1
+        return false
+    }
+    if repos.lookup(repo) is .Some(known) { return known }
+    let up = build_graph(service, repo)
+    if up { tally.repos += 1 } else { tally.not_ready += 1 }
+    repos.insert(repo.clone(), up)
+    up
+}
+
+/// Asks for the project map until the graph can answer.
+fn build_graph(service: Service, repo: str) -> bool needs { std.sys.Process, std.sys.Clock } {
+    let cmd = std.sys.command(service.program)
+    std.sys.arg(mut cmd, "mcp")
+    cmd.cwd = repo.clone()
+    cmd.env = .Some(service.env.clone())
+    let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: false, reset_sigpipe: true }
+    let started = std.sys.Clock.now()
+    let up = false
+    try {
+        let child = std.sys.spawn_io(cmd, options)?
+        let buf = std.bytes.Bytes.new()
+        while !up && std.sys.Clock.now() - started < READY_WAIT_NS {
+            let wrote = try child.write_all("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"map\",\"arguments\":{}}}\n")
+            if wrote.is_err() { break }
+            buf.clear()
+            loop {
+                let got = try child.read_stdout_within(mut buf, 10000000000)
+                if got.is_err() || buf.is_empty() || buf.view_of()[buf.len() - 1] == '\n' { break }
+            }
+            if buf.is_empty() { break }
+            up = (buf.to_str() ?? "").contains("\"isError\":false")
+            if !up { std.sys.Clock.sleep(std.time.millis(500)) }
+        }
+        std.sys.IoChild.abort(move child)
+    } catch {
+        std.sys.IoError { .. } => return false
+    }
+    up
+}
+
+/// One hook message through `vein hook`, and what it printed.
+fn hook(service: Service, agent: vein.protocol.Agent, input: str) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command(service.program)
+    std.sys.arg(mut cmd, "hook")
+    std.sys.arg(mut cmd, agent.name())
+    cmd.env = .Some(service.env.clone())
+    std.sys.timeout(mut cmd, 5000000000)
+    let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: false, reset_sigpipe: true }
+    try {
+        let child = std.sys.spawn_io(cmd, options)?
+        let wrote = try child.write_all(input)
+        child.close_stdin()
+        let output = std.sys.IoChild.close(move child)?
+        if wrote.is_ok() { output.stdout } else { "" }
+    } catch {
+        std.sys.IoError { .. } => NO_REPLY
+    }
+}
+
+const NO_REPLY: str = ""
+
+/// The characters of the result a reply puts in place of the original, when it does.
+pub fn replaced_chars(reply: str) -> Option<u64> {
+    let found: Option<Option<u64>> = try replacement_of(reply)
+    found ?? .None
+}
+
+fn replacement_of(reply: str) -> Option<u64> fails { std.json.Bad } {
+    if reply.trim().is_empty() { return .None }
+    let c = std.json.Cursor.new(reply)
+    if c.opt_str("reason")? is .Some(text) { return .Some(vein.output.char_count(text)) }
+    let .Some(out) = c.opt_field("hookSpecificOutput")? else { return .None }
+    let .Some(new) = out.opt_field("updatedToolOutput")? else { return .None }
+    for key in ["stdout", "content"] {
+        if new.opt_str(key)? is .Some(text) {
+            if !text.is_empty() { return .Some(vein.output.char_count(text)) }
+        }
+    }
+    let total: u64 = 0
+    if new.opt_field("filenames")? is .Some(list) {
+        let names = list
+        while names.next_elem()? is .Some(name) { total += vein.output.char_count(name.as_str()?) + 1 }
+    }
+    .Some(total)
+}
+
+pub fn added_chars(reply: str) -> u64 {
+    let found: Option<u64> = try context_of(reply)
+    found ?? 0
+}
+
+fn context_of(reply: str) -> u64 fails { std.json.Bad } {
+    if reply.trim().is_empty() { return 0 }
+    let .Some(out) = std.json.Cursor.new(reply).opt_field("hookSpecificOutput")? else { return 0 }
+    vein.output.char_count(out.str_or("additionalContext", "")?)
+}
+
+pub fn render_graph(name: str, g: GraphTally) -> str {
+    let out = "$name with the graph, against today's code: ${g.repos} repositories indexed, ${g.not_ready} not ready, ${g.skipped} calls in folders that are gone, not repositories or work\n"
+    out.push("  searches by name: ${g.searches}, answered ${g.answered}, replaced ${g.replaced}, ${g.before} chars -> ${g.after}, ${g.added} added beside them\n")
+    out.push("  prompts: ${g.prompts}, given a lookup ${g.prompts_answered}, ${g.prompt_chars} chars added\n")
+    out
+}

@@ -1,0 +1,101 @@
+namespace vein.protocol
+
+@derive(std.Json, Eq, Show, Copy)
+pub enum Agent { Claude, Codex }
+
+pub fn Agent.parse(name: str) -> Option<Agent> {
+    if name == "claude" { .Some(.Claude) } else if name == "codex" { .Some(.Codex) } else { .None }
+}
+
+pub fn Agent.name(a: Agent) -> str {
+    match a { .Claude => "claude", .Codex => "codex" }
+}
+
+@derive(std.Json, Eq, Show, Copy)
+pub enum EventKind { SessionStart, Prompt, BeforeTool, AfterTool, Stop, SubagentStart, SubagentStop, Compact, SessionEnd }
+
+@derive(std.Json, Eq, Show, Copy)
+pub enum SessionSource { Startup, Resume, Clear, Compact, Fork }
+
+@derive(std.Json, Eq, Show, Copy)
+pub enum ToolKind { Shell, Read, Search, List, Edit, Write, Patch, Mcp, Other }
+
+/// How much added context reaches the model: characters on Claude Code, bytes on Codex,
+/// which also writes anything longer to a file outside Vein's folder.
+pub const CLAUDE_CONTEXT_MAX_CHARS: u64 = 10000
+pub const CODEX_TEXT_MAX_BYTES: u64 = 9500
+
+/// A tool call as the agent reported it. `input` and `output` are the agent's own JSON,
+/// untouched. The other fields are the same facts in a form every agent shares.
+@derive(std.Json, Eq, Show)
+pub struct ToolCall {
+    pub kind: ToolKind
+    pub name: str
+    pub input: str
+    pub output: Option<str>
+    /// The call ended in an error.
+    pub failed: bool
+    /// The agent lets a hook put other text in place of this result.
+    pub replaceable: bool
+    /// The result as readable text, when it is text.
+    pub text: Option<str>
+    /// The result is a list of entries, one to a line of `text`.
+    pub entries: bool
+    /// The shell command line.
+    pub command: Option<str>
+    /// What a search tool looked for.
+    pub pattern: Option<str>
+    /// A search was limited by folder, glob, file type or an option that changes what it prints.
+    pub narrowed: bool
+    /// Full paths of the files the call reads or changes.
+    pub files: Vec<str>
+    /// The first line a read asked for.
+    pub offset: Option<u64>
+    /// How many lines a read asked for.
+    pub limit: Option<u64>
+    /// The first line in `text`, and the lines in the whole file. 0 when unknown.
+    pub start_line: u64
+    pub total_lines: u64
+}
+
+pub fn ToolCall.new(kind: ToolKind, name: str) -> ToolCall {
+    ToolCall {
+        kind, name: name.clone(), input: "{}", output: .None, failed: false, replaceable: true,
+        text: .None, entries: false, command: .None, pattern: .None, narrowed: false, files: [],
+        offset: .None, limit: .None, start_line: 0, total_lines: 0,
+    }
+}
+
+/// What happened in the agent, in a form that is the same for every agent.
+@derive(std.Json, Eq, Show)
+pub struct HookEvent {
+    pub agent: Agent
+    pub kind: EventKind
+    pub session_id: str
+    pub cwd: str
+    pub transcript_path: str
+    pub agent_id: Option<str>
+    pub source: Option<SessionSource>
+    pub prompt: Option<str>
+    pub tool: Option<ToolCall>
+    /// The `VEIN_<NAME>` switches set in the agent's environment.
+    pub switches: Overrides = Overrides { on: [], off: [] }
+}
+
+/// What Vein wants the agent to do. Every field empty means "do nothing".
+@derive(std.Json, Eq, Show)
+pub struct HookDecision {
+    pub replace_output: Option<str>
+    pub add_context: Option<str>
+    pub deny: Option<str>
+    /// The line number of the first line in `replace_output`, when it is file content.
+    pub first_line: Option<u64>
+}
+
+pub fn HookDecision.none() -> HookDecision {
+    HookDecision { replace_output: .None, add_context: .None, deny: .None, first_line: .None }
+}
+
+pub fn HookDecision.is_empty(d: HookDecision) -> bool {
+    d.replace_output.is_none() && d.add_context.is_none() && d.deny.is_none()
+}

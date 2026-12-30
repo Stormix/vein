@@ -1,0 +1,165 @@
+namespace vein.edit
+
+pub const AST_GREP_VERSION: str = "0.51.4"
+/// Published SHA-256 of `app-x86_64-pc-windows-msvc.zip` for that version.
+pub const AST_GREP_SHA256: str = "815abb95d923b4468dc5cae419b8e5af337de2622711cff51545539294114295"
+/// SHA-256 of `ast-grep.exe` inside that archive.
+pub const AST_GREP_EXE_SHA256: str = "1c77cb560e75d738160303c9c6fbc66332cc763d8b2e789428edecb2237fc44e"
+const DOWNLOAD_NS: u64 = 120_000_000_000
+const SEARCH_NS: u64 = 60_000_000_000
+
+/// Where the pinned ast-grep comes from and where it is kept.
+@derive(Eq, Show)
+pub struct AstGrep {
+    pub url: str
+    pub sha256: str
+    pub exe_sha256: str
+    pub dir: str
+}
+
+pub fn AstGrep.pinned(data_dir: str) -> AstGrep {
+    AstGrep {
+        url: "https://github.com/ast-grep/ast-grep/releases/download/$AST_GREP_VERSION/app-x86_64-pc-windows-msvc.zip",
+        sha256: AST_GREP_SHA256.clone(),
+        exe_sha256: AST_GREP_EXE_SHA256.clone(),
+        dir: "${vein.lsp.slashed(data_dir)}/tools/ast-grep-$AST_GREP_VERSION",
+    }
+}
+
+fn system_tool(name: str) -> str needs { std.sys.Env } {
+    "${std.sys.Env.var("SystemRoot") ?? "C:\\Windows"}\\System32\\$name"
+}
+
+fn output_of(program: str, args: Vec<str>, ns: u64) -> std.sys.Output needs { std.sys.Process } fails { Refused } {
+    let cmd = std.sys.command(program)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    std.sys.timeout(mut cmd, ns)
+    try { std.sys.Process.run(cmd)? } catch {
+        std.sys.Nonzero { output } => output,
+        std.sys.IoError { kind, .. } => fail Refused { what: "$program failed: ${std.sys.IoKind.message(kind)}" },
+    }
+}
+
+fn has_hash(path: str, sha256: str) -> bool needs { std.sys.Env, std.sys.Process } fails { Refused } {
+    let hashed = output_of(system_tool("certutil.exe"), ["-hashfile", path.replace("/", "\\"), "SHA256"], SEARCH_NS)?
+    hashed.stdout.replace(" ", "").contains(sha256)
+}
+
+/// The path of ast-grep, fetching the pinned release on first use. A program already there is used
+/// only when it is the pinned one.
+pub fn ensure_ast_grep(source: AstGrep) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Refused } {
+    let exe = "${source.dir}/ast-grep.exe"
+    if there(exe) {
+        if has_hash(exe, source.exe_sha256)? { return exe }
+        write_state(exe, .None)?
+    }
+    // Unpacked beside the final name, so a half-written program is never run.
+    let staging = "${source.dir}/staging"
+    let zip = "$staging/download.zip"
+    try { std.sys.Fs.make_dir_all(staging)? } catch {
+        std.sys.IoError { kind, .. } => fail Refused { what: "cannot create $staging: ${std.sys.IoKind.message(kind)}" }
+    }
+    let fetched = output_of(system_tool("curl.exe"), ["-fsSL", "-A", "vein", "-o", zip.clone(), source.url.clone()], DOWNLOAD_NS)?
+    if fetched.status != .Code(0) {
+        fail Refused { what: "ast-grep is not installed and could not be downloaded (offline?): ${fetched.stderr.trim()}" }
+    }
+    if !has_hash(zip, source.sha256)? {
+        write_state(zip, .None)?
+        fail Refused { what: "the ast-grep download does not match its pinned hash, so it was discarded" }
+    }
+    let unpacked = output_of(system_tool("tar.exe"), ["-xf", zip.clone(), "-C", staging.clone(), "ast-grep.exe"], SEARCH_NS)?
+    write_state(zip, .None)?
+    if unpacked.status != .Code(0) { fail Refused { what: "could not unpack ast-grep: ${unpacked.stderr.trim()}" } }
+    let fresh = "$staging/ast-grep.exe"
+    if !has_hash(fresh, source.exe_sha256)? {
+        write_state(fresh, .None)?
+        fail Refused { what: "the unpacked ast-grep does not match its pinned hash, so it was discarded" }
+    }
+    move_file_on_disk(fresh, exe)?
+    exe
+}
+
+/// A structural search and replace.
+@derive(std.Json, Eq, Show)
+pub struct Pattern {
+    pub pattern: str
+    pub rewrite: str
+    /// ast-grep's language name, such as `ts`, `tsx` or `rust`.
+    pub language: str
+    /// Files or folders, relative to the root. Empty means the whole project.
+    pub paths: Vec<str>
+}
+
+struct Found {
+    file: str
+    start: u64
+    end: u64
+    text: str
+}
+
+fn parse_matches(root: str, json: str) -> Vec<Found> fails { std.json.Bad } {
+    let out: Vec<Found> = []
+    let bytes = std.bytes.of_str(json)
+    let list = std.json.Cursor.new(bytes.view_of())
+    loop {
+        let .Some(m) = list.next_elem()? else { break }
+        let offsets = m.field("replacementOffsets")?
+        out.push(Found {
+            file: vein.lsp.full_path(root, m.field("file")?.as_str()?),
+            start: offsets.field("start")?.as_u64()?,
+            end: offsets.field("end")?.as_u64()?,
+            text: m.field("replacement")?.as_str()?,
+        })
+    }
+    out
+}
+
+/// `content` with the matches of one file replaced. A match inside an earlier one is skipped.
+fn replace_matches(content: str, found: Vec<Found>, file: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let done: u64 = 0
+    for m in found {
+        if m.file != file || m.start < done || m.end > content.len() || m.start > m.end { continue }
+        // The file may have changed since it was searched, so offsets can land inside a character.
+        if !content.is_char_boundary(m.start) || !content.is_char_boundary(m.end) { continue }
+        out.push_str(content[done..m.start])
+        out.push_str(m.text)
+        done = m.end
+    }
+    out.push_str(content[done..content.len()])
+    out.to_str() catch { std.Malformed { .. } => content.clone() }
+}
+
+/// Rewrites every match of `pattern`, with the ast-grep program at `exe`.
+pub fn replace_pattern(job: Job, exe: str, pattern: Pattern) -> Vec<Change> needs { std.sys.Fs, std.sys.Process } fails { Refused } {
+    let cmd = std.sys.command(exe)
+    for a in ["run", "--pattern", pattern.pattern.clone(), "--rewrite", pattern.rewrite.clone(), "--lang", pattern.language.clone(), "--json=compact"] {
+        std.sys.arg(mut cmd, a)
+    }
+    for p in pattern.paths {
+        if p.starts_with("-") || !vein.lsp.is_under(job.root, p) { fail Refused { what: "$p is outside the project" } }
+        std.sys.arg(mut cmd, p)
+    }
+    std.sys.in_dir(mut cmd, job.root)
+    std.sys.timeout(mut cmd, SEARCH_NS)
+    let output = try { std.sys.Process.run(cmd)? } catch {
+        std.sys.Nonzero { output } => output,
+        std.sys.IoError { kind, .. } => fail Refused { what: "ast-grep failed: ${std.sys.IoKind.message(kind)}" },
+    }
+    let text = output.stdout.trim().clone()
+    if !text.starts_with("[") { fail Refused { what: "ast-grep: ${output.stderr.trim()}" } }
+    let found = parse_matches(job.root, text) catch { std.json.Bad { .. } => fail Refused { what: "ast-grep's output could not be read" } }
+    if found.is_empty() { fail Refused { what: "nothing matches ${pattern.pattern}" } }
+    found.sort_by { a, b => if a.file != b.file { std.Ord.cmp(a.file, b.file) } else { std.Ord.cmp(a.start, b.start) } }
+    let rewrites: Vec<vein.lsp.Rewrite> = []
+    let seen: Set<str> = Set.new()
+    for m in found {
+        if !seen.insert(m.file.clone()) { continue }
+        let .Some(content) = read_file(m.file)? else { continue }
+        let after = replace_matches(content, found, m.file)
+        rewrites.push(vein.lsp.Rewrite { file: m.file.clone(), before: .Some(content), after: .Some(after) })
+    }
+    apply(job.journal, job.session, "pattern edit", job.root, rewrites)?
+}

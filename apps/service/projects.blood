@@ -1,0 +1,442 @@
+namespace vein.service
+
+// The projects being served. One indexer thread owns their records and does all the slow work on
+// its own copies; request threads only see finished graphs, and hold the lock just to read one.
+
+/// Saved records from a different version of the extraction are thrown away.
+const SAVED_VERSION: u64 = 5
+const HEAD_CHECK_NS: u64 = 5000000000
+const SAVE_AFTER_NS: u64 = 30000000000
+/// Past this many changed paths, looking at the whole project is cheaper.
+const MAX_PATHS_PER_UPDATE: u64 = 200
+const COALESCE_MS: u64 = 100
+const MAX_RENAMES: u64 = 1000
+/// The most rows one graph query returns, so a query cannot hold the lock for long.
+const MAX_QUERY_LIMIT: u64 = 200
+
+/// What request threads see of one project.
+pub struct View {
+    root: str
+    graph: Option<vein.graph.Graph>
+    status: vein.graph.Status
+    /// What changed on disk since the service opened the project, newest last.
+    changed: Vec<ChangedFile>
+}
+
+struct ChangedFile {
+    path: str
+    /// When the service saw the change, which on a large project can be seconds after it was made.
+    at_ms: u64
+    /// When the file was written.
+    written_ms: u64
+}
+
+/// Changed files remembered for each project: enough that a merge does not push out an edit.
+const CHANGED_KEPT: u64 = 2000
+
+pub struct Index {
+    views: Vec<View>
+    /// Roots asked for and not yet taken by the indexer.
+    wanted: Vec<str>
+    /// The service was told to stop, so slow work should end.
+    stopping: bool
+}
+
+fn new_index() -> std.sync.Mutex<Index> {
+    std.sync.Mutex.new(Index { views: [], wanted: [], stopping: false })
+}
+
+/// `\` as `/`, no trailing `/`, and a capital drive letter, so one folder has one spelling.
+fn tidy_root(path: str) -> str {
+    let out = path.replace("\\", "/")
+    while out.len() > 1 && out.ends_with("/") && !out.ends_with(":/") { out = out[0..out.len() - 1].clone() }
+    if out.len() > 1 && out.byte(1) == ':' && out.byte(0) >= 'a' && out.byte(0) <= 'z' {
+        let fixed = std.bytes.Bytes.new()
+        fixed.push_byte(out.byte(0) - 32)
+        fixed.push_str(out[1..out.len()])
+        out = fixed.to_str() ?? out
+    }
+    out
+}
+
+/// The Git top level of `cwd`. A worktree has its own.
+fn git_root(cwd: str) -> Option<str> needs { std.sys.Fs } {
+    if cwd.is_empty() { return .None }
+    let folder = tidy_root(cwd)
+    loop {
+        let marker = "$folder/.git"
+        let found = try std.sys.Fs.stat(marker)
+        if found.is_ok() { return .Some(folder) }
+        let parent = vein.protocol.folder_of(folder)
+        if parent.is_empty() || parent == folder { return .None }
+        folder = parent
+    }
+}
+
+/// A home folder or a drive kept in Git is not a project: reading it would take everything.
+fn too_broad(root: str, home: str) -> bool {
+    root.len() <= 3 || root == "/" || (!home.is_empty() && lowercase(tidy_root(home)) == lowercase(root))
+}
+
+/// Asks for a project to be indexed, if it is not already.
+fn want(index: std.sync.Mutex<Index>, asked: str) {
+    let root = tidy_root(asked)
+    index.with { mut s =>
+        let known = has_view(s.views, root) || s.wanted.contains(root)
+        if !known { s.wanted.push(root.clone()) }
+    }
+}
+
+fn has_view(views: Vec<View>, root: str) -> bool {
+    for v in views {
+        if v.root == root { return true }
+    }
+    false
+}
+
+/// The graph of an indexed project, copied out from under the lock.
+fn graph_copy(index: std.sync.Mutex<Index>, root: str) -> Option<vein.graph.Graph> {
+    index.with { mut s =>
+        for i in 0..s.views.len() {
+            if s.views[i].root != root { continue }
+            let .Some(g) = s.views[i].graph else { break }
+            return .Some(g.clone())
+        }
+        .None
+    }
+}
+
+/// Answers one `graph.*` method. A project seen for the first time is queued for indexing.
+fn graph_call(index: std.sync.Mutex<Index>, method: str, params: str) -> Result<str, str> {
+    let parsed: Option<vein.graph.Query> = try std.json.decode(params)
+    let .Some(found) = parsed else { return .Err("bad graph query") }
+    let query = found
+    if query.root.is_empty() { return .Err("no project root") }
+    query.limit = std.num.min(query.limit, MAX_QUERY_LIMIT)
+    let root = tidy_root(query.root)
+    want(index, root)
+    index.with { mut s =>
+        for i in 0..s.views.len() {
+            if s.views[i].root != root { continue }
+            if method == vein.graph.METHOD_STATUS { return .Ok(std.json.encode(s.views[i].status)) }
+            let .Some(g) = s.views[i].graph else { break }
+            return match vein.graph.answer(g, method, query) {
+                .Some(result) => .Ok(result),
+                .None => .Err("unknown method"),
+            }
+        }
+        if method == vein.graph.METHOD_STATUS {
+            return .Ok(std.json.encode(vein.graph.Status { ready: false, files: 0, symbols: 0, parsed: 0, ms: 0 }))
+        }
+        .Err("the graph is not ready yet")
+    }
+}
+
+/// Puts a finished graph where request threads can see it.
+fn publish(index: std.sync.Mutex<Index>, root: str, move graph: vein.graph.Graph, parsed: u64, ms: u64) {
+    let status = vein.graph.Status {
+        ready: true, files: vein.graph.file_count(graph), symbols: vein.graph.symbol_count(graph), parsed, ms,
+    }
+    let holder: Option<vein.graph.Graph> = .Some(move graph)
+    index.with { mut s =>
+        for i in 0..s.views.len() {
+            if s.views[i].root != root { continue }
+            // The old graph leaves with the holder: freeing it takes longer than a hook may wait.
+            let new = std.mem.replace(mut holder, .None)
+            holder = std.mem.replace(mut s.views[i].graph, move new)
+            s.views[i].status = status
+            return
+        }
+        s.views.push(View { root: root.clone(), graph: std.mem.replace(mut holder, .None), status, changed: [] })
+    }
+}
+
+/// Remembers which files just changed, so that other conversations hear of it.
+fn note_changed(index: std.sync.Mutex<Index>, root: str, paths: Vec<str>) needs { std.sys.Clock, std.sys.Fs } {
+    let fresh: Vec<ChangedFile> = []
+    let at_ms = std.time.wall_ns().to_u64() / 1000000
+    for path in paths { fresh.push(ChangedFile { path: path.clone(), at_ms, written_ms: modified_ms("$root/$path") }) }
+    index.with { mut s =>
+        for i in 0..s.views.len() {
+            if s.views[i].root != root { continue }
+            let kept: Vec<ChangedFile> = []
+            for c in s.views[i].changed {
+                if !paths.contains(c.path) { kept.push(c.clone()) }
+            }
+            for c in fresh { kept.push(c.clone()) }
+            if kept.len() > CHANGED_KEPT { kept = kept.slice(kept.len() - CHANGED_KEPT, kept.len()) }
+            s.views[i].changed = kept
+        }
+    }
+}
+
+/// The indexer's own copy of one project.
+struct Project {
+    root: str
+    records: Map<str, vein.graph.FileRecord>
+    manifests: Map<str, str>
+    history: vein.history.History
+    /// Renames seen as they happened. The log does not have them as renames, so they are applied again
+    /// each time it is read.
+    renames: Vec<Rename>
+    /// The log Git appends to when `HEAD` moves, and its time when history was last read.
+    head_log: str
+    head_seen: i64
+    /// When the records last changed without being saved, else 0.
+    unsaved_since: u64
+}
+
+@derive(std.Json)
+struct Rename {
+    from: str
+    to: str
+}
+
+@derive(std.Json)
+struct Saved {
+    version: u64
+    root: str
+    records: Vec<vein.graph.FileRecord>
+    renames: Vec<Rename>
+}
+
+struct Indexer {
+    data_dir: str
+    projects: Vec<Project>
+    head_checked: u64
+}
+
+fn new_indexer(data_dir: str) -> Indexer {
+    Indexer { data_dir: data_dir.clone(), projects: [], head_checked: 0 }
+}
+
+/// A stable name for a project's files in the data folder.
+fn root_hash(root: str) -> str {
+    let hash: u64 = 14695981039346656037
+    for i in 0..root.len() { hash = (hash ^ root.byte(i).to_u64()).wrapping_mul(1099511628211) }
+    "$hash"
+}
+
+fn saved_file(data_dir: str, root: str) -> str {
+    std.path.join(std.path.join(data_dir, "graph"), "${root_hash(root)}.json")
+}
+
+fn load_saved(data_dir: str, root: str) -> Saved needs { std.sys.Fs } {
+    let none = Saved { version: SAVED_VERSION, root: root.clone(), records: [], renames: [] }
+    let text = try { std.sys.Fs.read_text(saved_file(data_dir, root))? } catch {
+        std.sys.IoError { .. } => return none
+        std.Malformed { .. } => return none
+    }
+    let decoded: Option<Saved> = try std.json.decode(text)
+    let .Some(saved) = decoded else { return none }
+    if saved.version != SAVED_VERSION || saved.root != root { return none }
+    saved.clone()
+}
+
+fn apply_renames(mut history: vein.history.History, renames: Vec<Rename>) {
+    for r in renames { vein.history.rename(mut history, r.from, r.to) }
+}
+
+fn records_of(project: Project) -> Vec<vein.graph.FileRecord> {
+    let paths: Vec<str> = []
+    for path in project.records.keys_view() { paths.push(path.clone()) }
+    paths.sort()
+    let out: Vec<vein.graph.FileRecord> = Vec.with_capacity(paths.len())
+    for path in paths {
+        if project.records.get_view(path) is .Some(r) { out.push(r.to_owned()) }
+    }
+    out
+}
+
+fn save(data_dir: str, mut project: Project) needs { std.sys.Fs, std.sys.Stdio } {
+    let saved = Saved { version: SAVED_VERSION, root: project.root.clone(), records: records_of(project), renames: project.renames.clone() }
+    try {
+        std.sys.Fs.make_dir_all(std.path.join(data_dir, "graph"))?
+        std.sys.Fs.write_atomic(saved_file(data_dir, project.root), std.json.encode(saved))?
+    } catch {
+        std.sys.IoError { path, .. } => std.sys.Stdio.eprintln("vein-service: could not save the graph to $path")
+    }
+    project.unsaved_since = 0
+}
+
+fn head_log_of(root: str) -> str needs { std.sys.Fs } {
+    let marker = "$root/.git"
+    let text = std.sys.Fs.read_text(marker) ?? ""
+    let gitdir: str = if text.starts_with("gitdir:") { text[7..text.len()].trim().replace("\\", "/") } else { marker }
+    "$gitdir/logs/HEAD"
+}
+
+fn modified_at(path: str) -> i64 needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => return 0 }
+    st.modified.ns
+}
+
+/// A folder that is not a Git checkout has no history.
+fn history_of(root: str) -> vein.history.History needs { std.sys.Process } {
+    try { vein.history.git.read(root)? } catch { vein.history.git.GitFailed { .. } => vein.history.empty() }
+}
+
+fn link_and_publish(project: Project, index: std.sync.Mutex<Index>, parsed: u64, started: u64) needs { std.sys.Clock } {
+    let manifests: Vec<vein.graph.Manifest> = []
+    for path in project.manifests.keys_view() {
+        manifests.push(vein.graph.Manifest { path: path.clone(), text: project.manifests.lookup(path) ?? "" })
+    }
+    let graph = vein.graph.build(records_of(project), manifests, project.history.clone())
+    publish(index, project.root, move graph, parsed, (std.sys.Clock.now() - started) / 1000000)
+}
+
+/// Indexes a project: saved records first, then whatever changed since.
+fn open_project(mut indexer: Indexer, index: std.sync.Mutex<Index>, root: str)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, vein.grammars.TreeSitter, std.tasks.Tasks } {
+    let started = std.sys.Clock.now()
+    let head_log = head_log_of(root)
+    let saved = load_saved(indexer.data_dir, root)
+    let records: Map<str, vein.graph.FileRecord> = Map.new()
+    for r in saved.records { records.insert(r.path.clone(), r.clone()) }
+    let project = Project {
+        root: root.clone(),
+        records,
+        renames: saved.renames.clone(),
+        manifests: Map.new(),
+        history: vein.history.empty(),
+        head_seen: modified_at(head_log),
+        head_log,
+        unsaved_since: 0,
+    }
+    let changes: Changes = scope {
+        let history = fork { history_of(root) }
+        let changes = update(root, mut project.records, mut project.manifests, [])
+        project.history = std.tasks.Task.join_ok(move history)
+        changes
+    }
+    apply_renames(mut project.history, project.renames)
+    link_and_publish(project, index, changes.parsed, started)
+    // The compiler is slow to load a project, so its answer follows the first graph.
+    if ask_compiler(index, indexer.data_dir, root, mut project.records, changes.blood) {
+        link_and_publish(project, index, changes.parsed, started)
+    }
+    if changes.parsed > 0 || changes.removed > 0 { save(indexer.data_dir, mut project) }
+    indexer.projects.push(project)
+}
+
+/// Takes the changed paths of one project and republishes its graph if anything in it moved.
+fn refresh(mut indexer: Indexer, index: std.sync.Mutex<Index>, i: u64, paths: Vec<str>)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, vein.grammars.TreeSitter, std.tasks.Tasks } {
+    let started = std.sys.Clock.now()
+    let under: Vec<str> = if paths.len() > MAX_PATHS_PER_UPDATE { [] } else { paths.clone() }
+    let root: str = indexer.projects[i].root.clone()
+    let changes = update(root, mut indexer.projects[i].records, mut indexer.projects[i].manifests, under)
+    if changes.parsed == 0 && changes.removed == 0 && !changes.manifests_changed { return }
+    note_changed(index, root, changes.changed)
+    for r in changes.renames {
+        vein.history.rename(mut indexer.projects[i].history, r.0, r.1)
+        if indexer.projects[i].renames.len() < MAX_RENAMES { indexer.projects[i].renames.push(Rename { from: r.0.clone(), to: r.1.clone() }) }
+    }
+    let _ = ask_compiler(index, indexer.data_dir, root, mut indexer.projects[i].records, changes.blood)
+    if indexer.projects[i].unsaved_since == 0 { indexer.projects[i].unsaved_since = std.num.max(started, 1) }
+    link_and_publish(indexer.projects[i], index, changes.parsed, started)
+}
+
+/// Windows paths differ only in case.
+fn lowercase(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        out.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
+    }
+    out.to_str() ?? ""
+}
+
+/// The path of an event inside `root`, or `.None` when it is somewhere else or in a build folder.
+fn inside(root: str, event: str) -> Option<str> {
+    let path = event.replace("\\", "/")
+    if path.len() <= root.len() + 1 || path.byte(root.len()) != '/' { return .None }
+    if lowercase(path[0..root.len()]) != lowercase(root) { return .None }
+    let rest = path[root.len() + 1..path.len()].clone()
+    for part in rest.split("/") {
+        if is_build_folder(part) { return .None }
+    }
+    .Some(rest)
+}
+
+/// New commits change which files go together.
+fn follow_heads(mut indexer: Indexer, index: std.sync.Mutex<Index>)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now - indexer.head_checked < HEAD_CHECK_NS { return }
+    indexer.head_checked = now
+    for i in 0..indexer.projects.len() {
+        let seen = modified_at(indexer.projects[i].head_log)
+        if seen == indexer.projects[i].head_seen { continue }
+        indexer.projects[i].head_seen = seen
+        let root: str = indexer.projects[i].root.clone()
+        indexer.projects[i].history = history_of(root)
+        let renames: Vec<Rename> = indexer.projects[i].renames.clone()
+        apply_renames(mut indexer.projects[i].history, renames)
+        link_and_publish(indexer.projects[i], index, 0, now)
+    }
+}
+
+fn watch_config() -> watch.Config {
+    let config = watch.Config.new()
+    for folder in BUILD_FOLDERS { config.ignore.push(folder.clone()) }
+    config.coalesce_ms = COALESCE_MS
+    config.gitignore = true
+    config
+}
+
+/// One turn of the indexer: open what was asked for, wait up to `wait_ms` for file changes, apply
+/// them, and save what has been unsaved for a while.
+fn step(mut indexer: Indexer, index: std.sync.Mutex<Index>, mut watcher: watch.Watch, wait_ms: u64)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc, vein.grammars.TreeSitter, std.tasks.Tasks } {
+    let wanted: Vec<str> = index.with { mut s => std.mem.take(mut s.wanted) }
+    for root in wanted {
+        if has_project(indexer.projects, root) { continue }
+        // Watch first, so nothing that changes during the first read is missed.
+        if watcher.attach(root).is_none() {
+            std.sys.Stdio.eprintln("vein-service: cannot watch $root")
+            continue
+        }
+        open_project(mut indexer, index, root)
+    }
+
+    let events: Vec<watch.Event> = []
+    let pumped = try watcher.next_batch(mut events, wait_ms)
+    if pumped.is_err() {
+        std.sys.Stdio.eprintln("vein-service: the file watcher failed")
+        std.sys.Clock.sleep(std.time.millis(wait_ms.to_i64()))
+    }
+    let overflows: Vec<watch.Overflow> = []
+    let overflowed = watcher.take_overflow(mut overflows) > 0
+
+    for i in 0..indexer.projects.len() {
+        let paths: Vec<str> = []
+        for e in events {
+            if inside(indexer.projects[i].root, e.path) is .Some(rest) { paths.push(rest) }
+        }
+        // Dropped events cannot be replayed, so then look at everything.
+        if overflowed { paths.clear() }
+        if overflowed || !paths.is_empty() { refresh(mut indexer, index, i, paths) }
+    }
+
+    follow_heads(mut indexer, index)
+    let now = std.sys.Clock.now()
+    for i in 0..indexer.projects.len() {
+        if indexer.projects[i].unsaved_since != 0 && now - indexer.projects[i].unsaved_since >= SAVE_AFTER_NS {
+            save(indexer.data_dir, mut indexer.projects[i])
+        }
+    }
+}
+
+fn has_project(projects: Vec<Project>, root: str) -> bool {
+    for p in projects {
+        if p.root == root { return true }
+    }
+    false
+}
+
+fn save_all(mut indexer: Indexer) needs { std.sys.Fs, std.sys.Stdio } {
+    for i in 0..indexer.projects.len() {
+        if indexer.projects[i].unsaved_since != 0 { save(indexer.data_dir, mut indexer.projects[i]) }
+    }
+}

@@ -1,0 +1,194 @@
+namespace vein.tools
+
+/// Caps on what a tool returns, in characters.
+pub const GRAPH_CAP: u64 = 12000
+pub const FIND_CAP: u64 = 8000
+pub const SEARCH_CAP: u64 = 10000
+pub const FOLDER_CAP: u64 = 6000
+pub const SCRIPT_CAP: u64 = 12000
+/// A check's failures are at the end of its output, so both ends are kept, as for shell output.
+pub const CHECK_CAP: u64 = 14000
+
+@derive(Eq, Show, Copy)
+pub enum Kind { Text, Number, Flag, List, Count, Records }
+
+/// One input of a tool. `choices` is empty, or the allowed values separated by `|`.
+@derive(Eq, Show)
+pub struct Param {
+    pub name: str
+    pub kind: Kind
+    pub required: bool
+    pub choices: str
+    pub doc: str
+}
+
+@derive(Eq, Show)
+pub struct Tool {
+    pub name: str
+    pub description: str
+    pub params: Vec<Param>
+    pub cap: u64
+}
+
+fn need(name: str, kind: Kind, doc: str) -> Param {
+    Param { name: name.clone(), kind, required: true, choices: "", doc: doc.clone() }
+}
+
+fn may(name: str, kind: Kind, doc: str) -> Param {
+    Param { name: name.clone(), kind, required: false, choices: "", doc: doc.clone() }
+}
+
+fn choice(name: str, choices: str, doc: str) -> Param {
+    Param { name: name.clone(), kind: .Text, required: true, choices: choices.clone(), doc: doc.clone() }
+}
+
+fn tool(name: str, cap: u64, description: str, move params: Vec<Param>) -> Tool {
+    Tool { name: name.clone(), description: description.clone(), params, cap }
+}
+
+fn file() -> Param { need("file", .Text, "Path inside the project") }
+
+fn line() -> Param { need("line", .Number, "Line number, starting at 1") }
+
+fn symbol() -> Param { need("name", .Text, "The symbol's name") }
+
+pub fn list() -> Vec<Tool> {
+    [
+        tool("find_symbol", FIND_CAP, "Find where a function, class, type or constant is defined, by name. Returns kind, file and line. Use this instead of text search when you know the name.", [
+            symbol(),
+            may("partial", .Flag, "Also match names that only contain the text"),
+        ]),
+        tool("callers", FIND_CAP, "List what calls a function, or what it calls. Each entry says whether a language server confirmed it or it is a guess from the name.", [
+            symbol(),
+            may("file", .Text, "The file that defines it, when the name is used in several"),
+            may("callees", .Flag, "List what it calls instead of its callers"),
+        ]),
+        tool("definition", FIND_CAP, "Go from a use of a name to its definition.", [file(), line(), symbol()]),
+        tool("references", FIND_CAP, "Find every use of the symbol at a place, using the language server.", [file(), line(), symbol()]),
+        tool("map", FIND_CAP, "A ranked map of the most important files and their symbols, for the whole project, a folder, or a question.", [
+            may("folder", .Text, "Only this folder"),
+            may("query", .Text, "Rank for this question"),
+        ]),
+        tool("outline", FIND_CAP, "The symbols in one file with their line ranges. Read this before reading a large file.", [file()]),
+        tool("list_folder", FOLDER_CAP, "List the project's files in a folder, leaving out ignored ones.", [
+            may("path", .Text, "The folder; the project root when left out"),
+        ]),
+        tool("graph_query", GRAPH_CAP, "Ask the code graph which files import a file, depend on it, or usually change together with it.", [
+            choice("query", "importers|dependents|cochanged", "What to ask"),
+            file(),
+        ]),
+        tool("duplicates", FIND_CAP, "Report blocks of code that repeat.", [may("folder", .Text, "Only this folder")]),
+        tool("dead_code", FIND_CAP, "Report functions and types that nothing uses.", [may("folder", .Text, "Only this folder")]),
+        tool("search", SEARCH_CAP, "Search the project's text. Returns file:line: text, with the most relevant files first. Skips ignored files.", [
+            need("pattern", .Text, "Text to find, or an extended regular expression with regex set"),
+            may("path", .Text, "Only this file or folder"),
+            may("regex", .Flag, "Treat the pattern as a regular expression"),
+            may("ignore_case", .Flag, "Ignore letter case"),
+        ]),
+        tool("edit_symbol", FIND_CAP, "Replace a whole definition by its name, without quoting the old code.", [
+            file(),
+            symbol(),
+            need("source", .Text, "The new definition, complete"),
+        ]),
+        tool("edit_pattern", FIND_CAP, "Rewrite every match of an ast-grep pattern.", [
+            need("pattern", .Text, "ast-grep pattern"),
+            need("rewrite", .Text, "ast-grep replacement"),
+            need("language", .Text, "ast-grep language name, such as ts, tsx, rust, python or go"),
+            may("path", .Text, "Only this file or folder"),
+        ]),
+        tool("rename", FIND_CAP, "Rename a symbol everywhere it is used, through the language server.", [
+            file(), line(), symbol(), need("new_name", .Text, "The new name"),
+        ]),
+        tool("move_symbol", FIND_CAP, "Move a definition to another file and update imports.", [
+            file(), symbol(), need("to", .Text, "The destination file"),
+        ]),
+        tool("extract", FIND_CAP, "Turn a range of lines into a new function.", [
+            file(),
+            need("first_line", .Number, "First line of the range"),
+            need("last_line", .Number, "Last line of the range"),
+            symbol(),
+        ]),
+        tool("safe_delete", FIND_CAP, "Delete a definition only if nothing uses it.", [file(), symbol()]),
+        tool("organize_imports", FIND_CAP, "Sort a file's imports and drop unused ones.", [file()]),
+        tool("undo", FIND_CAP, "Undo the last edits made in this project.", [may("steps", .Number, "How many edits; 1 when left out")]),
+        tool("detect_checks", FIND_CAP, "Say how this project runs its tests, lint and build.", []),
+        tool("run_check", CHECK_CAP, "Run the project's tests, lint or build and return what failed.", [
+            choice("kind", "test|lint|build", "Which check"),
+        ]),
+        tool("run_script", SCRIPT_CAP, "Run JavaScript that calls these tools, to do many steps in one call. Each tool is `await vein.<name>({ ... })` and returns its text; a failed call throws. Use `print` or `return` for output, and only the output comes back. No files or network of its own.", [
+            need("script", .Text, "The body of an async function"),
+        ]),
+        tool("remember", FIND_CAP, "Save a note about this project for later sessions.", [
+            need("text", .Text, "The note"),
+            choice("kind", "preference|decision|gotcha|context", "What sort of note"),
+            may("files", .List, "Files the note is about"),
+            may("pinned", .Flag, "Keep it near the top"),
+        ]),
+        tool("recall", FIND_CAP, "Find saved notes that match a question or files.", [
+            need("query", .Text, "What you want to know"),
+            may("files", .List, "Files you are working on"),
+        ]),
+        tool("list_notes", FIND_CAP, "List the saved notes for this project.", []),
+        tool("forget", FIND_CAP, "Delete a saved note.", [need("id", .Text, "The note's id")]),
+        tool("goal_start", SCRIPT_CAP, "Start a goal loop: a goal that is reviewed by a fresh agent until it passes. Returns goal_id and the next step.", [
+            need("goal", .Text, "What the user wants done, in their words"),
+            need("token_cap", .Count, "Uncached tokens the reviewers may use together; 0 for the default of 500,000"),
+        ]),
+        tool("review_brief", SCRIPT_CAP, "Open a review of the current changes. Returns a review id and the short task to hand a fresh reviewer, who gets the brief itself from Vein.", [
+            need("goal_id", .Text, "From goal_start"),
+            need("edited_files", .List, "Files changed for the goal"),
+            need("tests", .Records, "Test files run, each with status passed, failed or timed out and the end of its output"),
+            need("graph", .Text, "Facts from the code graph about the edited files, or empty"),
+            need("objections", .Text, "What you dispute in the last review, or empty"),
+        ]),
+        tool("review_read", SCRIPT_CAP, "For the reviewer: get the brief of the review you were asked to do.", [
+            need("review", .Text, "The review id you were given"),
+        ]),
+        tool("goal_record", SCRIPT_CAP, "For the reviewer: record your verdict on a review.", [
+            need("review", .Text, "The review id"),
+            need("reply", .Text, "The reviewer's whole answer, with its JSON verdict, unchanged"),
+        ]),
+        tool("goal_status", SCRIPT_CAP, "Show a goal's verdicts, cost and next step, or list this project's goals.", [
+            may("goal_id", .Text, "From goal_start; every goal when left out"),
+        ]),
+        tool("scout_brief", SCRIPT_CAP, "Get the brief to hand a cheap scout agent before a task.", [
+            need("task", .Text, "The user's request"),
+            need("graph", .Text, "Facts from the code graph, or empty"),
+        ]),
+        tool("status", FIND_CAP, "Say whether Vein is running and which project it sees.", []),
+    ]
+}
+
+/// The MCP `tools` array.
+pub fn list_json() -> str {
+    let out: Vec<str> = []
+    for t in list() {
+        out.push("{\"name\":${std.json.encode(t.name)},\"description\":${std.json.encode(t.description)},\"inputSchema\":${schema(t.params)}}")
+    }
+    "[${std.text.join(out, ",")}]"
+}
+
+/// JSON Schema for a tool's input.
+pub fn schema(params: Vec<Param>) -> str {
+    let properties: Vec<str> = []
+    let required: Vec<str> = []
+    for p in params {
+        let kind = match p.kind {
+            .Text => "\"type\":\"string\"",
+            .Number => "\"type\":\"integer\",\"minimum\":1",
+            .Flag => "\"type\":\"boolean\"",
+            .List => "\"type\":\"array\",\"items\":{\"type\":\"string\"}",
+            .Count => "\"type\":\"integer\",\"minimum\":0",
+            .Records => "\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"file\":{\"type\":\"string\"},\"status\":{\"type\":\"string\"},\"output\":{\"type\":\"string\"}},\"required\":[\"file\",\"status\",\"output\"]}",
+        }
+        let choices = ""
+        if !p.choices.is_empty() {
+            let quoted: Vec<str> = []
+            for c in p.choices.split("|") { quoted.push(std.json.encode(c.clone())) }
+            choices = ",\"enum\":[${std.text.join(quoted, ",")}]"
+        }
+        properties.push("${std.json.encode(p.name.clone())}:{$kind$choices,\"description\":${std.json.encode(p.doc.clone())}}")
+        if p.required { required.push(std.json.encode(p.name.clone())) }
+    }
+    "{\"type\":\"object\",\"properties\":{${std.text.join(properties, ",")}},\"required\":[${std.text.join(required, ",")}],\"additionalProperties\":false}"
+}

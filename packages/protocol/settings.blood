@@ -1,0 +1,109 @@
+namespace vein.protocol
+
+/// One switch per feature, with its default.
+@derive(std.Json, Eq, Show, Copy)
+pub struct Settings {
+    pub trim: bool
+    pub noise: bool
+    pub search: bool
+    /// Claude shows a denied call as a "hook error", so answering that way is off.
+    pub search_deny: bool
+    pub outline: bool
+    pub ranges: bool
+    pub dedupe: bool
+    pub hints: bool
+    pub map: bool
+    pub lookup: bool
+    pub changed: bool
+    pub recall: bool
+    pub note: bool
+    pub bugfix_ranking: bool
+    pub small_model: bool
+    pub auto_scout: bool
+}
+
+pub fn Settings.defaults() -> Settings {
+    Settings {
+        trim: true, noise: true, search: true, search_deny: false, outline: true, ranges: true, dedupe: true,
+        hints: true, map: true, lookup: true, changed: true, recall: true, note: true,
+        bugfix_ranking: false, small_model: false, auto_scout: false,
+    }
+}
+
+pub fn settings_file(dir: str) -> str { std.path.join(dir, "settings.json") }
+
+/// The `VEIN_<NAME>=0|1` variables that are set. The service reads its own once, as it starts:
+/// its worker threads cannot read the environment. A hook brings the agent's.
+@derive(std.Json, Eq, Show)
+pub struct Overrides {
+    pub on: Vec<str>
+    pub off: Vec<str>
+}
+
+pub fn Overrides.none() -> Overrides { Overrides { on: [], off: [] } }
+
+/// These, except where `nearer` says something else.
+pub fn Overrides.under(o: Overrides, nearer: Overrides) -> Overrides {
+    let out = nearer.clone()
+    for name in o.on { if !nearer.off.contains(name) && !out.on.contains(name) { out.on.push(name.clone()) } }
+    for name in o.off { if !nearer.on.contains(name) && !out.off.contains(name) { out.off.push(name.clone()) } }
+    out
+}
+
+pub fn Overrides.from_env() -> Overrides needs { std.sys.Env } {
+    let found = Overrides.none()
+    let names: Vec<str> = [
+        "trim", "noise", "search", "search_deny", "outline", "ranges", "dedupe", "hints", "map", "lookup", "changed",
+        "recall", "note", "bugfix_ranking", "small_model", "auto_scout",
+    ]
+    for name in names {
+        let variable = std.bytes.Bytes.new()
+        variable.push_str("VEIN_")
+        for i in 0..name.len() {
+            let b = name.byte(i)
+            variable.push_byte(if b >= 'a' && b <= 'z' { b - 32 } else { b })
+        }
+        let value = std.sys.Env.var(variable.to_str() ?? "") ?? ""
+        if value == "1" { found.on.push(name.clone()) }
+        if value == "0" { found.off.push(name.clone()) }
+    }
+    found
+}
+
+/// An override, else `settings.json` in the data folder, else the default. A file or value
+/// that cannot be read counts as not set.
+pub fn Settings.load(dir: str, overrides: Overrides) -> Settings needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(settings_file(dir)) ?? "{}"
+    let d = Settings.defaults()
+    let from = Source { text, overrides: overrides.clone() }
+    Settings {
+        trim: from.switch("trim", d.trim),
+        noise: from.switch("noise", d.noise),
+        search: from.switch("search", d.search),
+        search_deny: from.switch("search_deny", d.search_deny),
+        outline: from.switch("outline", d.outline),
+        ranges: from.switch("ranges", d.ranges),
+        dedupe: from.switch("dedupe", d.dedupe),
+        hints: from.switch("hints", d.hints),
+        map: from.switch("map", d.map),
+        lookup: from.switch("lookup", d.lookup),
+        changed: from.switch("changed", d.changed),
+        recall: from.switch("recall", d.recall),
+        note: from.switch("note", d.note),
+        bugfix_ranking: from.switch("bugfix_ranking", d.bugfix_ranking),
+        small_model: from.switch("small_model", d.small_model),
+        auto_scout: from.switch("auto_scout", d.auto_scout),
+    }
+}
+
+struct Source {
+    text: str
+    overrides: Overrides
+}
+
+fn Source.switch(s: Source, name: str, fallback: bool) -> bool {
+    if s.overrides.on.contains(name) { return true }
+    if s.overrides.off.contains(name) { return false }
+    let found: Option<Option<bool>> = try std.json.Cursor.new(s.text).opt_bool(name)
+    (found ?? .None) ?? fallback
+}

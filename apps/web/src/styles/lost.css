@@ -1,0 +1,13 @@
+@import './base.css';
+
+.lost {
+  min-height: 70svh;
+  padding: 18svh var(--edge) 0;
+}
+.lost h1 {
+  margin-bottom: 36px;
+  font-size: clamp(2.5rem, 5vw, 4.75rem);
+}
+.lost + footer {
+  padding: 0 var(--edge) 40px;
+}

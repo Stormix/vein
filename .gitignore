@@ -1,0 +1,13 @@
+/.agents/plans/
+/.agents/progress/
+/.blood/
+/apps/*/.blood/
+/packages/**/.blood/
+/tools/*/.blood/
+/packages/grammars/vendor/
+/dist/
+*.exe
+*.pdb
+.DS_Store
+Thumbs.db
+/packages/script/vendor/

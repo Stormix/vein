@@ -1,0 +1,182 @@
+namespace vein.lsp
+
+/// How a server shows that its answers can be trusted.
+@derive(Eq, Show)
+pub enum Ready {
+    /// As soon as it answered `initialize`.
+    Initialized
+    /// rust-analyzer's `experimental/serverStatus` with `quiescent`.
+    Quiescent
+    /// The end of a progress report with this title.
+    Progress { title: str }
+}
+
+/// How to start one language server.
+@derive(Eq, Show)
+pub struct Spec {
+    pub name: str
+    pub program: str
+    pub args: Vec<str>
+    pub ready: Ready
+    /// `initializationOptions` as JSON, empty for none.
+    pub options: str
+    /// How long diagnostics must stay unchanged before they count as finished.
+    pub settle_ms: u64
+}
+
+/// How long each server's diagnostics must stay unchanged before they count as finished.
+pub const SETTLE_TYPESCRIPT_MS: u64 = 700
+pub const SETTLE_PYTHON_MS: u64 = 500
+pub const SETTLE_GO_MS: u64 = 400
+pub const SETTLE_RUST_MS: u64 = 300
+pub const SETTLE_C_MS: u64 = 300
+
+/// Replaces discovery for one language.
+@derive(Eq, Show)
+pub struct Override {
+    pub language: str
+    pub spec: Spec
+}
+
+/// The server family for a file, such as `typescript` for `a.jsx`.
+pub fn language_of(path: str) -> Option<str> {
+    let p = path_key(path)
+    if p.ends_with(".ts") || p.ends_with(".tsx") || p.ends_with(".mts") || p.ends_with(".cts") { .Some("typescript") }
+    else if p.ends_with(".js") || p.ends_with(".jsx") || p.ends_with(".mjs") || p.ends_with(".cjs") { .Some("typescript") }
+    else if p.ends_with(".rs") { .Some("rust") }
+    else if p.ends_with(".go") { .Some("go") }
+    else if p.ends_with(".py") || p.ends_with(".pyi") { .Some("python") }
+    else if p.ends_with(".c") || p.ends_with(".h") || p.ends_with(".cpp") || p.ends_with(".cc") { .Some("c") }
+    else if p.ends_with(".cxx") || p.ends_with(".hpp") || p.ends_with(".hh") { .Some("c") }
+    else { .None }
+}
+
+fn language_id(path: str) -> str {
+    let p = path_key(path)
+    if p.ends_with(".tsx") { "typescriptreact" }
+    else if p.ends_with(".jsx") { "javascriptreact" }
+    else if p.ends_with(".js") || p.ends_with(".mjs") || p.ends_with(".cjs") { "javascript" }
+    else if p.ends_with(".c") || p.ends_with(".h") { "c" }
+    else {
+        match language_of(p) {
+            .Some(l) => if l == "c" { "cpp" } else { l.clone() },
+            .None => "plaintext",
+        }
+    }
+}
+
+fn exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+}
+
+fn program(name: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    std.sys.which(name, .BinaryOnly)
+}
+
+/// Where to look for a server installed with npm.
+pub struct Search {
+    pub root: str
+    pub from: str
+    pub data_dir: str
+}
+
+/// The first `node_modules/<entry>` in `from` or a folder above it, up to `root`, else in the
+/// servers folder Vein manages under `data_dir`.
+pub fn node_entry(search: Search, entry: str) -> Option<str> needs { std.sys.Fs } {
+    let top = path_key(search.root)
+    loop (dir: str = slashed(search.from)) {
+        let candidate = "$dir/node_modules/$entry"
+        if exists(candidate) { return .Some(candidate) }
+        if path_key(dir) == top { break }
+        let parent = slashed(vein.protocol.folder_of(dir))
+        if parent.len() >= dir.len() || !path_key(parent).starts_with(top) { break }
+        continue(parent)
+    }
+    let managed = "${slashed(search.data_dir)}/servers/node_modules/$entry"
+    if exists(managed) { .Some(managed) } else { .None }
+}
+
+fn typescript_spec(root: str, file: str, data_dir: str) -> Option<Spec> needs { std.sys.Env, std.sys.Fs } {
+    let .Some(node) = program("node") else { return .None }
+    let search = Search { root: root.clone(), from: slashed(vein.protocol.folder_of(full_path(root, file))), data_dir: data_dir.clone() }
+    let .Some(entry) = node_entry(search, "typescript-language-server/lib/cli.mjs") else { return .None }
+    let fallback = "${slashed(data_dir)}/servers/node_modules/typescript/lib"
+    let server = if exists(fallback) { ",\"tsserver\":{\"fallbackPath\":${std.json.encode(fallback.clone())}}" } else { "" }
+    // Without this the server does not offer "Move to file".
+    let options = "{\"supportsMoveToFileCodeAction\":true$server}"
+    .Some(Spec {
+        name: "typescript-language-server",
+        program: node,
+        args: [entry, "--stdio"],
+        ready: .Progress("Initializing JS/TS language features…"),
+        options,
+        settle_ms: SETTLE_TYPESCRIPT_MS,
+    })
+}
+
+fn python_spec(root: str, file: str, data_dir: str) -> Option<Spec> needs { std.sys.Env, std.sys.Fs } {
+    for name in ["basedpyright-langserver", "pyright-langserver"] {
+        if program(name) is .Some(path) {
+            return .Some(Spec { name: name.clone(), program: path, args: ["--stdio"], ready: .Initialized, options: "", settle_ms: SETTLE_PYTHON_MS })
+        }
+    }
+    let .Some(node) = program("node") else { return .None }
+    let search = Search { root: root.clone(), from: slashed(vein.protocol.folder_of(full_path(root, file))), data_dir: data_dir.clone() }
+    for entry in ["basedpyright/langserver.index.js", "pyright/langserver.index.js"] {
+        if node_entry(search, entry) is .Some(path) {
+            return .Some(Spec { name: "pyright", program: node, args: [path, "--stdio"], ready: .Initialized, options: "", settle_ms: SETTLE_PYTHON_MS })
+        }
+    }
+    .None
+}
+
+/// Whether `file` belongs to a Cargo project that has no lock file, which any server run would
+/// create.
+pub fn lacks_lock_file(root: str, file: str) -> bool needs { std.sys.Fs } {
+    if language_of(file) != .Some("rust") { return false }
+    let manifest = false
+    loop (dir: str = slashed(vein.protocol.folder_of(full_path(root, file)))) {
+        if exists("$dir/Cargo.lock") { break false }
+        if exists("$dir/Cargo.toml") { manifest = true }
+        let parent = slashed(vein.protocol.folder_of(dir))
+        if parent.len() >= dir.len() || parent.is_empty() { break manifest }
+        continue(parent)
+    }
+}
+
+/// The server to start for `file`, when one is installed.
+pub fn spec_for(root: str, file: str, data_dir: str) -> Option<Spec> needs { std.sys.Env, std.sys.Fs } {
+    let .Some(language) = language_of(file) else { return .None }
+    if language == "typescript" {
+        typescript_spec(root, file, data_dir)
+    } else if language == "rust" {
+        let .Some(path) = program("rust-analyzer") else { return .None }
+        // A target folder of our own keeps cargo's output out of the project and off the user's lock.
+        let target = "${slashed(data_dir)}/cargo-target/${std.hash.xxh64(std.bytes.of_str(path_key(root)).view_of(), 0)}"
+        .Some(Spec {
+            name: "rust-analyzer",
+            program: path,
+            args: [],
+            ready: .Quiescent,
+            // Locked and offline, so cargo writes nothing into the project and fetches nothing.
+            options: "{\"cargo\":{\"targetDir\":${std.json.encode(target)},\"extraArgs\":[\"--locked\",\"--offline\"],\"metadataExtraArgs\":[\"--locked\",\"--offline\"]}}",
+            settle_ms: SETTLE_RUST_MS,
+        })
+    } else if language == "go" {
+        let .Some(path) = program("gopls") else { return .None }
+        .Some(Spec { name: "gopls", program: path, args: [], ready: .Progress("Setting up workspace"), options: "", settle_ms: SETTLE_GO_MS })
+    } else if language == "c" {
+        let .Some(path) = program("clangd") else { return .None }
+        // The background index writes into the project, so it stays off.
+        .Some(Spec {
+            name: "clangd",
+            program: path,
+            args: ["--background-index=false", "--log=error"],
+            ready: .Initialized,
+            options: "",
+            settle_ms: SETTLE_C_MS,
+        })
+    } else {
+        python_spec(root, file, data_dir)
+    }
+}

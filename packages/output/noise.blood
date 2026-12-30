@@ -1,0 +1,145 @@
+namespace vein.output
+
+pub const NOISE_MIN_LINES: u64 = 20
+/// Noise removal is used only when it saves more than this share of the text, in percent.
+pub const NOISE_MIN_SAVING_PERCENT: u64 = 10
+pub const KEEP_FRAMES: u64 = 5
+pub const KEEP_PASSING: u64 = 3
+
+/// The text without progress bars and, for tests and builds, without long stack traces,
+/// passing tests and repeats. Nothing comes back when it would not save enough.
+pub fn denoise(text: str, command: Command) -> Option<str> {
+    let lines = text.lines()
+    if lines.len() < NOISE_MIN_LINES { return .None }
+    let full = command == .Test || command == .Build
+    let out = ""
+    let frames: u64 = 0
+    let passing: u64 = 0
+    let similar: u64 = 0
+    let shape = ""
+    let dropped_frames: u64 = 0
+    for raw in lines {
+        let line = last_redraw(raw)
+        // Outside tests and builds only a line a program drew over is taken for progress.
+        if (full || raw.trim().contains("\r")) && is_progress(line) { continue }
+        if full {
+            if is_frame(line) {
+                frames += 1
+                if frames > KEEP_FRAMES {
+                    dropped_frames += 1
+                    continue
+                }
+            } else {
+                if dropped_frames > 0 { emit(mut out, "[vein: $dropped_frames more stack frames]") }
+                frames = 0
+                dropped_frames = 0
+            }
+            if is_passing(line) {
+                passing += 1
+                if passing > KEEP_PASSING { continue }
+            }
+            let now = normalized(line)
+            if !now.is_empty() && now == shape && !is_frame(line) && !is_passing(line) {
+                similar += 1
+                continue
+            }
+            if similar > 0 { emit(mut out, "[vein: $similar similar lines]") }
+            similar = 0
+            shape = now
+        }
+        emit(mut out, line)
+    }
+    if dropped_frames > 0 { emit(mut out, "[vein: $dropped_frames more stack frames]") }
+    if similar > 0 { emit(mut out, "[vein: $similar similar lines]") }
+    if passing > KEEP_PASSING { emit(mut out, "[vein: ${passing - KEEP_PASSING} more passing tests]") }
+    if out.len() * 100 >= text.len() * (100 - NOISE_MIN_SAVING_PERCENT) { return .None }
+    .Some(out)
+}
+
+fn emit(mut out: str, line: str) {
+    if !out.is_empty() { out.push("\n") }
+    out.push(line)
+}
+
+/// What is left on screen of a line a program redrew with carriage returns.
+fn last_redraw(line: str) -> str {
+    let last = ""
+    for part in line.split("\r") {
+        if !part.trim().is_empty() { last = part.clone() }
+    }
+    last
+}
+
+/// A bar of at least 10 characters together with a percentage or a counter. A rule of `=`
+/// under a heading has neither.
+fn is_progress(line: str) -> bool {
+    let run: u64 = 0
+    let longest: u64 = 0
+    for c in line.chars() {
+        // = # > and the block characters U+2580 to U+259F
+        if c == 61 || c == 35 || c == 62 || (c >= 9472 && c <= 9631) {
+            run += 1
+            if run > longest { longest = run }
+        } else {
+            run = 0
+        }
+    }
+    longest >= 10 && has_amount(line)
+}
+
+/// A digit followed by `%`, or digits on both sides of a `/`.
+fn has_amount(line: str) -> bool {
+    for i in 1..line.len() {
+        let b = line.byte(i)
+        if !is_digit(line.byte(i - 1)) { continue }
+        if b == '%' || (b == '/' && i + 1 < line.len() && is_digit(line.byte(i + 1))) { return true }
+    }
+    false
+}
+
+fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+fn is_frame(line: str) -> bool {
+    let t = line.trim()
+    (t.starts_with("at ") && (t.contains(":") || t.contains("(")))
+        || (t.starts_with("File \"") && t.contains(", line "))
+        || is_numbered_frame(t)
+}
+
+/// A frame of a Rust backtrace: `12: path::to::function`.
+fn is_numbered_frame(t: str) -> bool {
+    let found: Option<u64> = try t.find(": ")
+    let .Some(at) = found else { return false }
+    if at == 0 || !t.contains("::") { return false }
+    for i in 0..at {
+        let b = t.byte(i)
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+fn is_passing(line: str) -> bool {
+    let t = line.trim()
+    (t.starts_with("test ") && t.ends_with(" ... ok"))
+        || t.starts_with("✓ ") || t.starts_with("✔ ")
+        || t.starts_with("PASS ") || t.starts_with("--- PASS")
+        || (t.starts_with("ok ") && t.len() > 3 && t.byte(3) >= '0' && t.byte(3) <= '9')
+}
+
+/// The line with each run of digits replaced, so lines that differ only in numbers match.
+fn normalized(line: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let in_number = false
+    let t = line.trim()
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if b >= '0' && b <= '9' {
+            if !in_number { out.push_byte('#') }
+            in_number = true
+        } else {
+            out.push_byte(b)
+            in_number = false
+        }
+    }
+    out.to_str() ?? ""
+}

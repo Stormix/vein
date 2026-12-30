@@ -1,0 +1,101 @@
+namespace veindev
+
+/// The parts of `service.json` needed to talk to the service.
+@derive(std.Json)
+struct Listening {
+    port: u64
+    pid: u64
+    token: str
+}
+
+fn listening(file: str) -> Option<Listening> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(file) ?? ""
+    let decoded: Option<Listening> = try std.json.decode(text)
+    decoded
+}
+
+/// Sends one request line and returns what came back before the service closed the connection.
+fn request(at: Listening, method: str) -> str needs { std.sys.Net, std.sys.Stdio } {
+    let out = std.bytes.Bytes.new()
+    try {
+        let conn = std.sys.Net.connect(std.sys.SocketAddr.localhost(at.port.to_u16()), .Some(std.os.Timespec { sec: 2, nsec: 0 }))?
+        defer std.sys.Net.close_quiet(move conn)
+        std.sys.Net.send(conn, "{\"token\":\"${at.token}\",\"id\":1,\"method\":\"$method\",\"params\":\"{}\"}\n")?
+        while std.sys.Net.recv(conn, mut out)? > 0 {}
+    } catch {
+        // A service that traps drops the connection, which is what is being tested.
+        std.sys.IoError { kind, .. } => say("request $method ended early: ${std.text.show(kind)}")
+    }
+    out.to_str() ?? ""
+}
+
+/// A request that traps takes the service down; the next one must be answered all the same.
+pub fn crash() -> bool needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net } {
+    let home = std.path.join(std.sys.temp_dir(), "vein-crash-${std.os.current_pid()}")
+    let env = env_for(home)
+    env.push("VEIN_TEST_CRASH=1")
+    let file = std.path.join(home, "service.json")
+    let _ = vein(["service", "start"], "", env)
+    let ok = false
+    if listening(file) is .Some(first) {
+        let answer = request(first, "debug.crash")
+        let deadline = std.sys.Clock.now() + 5000000000
+        while std.sys.Clock.now() < deadline {
+            if listening(file) is .Some(next) {
+                if next.pid != first.pid && request(next, "ping").contains("\"ok\":true") {
+                    ok = answer.is_empty() && shows_nothing(next.pid)
+                    break
+                }
+            }
+            std.sys.Clock.sleep(std.time.millis(50))
+        }
+    }
+    let _ = vein(["service", "stop"], "", env)
+    std.sys.Clock.sleep(std.time.millis(500))
+    let cleared = listening(file).is_none()
+    say(if ok && cleared { "  ok    a request that traps restarts the service, which answers the next one" }
+        else { "  FAIL  restart after a trap (answered: $ok, service.json cleared: $cleared)" })
+    ok && cleared
+}
+
+/// Processor time of a process in milliseconds.
+fn processor_ms(pid: u64) -> Option<u64> needs { std.sys.Process } {
+    let cmd = std.sys.command("powershell")
+    for a in ["-NoProfile", "-Command", "[int](Get-Process -Id $pid).TotalProcessorTime.TotalMilliseconds"] { std.sys.arg(mut cmd, a) }
+    let output = try { std.sys.Process.run(cmd)? } catch {
+        std.sys.IoError { .. } => return .None
+        std.sys.Nonzero { .. } => return .None
+    }
+    let parsed: Option<u64> = try std.num.parse_u64(output.stdout.trim())
+    parsed
+}
+
+const IDLE_WATCH_MS: i64 = 5000
+const IDLE_LIMIT_MS: u64 = 100
+
+/// A service with nothing to do must not keep waking up.
+pub fn idle() -> bool needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let home = std.path.join(std.sys.temp_dir(), "vein-idle-${std.os.current_pid()}")
+    let env = env_for(home)
+    let _ = vein(["service", "start"], "", env)
+    let used: Option<u64> = .None
+    if listening(std.path.join(home, "service.json")) is .Some(at) {
+        std.sys.Clock.sleep(std.time.millis(1000))
+        if processor_ms(at.pid) is .Some(before) {
+            std.sys.Clock.sleep(std.time.millis(IDLE_WATCH_MS))
+            if processor_ms(at.pid) is .Some(after) { used = .Some(after - before) }
+        }
+    }
+    let _ = vein(["service", "stop"], "", env)
+    match used {
+        .Some(ms) => {
+            say(if ms <= IDLE_LIMIT_MS { "  ok    an idle service used $ms ms of processor time in 5 s" }
+                else { "  FAIL  an idle service used $ms ms of processor time in 5 s" })
+            ms <= IDLE_LIMIT_MS
+        }
+        .None => {
+            say("  FAIL  could not measure the idle service")
+            false
+        }
+    }
+}

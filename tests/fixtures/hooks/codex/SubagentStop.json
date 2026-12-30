@@ -1,0 +1,14 @@
+{
+  "session_id": "<session_id>",
+  "turn_id": "<turn_id>",
+  "transcript_path": "C:\\fixture\\home\\sessions\\2026\\12\\29\\rollout-<time>-<id>.jsonl",
+  "agent_transcript_path": "C:\\fixture\\home\\sessions\\2026\\12\\29\\rollout-<time>-<id>.jsonl",
+  "cwd": "C:\\fixture\\repo",
+  "hook_event_name": "SubagentStop",
+  "model": "gpt-6-luna",
+  "permission_mode": "bypassPermissions",
+  "stop_hook_active": false,
+  "agent_id": "<agent_id>",
+  "agent_type": "default",
+  "last_assistant_message": "alpha\nbeta"
+}

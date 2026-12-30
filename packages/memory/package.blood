@@ -1,0 +1,9 @@
+Package {
+    name: "vein.memory"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "vein.protocol" }
+        Dep { name: "vein.history" }
+        Dep { name: "vein.store", caps: [.Clock, .Fs, .Stdio] }
+    ]
+}

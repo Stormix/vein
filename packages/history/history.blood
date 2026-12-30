@@ -1,0 +1,309 @@
+namespace vein.history
+
+pub const MAX_COMMITS: u64 = 2500
+pub const MAX_COMMIT_FILES: u64 = 20
+pub const MIN_PAIR_COUNT: u64 = 2
+/// Commit `i` back weighs `exp(-i / DECAY)`.
+pub const DECAY: f64 = 115.0
+pub const BUGFIX_DECAY: f64 = 1000.0
+/// A commit of at least this many files, this share of them lockfiles or manifests, says nothing.
+pub const MANIFEST_MIN_FILES: u64 = 4
+pub const MANIFEST_SHARE_PERCENT: u64 = 80
+
+/// Two files that changed in the same commits.
+@derive(std.Json, Eq, Show)
+pub struct Pair {
+    pub a: str
+    pub b: str
+    pub count: u64
+    pub score: f64
+    /// The count with older commits counting less.
+    pub weighted: f64 = 0.0
+}
+
+/// How strongly a pair counts: 1 for a score of at least 1, 0.6 above 0, else 0.25.
+pub fn factor(score: f64) -> f64 {
+    if score >= 1.0 { 1.0 } else if score > 0.0 { 0.6 } else { 0.25 }
+}
+
+pub struct Commit {
+    pub subject: str
+    pub files: Vec<str>
+}
+
+@derive(Copy)
+struct FileTally {
+    commits: u64
+    churn: f64
+    bugfix: f64
+}
+
+@derive(Copy)
+struct PairTally {
+    count: u64
+    weighted: f64
+}
+
+/// What the commit log says about which files change, and which change together.
+pub struct History {
+    priv ids: Map<str, u64>
+    priv paths: Vec<str>
+    priv files: Vec<FileTally>
+    priv pairs: Map<u64, PairTally>
+    priv partners: Vec<Vec<u64>>
+    /// Commits that counted, after the skipped ones.
+    pub total: u64
+    pub max_churn: f64
+    pub max_bugfix: f64
+}
+
+pub fn empty() -> History {
+    History { ids: Map.new(), paths: [], files: [], pairs: Map.new(), partners: [], total: 0, max_churn: 0.0, max_bugfix: 0.0 }
+}
+
+fn pair_key(a: u64, b: u64) -> u64 {
+    if a < b { a * 4294967296 + b } else { b * 4294967296 + a }
+}
+
+fn id_of(mut h: History, path: str) -> u64 {
+    if h.ids.lookup(path) is .Some(id) { return id }
+    let id = h.paths.len()
+    h.ids.insert(path.clone(), id)
+    h.paths.push(path.clone())
+    h.files.push(FileTally { commits: 0, churn: 0.0, bugfix: 0.0 })
+    h.partners.push([])
+    id
+}
+
+/// Counts commits newest first, as `git log` lists them.
+pub fn build(commits: Vec<Commit>) -> History {
+    let h = empty()
+    let position: u64 = 0
+    for commit in commits {
+        if position >= MAX_COMMITS { break }
+        let back = position.to_f64()
+        position += 1
+        if skipped(commit) { continue }
+        add(mut h, commit, (0.0 - back / DECAY).exp(), (0.0 - back / BUGFIX_DECAY).exp())
+    }
+    h
+}
+
+fn add(mut h: History, commit: Commit, weight: f64, fix_weight: f64) {
+    h.total += 1
+    let fix = is_fix(commit.subject)
+    let ids: Vec<u64> = []
+    for path in commit.files {
+        let id = id_of(mut h, path)
+        if ids.contains(id) { continue }
+        ids.push(id)
+        h.files[id].commits += 1
+        h.files[id].churn += weight
+        if fix { h.files[id].bugfix += fix_weight }
+        h.max_churn = h.max_churn.max(h.files[id].churn)
+        h.max_bugfix = h.max_bugfix.max(h.files[id].bugfix)
+    }
+    for i in 0..ids.len() {
+        for j in i + 1..ids.len() {
+            let key = pair_key(ids[i], ids[j])
+            let old: PairTally = h.pairs.lookup(key) ?? PairTally { count: 0, weighted: 0.0 }
+            if old.count == 0 {
+                h.partners[ids[i]].push(ids[j])
+                h.partners[ids[j]].push(ids[i])
+            }
+            h.pairs.insert(key, PairTally { count: old.count + 1, weighted: old.weighted + weight })
+        }
+    }
+}
+
+fn ascii_lower(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        out.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
+    }
+    out.to_str() ?? ""
+}
+
+fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+/// `1.2.3`, `v2.0.0-rc.1`, with nothing after it but a `(#41)`.
+fn is_version(text: str) -> bool {
+    let words = text.split(" ")
+    let first: str = words.get_cloned(0) ?? ""
+    let second: str = words.get_cloned(1) ?? ""
+    if words.len() > 2 || (words.len() == 2 && !second.starts_with("(#")) { return false }
+    let digits: str = if first.starts_with("v") { first[1..first.len()].clone() } else { first }
+    if digits.is_empty() || !is_digit(digits.byte(0)) { return false }
+    digits.contains(".")
+}
+
+/// Releases, version bumps and dependency bumps, each matched as a whole subject: `release lock on
+/// drop` is ordinary work.
+fn is_housekeeping(subject: str) -> bool {
+    let text = ascii_lower(subject.trim())
+    // A conventional `type(scope)!: ` prefix.
+    let kind: str = ""
+    let scope: str = ""
+    let colon: Option<u64> = try text.find(": ")
+    if colon is .Some(at) {
+        let head: str = text[0..at].clone()
+        if !head.contains(" ") {
+            let open: Option<u64> = try head.find("(")
+            if open is .Some(paren) {
+                kind = head[0..paren].clone()
+                scope = head[paren + 1..head.len()].clone()
+            } else {
+                kind = head.clone()
+            }
+            text = text[at + 2..text.len()].trim().clone()
+        }
+    }
+    if scope.starts_with("deps") || kind.starts_with("deps") || kind.starts_with("release") { return true }
+    if is_version(text) { return true }
+    let words = text.split(" ")
+    let first: str = words.get_cloned(0) ?? ""
+    let second: str = words.get_cloned(1) ?? ""
+    if first == "release" { return words.len() == 1 || is_version(second) || is_version("$second ${words.get_cloned(2) ?? ""}".trim()) }
+    if first == "bump" { return text.contains(" from ") || text.contains("version") || words.len() == 2 }
+    if first == "update" {
+        return second == "dependency" || second == "dependencies" || text.starts_with("update rust crate") || text.starts_with("update module ")
+    }
+    text.contains("bump version") || text.contains("version bump")
+}
+
+fn file_name(path: str) -> str {
+    let cut = loop (i: u64 = path.len()) {
+        if i == 0 || path.byte(i - 1) == '/' { break i }
+        continue(i - 1)
+    }
+    path[cut..path.len()].clone()
+}
+
+fn is_manifest(path: str) -> bool {
+    let name = file_name(path)
+    name == "package.json" || name == "package-lock.json" || name == "pnpm-lock.yaml" || name == "yarn.lock"
+        || name == "bun.lock" || name == "bun.lockb" || name == "Cargo.toml" || name == "Cargo.lock"
+        || name == "go.mod" || name == "go.sum" || name == "package.lock" || name == "package.blood"
+        || name == "pyproject.toml" || name == "poetry.lock" || name == "uv.lock" || name == "Gemfile.lock"
+        || name == "composer.json" || name == "composer.lock"
+}
+
+/// Whether a commit is left out: too large, housekeeping, or nearly all lockfiles and manifests.
+pub fn skipped(commit: Commit) -> bool {
+    if commit.files.len() > MAX_COMMIT_FILES || is_housekeeping(commit.subject) { return true }
+    if commit.files.len() < MANIFEST_MIN_FILES { return false }
+    let manifests = commit.files.filter { f => is_manifest(f) }.len()
+    manifests * 100 >= commit.files.len() * MANIFEST_SHARE_PERCENT
+}
+
+/// Whether the subject says the commit repaired something.
+pub fn is_fix(subject: str) -> bool {
+    let word = std.bytes.Bytes.new()
+    // One past the end closes the last word. Bytes, because a word may stop inside another letter.
+    for i in 0..subject.len() + 1 {
+        let b: u8 = if i < subject.len() { subject.byte(i) } else { 32 }
+        let lower: u8 = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+        if lower >= 'a' && lower <= 'z' {
+            word.push_byte(lower)
+            continue
+        }
+        if is_fix_word(word.to_str() ?? "") { return true }
+        word.clear()
+    }
+    false
+}
+
+fn is_fix_stem(stem: str) -> bool {
+    stem == "fix" || stem == "bug" || stem == "bugfix" || stem == "regression" || stem == "crash" || stem == "hotfix"
+}
+
+/// `crashed`, `bugs` and `fixing` count like their stems.
+fn is_fix_word(word: str) -> bool {
+    if is_fix_stem(word) { return true }
+    for ending in ["s", "es", "ed", "ing"] {
+        if word.ends_with(ending) && is_fix_stem(word[0..word.len() - ending.len()].clone()) { return true }
+    }
+    false
+}
+
+/// Folders of other people's code, which neither history nor the graph reads.
+pub const VENDORED_FOLDERS: [str; 4] = ["node_modules", "vendor", "third_party", ".repos"]
+
+pub fn is_vendored(path: str) -> bool {
+    let from: u64 = 0
+    for i in 0..path.len() {
+        if path.byte(i) != '/' { continue }
+        let part = ascii_lower(path[from..i])
+        for folder in VENDORED_FOLDERS {
+            if part == folder { return true }
+        }
+        from = i + 1
+    }
+    false
+}
+
+/// The partners of a file seen together at least `MIN_PAIR_COUNT` times, strongest first.
+pub fn pairs_for(h: History, file: str) -> Vec<Pair> {
+    let out: Vec<Pair> = []
+    let .Some(id) = h.ids.lookup(file) else { return out }
+    for other in h.partners[id] {
+        let .Some(tally) = h.pairs.lookup(pair_key(id, other)) else { continue }
+        if tally.count < MIN_PAIR_COUNT { continue }
+        let lift = tally.count.to_f64() * h.total.to_f64() / (h.files[id].commits.to_f64() * h.files[other].commits.to_f64())
+        out.push(Pair { a: file.clone(), b: h.paths[other].clone(), count: tally.count, score: lift.ln(), weighted: tally.weighted })
+    }
+    out.sort_by { x, y =>
+        if x.score > y.score { std.Ordering.Less }
+        else if x.score < y.score { std.Ordering.Greater }
+        else if x.count != y.count { y.count.cmp(x.count) }
+        else { x.b.cmp(y.b) }
+    }
+    out
+}
+
+/// How often a file changed, recent commits counting most.
+pub fn churn(h: History, file: str) -> f64 {
+    let .Some(id) = h.ids.lookup(file) else { return 0.0 }
+    h.files[id].churn
+}
+
+/// The same for commits that repaired something.
+pub fn bugfix_churn(h: History, file: str) -> f64 {
+    let .Some(id) = h.ids.lookup(file) else { return 0.0 }
+    h.files[id].bugfix
+}
+
+/// Carries a file's history to its new name, when the rename is seen as it happens. When the log
+/// already knows the new name, the two histories are added together.
+pub fn rename(mut h: History, from: str, to: str) {
+    if from == to { return }
+    let .Some(old) = h.ids.remove(from) else { return }
+    let .Some(new) = h.ids.lookup(to) else {
+        h.ids.insert(to.clone(), old)
+        h.paths[old] = to.clone()
+        return
+    }
+    let moved = h.files[old]
+    h.files[new].commits += moved.commits
+    h.files[new].churn += moved.churn
+    h.files[new].bugfix += moved.bugfix
+    h.max_churn = h.max_churn.max(h.files[new].churn)
+    h.max_bugfix = h.max_bugfix.max(h.files[new].bugfix)
+    let others: Vec<u64> = h.partners[old].clone()
+    for other in others {
+        let .Some(tally) = h.pairs.remove(pair_key(old, other)) else { continue }
+        h.partners[other] = h.partners[other].filter { p => p != old }
+        if other == new { continue }
+        let key = pair_key(new, other)
+        let held: PairTally = h.pairs.lookup(key) ?? PairTally { count: 0, weighted: 0.0 }
+        if held.count == 0 {
+            h.partners[new].push(other)
+            h.partners[other].push(new)
+        }
+        h.pairs.insert(key, PairTally { count: held.count + tally.count, weighted: held.weighted + tally.weighted })
+    }
+    h.partners[new] = h.partners[new].filter { p => p != old }
+    let none: Vec<u64> = []
+    h.partners[old] = none
+}

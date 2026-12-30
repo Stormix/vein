@@ -1,0 +1,297 @@
+namespace vein.tools
+
+// The tools that read the code graph, with a language server where it can confirm an answer.
+
+const LSP_MS: u64 = 30000
+const MAP_FILES: u64 = 60
+const MAP_SYMBOLS: u64 = 8
+const REPORT_ITEMS: u64 = 100
+const PARTIAL_MATCHES: u64 = 50
+
+fn building() -> Failure {
+    Failure { why: "the code graph is still being built; call again in a few seconds" }
+}
+
+/// What a name answer may be missing, or nothing.
+fn gaps(answer: vein.graph.NameAnswer) -> str {
+    if answer.complete { return "" }
+    let out = "\nnote: this answer may be incomplete."
+    if answer.skipped_count > 0 {
+        let shown: Vec<str> = []
+        for s in answer.skipped { shown.push("${s.path} (${s.reason})") }
+        out.push(" Not read: ${answer.skipped_count} files, such as ${std.text.join(shown, ", ")}.")
+    }
+    if !answer.partial_languages.is_empty() {
+        let names: Vec<str> = []
+        for l in answer.partial_languages { names.push(std.text.show(l)) }
+        out.push(" Some declaration kinds are not covered in ${std.text.join(names, ", ")}.")
+    }
+    out
+}
+
+fn find_symbol(ctx: Context, name: str, partial: bool) -> str fails { Failure } {
+    let .Some(g) = ctx.graph else { fail building() }
+    let answer = if partial { vein.graph.find_containing(g, name, PARTIAL_MATCHES) } else { vein.graph.find(g, name) }
+    "${render_symbols(answer.symbols)}${gaps(answer)}"
+}
+
+/// The definitions of `name`, only those in `file` when one is given.
+fn definitions(g: vein.graph.Graph, name: str, file: str) -> Vec<vein.graph.Symbol> fails { Failure } {
+    let found = vein.graph.find(g, name)
+    let out: Vec<vein.graph.Symbol> = []
+    for s in found.symbols {
+        if file == "." || s.file == file { out.push(s.clone()) }
+    }
+    if out.is_empty() { fail Failure { why: "no definition of $name is in the graph${gaps(found)}" } }
+    out
+}
+
+/// Where the name stands on a line of a file, as a language server wants it.
+fn place(root: str, file: str, line: u64, name: str) -> vein.lsp.Location needs { std.sys.Fs } fails { Failure } {
+    let full = vein.lsp.full_path(root, file)
+    let text = try { std.sys.Fs.read_text(full)? } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => fail Failure { why: "$file cannot be read as text" }
+    }
+    let lines = text.split("\n")
+    if line == 0 || line > lines.len() { fail Failure { why: "$file has ${lines.len()} lines" } }
+    let found: Option<u64> = try lines[line - 1].find(name)
+    let .Some(at) = found else { fail Failure { why: "$name is not on line $line of $file" } }
+    vein.lsp.Location { file: file.clone(), line, column: at + 1 }
+}
+
+fn places(root: str, found: Vec<vein.lsp.Location>) -> str needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for at in found {
+        let text = std.sys.Fs.read_text(vein.lsp.full_path(root, at.file)) ?? ""
+        let lines = text.split("\n")
+        let shown = if at.line > 0 && at.line <= lines.len() { lines[at.line - 1].trim().clone() } else { "" }
+        out.push("${vein.lsp.short_path(root, vein.lsp.full_path(root, at.file))}:${at.line}: $shown")
+    }
+    if out.is_empty() { "the language server found nothing; it may still be loading, so ask again" } else { std.text.join(out, "\n") }
+}
+
+/// Go to definition, or with `all` every use.
+fn located(servers: std.sync.Mutex<vein.lsp.Pool>, ctx: Context, file: str, line: u64, name: str, all: bool) -> str needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { Failure } {
+    let at = place(ctx.root, file, line, name)?
+    let found = ""
+    let why = ""
+    servers.with { mut pool =>
+        let answer: Result<Vec<vein.lsp.Location>, vein.lsp.Unavailable> = if all {
+            try vein.lsp.references(mut pool, ctx.root, at, [], LSP_MS)
+        } else {
+            try vein.lsp.definition(mut pool, ctx.root, at, LSP_MS)
+        }
+        match answer {
+            .Ok(list) => found = places(ctx.root, list),
+            .Err(e) => why = e.reason(),
+        }
+    }
+    if !why.is_empty() { fail Failure { why: "no language server answer: $why" } }
+    found
+}
+
+fn callers(servers: std.sync.Mutex<vein.lsp.Pool>, ctx: Context, name: str, file: str) -> str needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { Failure } {
+    let .Some(g) = ctx.graph else { fail building() }
+    let out: Vec<str> = []
+    for symbol in definitions(g, name, file)? {
+        let found = vein.graph.callers(g, symbol)
+        let note = ""
+        let at: Option<vein.lsp.Location> = try place(ctx.root, symbol.file, symbol.line, symbol.name)
+        if at is .Some(here) {
+            servers.with { mut pool =>
+                match vein.lsp.confirm_callers(mut pool, ctx.root, here, [], LSP_MS) {
+                    .Confirmed(list) => {
+                        let sure: Vec<vein.graph.Reference> = []
+                        for u in list {
+                            let path = vein.lsp.short_path(ctx.root, vein.lsp.full_path(ctx.root, u.file))
+                            if path == symbol.file && u.line == symbol.line { continue }
+                            sure.push(vein.graph.Reference { file: path, line: u.line, certainty: .Confirmed })
+                        }
+                        found = vein.graph.confirmed_over(found.clone(), sure)
+                    }
+                    .Unconfirmed(why) => note = " (no language server to confirm: $why)",
+                }
+            }
+        }
+        out.push("callers of ${symbol.name} at ${symbol.file}:${symbol.line}$note\n${render_references(found)}")
+    }
+    std.text.join(out, "\n\n")
+}
+
+fn is_name_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b >= 128
+}
+
+/// The names followed by `(` in `text`.
+fn called_names(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if is_name_byte(b) { continue }
+        if b == '(' && i > start {
+            let name = text[start..i].clone()
+            if !out.contains(name) { out.push(name) }
+        }
+        start = i + 1
+    }
+    out
+}
+
+fn callees(ctx: Context, name: str, file: str) -> str needs { std.sys.Fs } fails { Failure } {
+    let .Some(g) = ctx.graph else { fail building() }
+    let out: Vec<str> = []
+    for symbol in definitions(g, name, file)? {
+        let text = std.sys.Fs.read_text(vein.lsp.full_path(ctx.root, symbol.file)) ?? ""
+        let lines = text.split("\n")
+        let body = ""
+        let last = std.num.min(std.num.max(symbol.end_line, symbol.line), lines.len())
+        for i in symbol.line..last { body.push("${lines[i]}\n") }
+        let found: Vec<str> = []
+        for called in called_names(body) {
+            if called == symbol.name { continue }
+            for target in vein.graph.find(g, called).symbols {
+                found.push("$called at ${target.file}:${target.line} guess (matched by name)")
+            }
+        }
+        let shown = if found.is_empty() { "nothing defined in this project" } else { std.text.join(found, "\n") }
+        out.push("${symbol.name} at ${symbol.file}:${symbol.line} calls:\n$shown")
+    }
+    std.text.join(out, "\n\n")
+}
+
+fn in_folder(path: str, folder: str) -> bool {
+    folder == "." || path == folder || path.starts_with("$folder/")
+}
+
+/// How well a file answers a question: each word its definitions or its path hold counts by how rare
+/// the word is, twice when a definition has exactly that name.
+fn answers(g: vein.graph.Graph, words: Vec<str>) -> Map<str, f64> {
+    let paths: Vec<str> = []
+    for f in vein.graph.ranked(g, vein.graph.Boost.none(), vein.graph.file_count(g)) { paths.push(f.path.clone()) }
+    let scores: Map<str, f64> = Map.new()
+    for word in words {
+        let hits: Vec<(str, f64)> = []
+        for path in paths {
+            let weight: f64 = if lowered(path).contains(word) { 1.0 } else { 0.0 }
+            for s in vein.graph.symbols_in(g, path) {
+                let name = lowered(s.name)
+                if name == word { weight = 2.0 } else if name.contains(word) { weight = weight.max(1.0) }
+            }
+            if weight > 0.0 { hits.push((path.clone(), weight)) }
+        }
+        let rarity = std.f64.ln((paths.len() + 1).to_f64() / (hits.len() + 1).to_f64())
+        for h in hits { scores.insert(h.0.clone(), (scores.lookup(h.0) ?? 0.0) + h.1 * rarity) }
+    }
+    scores
+}
+
+fn lowered(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        out.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
+    }
+    out.to_str() ?? text.clone()
+}
+
+/// The words of a question, without punctuation.
+fn question_words(query: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..=query.len() {
+        if i < query.len() && is_name_byte(query.byte(i)) { continue }
+        if i > start + 2 {
+            let word = lowered(query[start..i].clone())
+            if !out.contains(word) { out.push(word) }
+        }
+        start = i + 1
+    }
+    out
+}
+
+fn map(ctx: Context, folder: str, query: str) -> str fails { Failure } {
+    let .Some(g) = ctx.graph else { fail building() }
+    let boost = vein.graph.Boost.none()
+    let words = question_words(query)
+    boost.prompt_words = words.clone()
+    let files = vein.graph.ranked(g, boost, vein.graph.file_count(g))
+    if !words.is_empty() {
+        let scores = answers(g, words)
+        files.sort_by { a, b =>
+            let left = scores.lookup(a.path) ?? 0.0
+            let right = scores.lookup(b.path) ?? 0.0
+            if left > right { std.Ordering.Less } else if left < right { std.Ordering.Greater }
+            else if a.score > b.score { std.Ordering.Less } else if a.score < b.score { std.Ordering.Greater }
+            else { a.path.cmp(b.path) }
+        }
+    }
+    let out: Vec<str> = []
+    let shown: u64 = 0
+    for file in files {
+        if !in_folder(file.path, folder) { continue }
+        if shown == MAP_FILES { break }
+        shown += 1
+        out.push(file.path.clone())
+        for s in vein.graph.top_symbols(g, file.path, MAP_SYMBOLS) {
+            out.push("  ${s.line} ${if s.signature.is_empty() { s.name.clone() } else { s.signature.clone() }}")
+        }
+    }
+    if out.is_empty() { "no files are indexed there" } else { std.text.join(out, "\n") }
+}
+
+fn outline(ctx: Context, file: str) -> str needs { std.sys.Fs, vein.grammars.TreeSitter } fails { Failure } {
+    let .Some(language) = vein.grammars.language_for(file) else { fail Failure { why: "there is no grammar for $file" } }
+    let text = try { std.sys.Fs.read_text(vein.lsp.full_path(ctx.root, file))? } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => fail Failure { why: "$file cannot be read as text" }
+    }
+    let items = try { vein.grammars.outline(language, text)? } catch {
+        vein.protocol.NotReady { what } => fail Failure { why: "no outline: $what" }
+    }
+    render_outline(file, items)
+}
+
+fn graph_query(ctx: Context, query: str, file: str) -> str fails { Failure } {
+    let .Some(g) = ctx.graph else { fail building() }
+    if query == "cochanged" { return render_pairs(file, vein.graph.pairs(g, file)) }
+    let found = vein.graph.importers(g, file)
+    if query == "dependents" {
+        // Importers of importers, nearest first.
+        let seen: Set<str> = Set.new()
+        let _ = seen.insert(file.clone())
+        for f in found { let _ = seen.insert(f.clone()) }
+        let i: u64 = 0
+        while i < found.len() {
+            for next in vein.graph.importers(g, found[i]) {
+                if seen.insert(next.clone()) { found.push(next.clone()) }
+            }
+            i += 1
+        }
+    }
+    if found.is_empty() { "nothing imports $file" } else { std.text.join(found, "\n") }
+}
+
+fn duplicates(ctx: Context, folder: str) -> str fails { Failure } {
+    let .Some(g) = ctx.graph else { fail building() }
+    let out: Vec<str> = []
+    for d in vein.graph.duplicates(g, REPORT_ITEMS) {
+        let copies: Vec<str> = []
+        let here = false
+        for s in d.copies {
+            if in_folder(s.file, folder) { here = true }
+            copies.push("  ${s.file}:${s.line} ${s.name}")
+        }
+        if here { out.push("${d.lines} lines, ${copies.len()} copies\n${std.text.join(copies, "\n")}") }
+    }
+    if out.is_empty() { "no repeated functions found" } else { std.text.join(out, "\n") }
+}
+
+fn dead_code(ctx: Context, folder: str) -> str fails { Failure } {
+    let .Some(g) = ctx.graph else { fail building() }
+    let found: Vec<vein.graph.Symbol> = []
+    for s in vein.graph.dead(g, REPORT_ITEMS) {
+        if in_folder(s.file, folder) { found.push(s.clone()) }
+    }
+    if found.is_empty() { return "nothing looks unused" }
+    "Nothing seems to use these. Matched by name, so check before deleting.\n${render_symbols(found)}"
+}

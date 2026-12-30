@@ -1,0 +1,112 @@
+namespace veindev
+
+// The downloadable archive and its hash, in dist/release.
+
+const RELEASE_FILES: [str; 4] = ["README.md", "LICENSE", "THIRD-PARTY-NOTICES.md", "CHANGELOG.md"]
+const RELEASE_FOLDERS: [str; 5] = ["skills", "plugin", "licenses", "examples", "docs"]
+
+/// What the archive must hold and `root` does not have.
+pub fn missing_parts(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let wanted: Vec<str> = ["dist/vein.exe", "dist/vein-service.exe"]
+    for file in RELEASE_FILES { wanted.push(file.clone()) }
+    for name in RELEASE_FOLDERS {
+        if name != "skills" { wanted.push(name.clone()) }
+    }
+    for skill in ["vein", "vein-goal", "vein-review", "vein-scout"] { wanted.push("skills/$skill/SKILL.md") }
+    let missing: Vec<str> = []
+    for part in wanted {
+        if !(std.sys.Fs.exists(std.path.join(root, part)) ?? false) { missing.push(part.clone()) }
+    }
+    missing
+}
+
+fn copy_tree(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(to)?
+    let pending: Vec<str> = [""]
+    let seen: u64 = 0
+    while seen < pending.len() {
+        let folder = pending.get_cloned(seen) ?? ""
+        seen += 1
+        for entry in std.sys.Fs.list(std.path.join(from, folder))? {
+            let name = std.path.join(folder, entry.name)
+            if entry.kind == .Dir {
+                std.sys.Fs.make_dir_all(std.path.join(to, name))?
+                pending.push(name)
+            } else {
+                let _ = std.sys.Fs.copy_file(std.path.join(from, name), std.path.join(to, name))?
+            }
+        }
+    }
+}
+
+/// Puts everything the archive holds in one folder.
+fn stage(folder: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(folder)? { std.sys.Fs.remove_tree(folder)? }
+    std.sys.Fs.make_dir_all(folder)?
+    for program in ["vein.exe", "vein-service.exe"] {
+        let _ = std.sys.Fs.copy_file("dist/$program", "$folder/$program")?
+    }
+    for file in RELEASE_FILES {
+        let _ = std.sys.Fs.copy_file(file, "$folder/$file")?
+    }
+    for name in RELEASE_FOLDERS {
+        copy_tree(name, "$folder/$name")?
+    }
+}
+
+fn hex(bytes: [u8]) -> str {
+    let digits = "0123456789abcdef"
+    let out: Vec<u8> = []
+    for b in bytes {
+        out.push(digits.byte((b >> 4).to_u64()))
+        out.push(digits.byte((b & 15).to_u64()))
+    }
+    std.text.from_utf8(out) ?? ""
+}
+
+fn version_of(text: str) -> str {
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if trimmed.starts_with("version:") { return trimmed.replace("version:", "").replace("\"", "").trim().clone() }
+    }
+    ""
+}
+
+pub fn release() -> bool needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+    let version = version_of(std.sys.Fs.read_text("apps/cli/package.blood") ?? "")
+    if version.is_empty() {
+        say("could not read the version from apps/cli/package.blood")
+        return false
+    }
+    let missing = missing_parts(".")
+    if !missing.is_empty() {
+        say("cannot release, these are missing: ${std.text.join(missing, ", ")}")
+        return false
+    }
+    let name = "vein-$version-windows-x86_64"
+    let folder = "dist/release/$name"
+    let archive = "dist/release/$name.zip"
+    let staged: Result<(), std.sys.IoError> = try stage(folder)
+    if staged.is_err() {
+        say("could not prepare $folder")
+        return false
+    }
+    // Windows ships tar.exe, which writes a zip when the name ends in .zip.
+    let tar = "${std.sys.Env.var("SystemRoot") ?? "C:\\Windows"}\\System32\\tar.exe"
+    if !passes([tar, "-a", "-c", "-f", archive.clone(), "-C", folder.clone(), "."]) { return false }
+    try {
+        let bytes = std.sys.Fs.read(archive)?
+        let hash = std.crypto.Sha256.new()
+        std.crypto.Sha256.update(mut hash, bytes.view_of())
+        let digest = std.crypto.Sha256.finish(mut hash)
+        std.sys.write_text("dist/release/SHA256SUMS.txt", "${hex(digest)}  $name.zip\n")?
+        std.sys.Fs.remove_tree(folder)?
+        say("built $archive")
+        true
+    } catch {
+        std.sys.IoError { path, .. } => {
+            say("could not write $path")
+            false
+        }
+    }
+}

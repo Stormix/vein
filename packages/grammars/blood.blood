@@ -1,0 +1,214 @@
+namespace vein.grammars
+
+// Blood has no tree-sitter grammar. This finds where definitions start and end; the service takes
+// their names, visibility and signatures from the Blood compiler where it can.
+
+struct Scan {
+    depth: u64
+    /// Definitions whose body has not closed: the index and the depth it started at.
+    open: Vec<(u64, u64)>
+}
+
+fn word_end(line: str, from: u64) -> u64 {
+    let i = from
+    while i < line.len() && is_word(line.byte(i)) { i += 1 }
+    i
+}
+
+/// The line without attributes such as `@derive(Copy)` that stand before a declaration on it.
+fn after_attributes(line: str) -> str {
+    let rest = line.trim()
+    while rest.starts_with("@") {
+        let depth: u64 = 0
+        let end = loop (i: u64 = 1) {
+            if i >= rest.len() { break i }
+            let b = rest.byte(i)
+            if b == '(' { depth += 1 }
+            if b == ')' && depth > 0 { depth -= 1 }
+            if depth == 0 && b == ' ' { break i }
+            continue(i + 1)
+        }
+        rest = rest[end..rest.len()].trim()
+    }
+    rest
+}
+
+/// The kind and name a line declares, when it declares something.
+fn declared(line: str) -> Option<(str, str)> {
+    let rest = after_attributes(line)
+    loop {
+        let before = rest.len()
+        for modifier in ["pub ", "priv ", "linear ", "shareable ", "extern "] {
+            if rest.starts_with(modifier) { rest = rest[modifier.len()..rest.len()].trim() }
+        }
+        if rest.len() == before { break }
+    }
+    if rest.starts_with("test \"") {
+        let tail = rest[6..rest.len()]
+        let close: Option<u64> = try tail.find("\"")
+        let .Some(to) = close else { return .None }
+        return .Some(("test", tail[0..to].clone()))
+    }
+    for keyword in ["fn", "struct", "enum", "trait", "const", "service", "layer", "impl", "type"] {
+        if !rest.starts_with(keyword) || rest.len() <= keyword.len() { continue }
+        let next = rest.byte(keyword.len())
+        if next != ' ' && next != '<' { continue }
+        let tail = rest[keyword.len() + 1..rest.len()].trim()
+        // `Owner.name` and `std.x.Name` are named by their last part.
+        let end = loop (i: u64 = 0) {
+            if i >= tail.len() || !(is_word(tail.byte(i)) || tail.byte(i) == '.') { break i }
+            continue(i + 1)
+        }
+        if end == 0 { return .None }
+        return .Some((keyword.clone(), last_part(tail[0..end].clone())))
+    }
+    .None
+}
+
+fn last_part(path: str) -> str {
+    let cut = loop (i: u64 = path.len()) {
+        if i == 0 || path.byte(i - 1) == '.' { break i }
+        continue(i - 1)
+    }
+    path[cut..path.len()].clone()
+}
+
+fn is_keyword(word: str) -> bool {
+    for k in ["pub", "priv", "fn", "let", "if", "else", "for", "in", "loop", "while", "match", "return", "struct", "enum",
+        "trait", "impl", "const", "test", "namespace", "needs", "fails", "true", "false", "assert", "mut", "move", "self"] {
+        if word == k { return true }
+    }
+    false
+}
+
+/// Code of one line with strings and comments blanked out, so braces and names in them do not count.
+/// What `${..}` holds inside a string is code and stays.
+fn code_of(line: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let quote: u8 = 0
+    let raw = false
+    // One entry for each `${` that is still open: the braces opened inside it.
+    let open: Vec<u64> = []
+    let i: u64 = 0
+    while i < line.len() {
+        let b = line.byte(i)
+        let next: u8 = if i + 1 < line.len() { line.byte(i + 1) } else { 0 }
+        if quote != 0 {
+            if b == '\\' && !raw {
+                i += 1
+                out.push_byte(' ')
+            } else if b == '$' && next == '$' && !raw {
+                i += 1
+                out.push_byte(' ')
+            } else if b == '$' && next == '{' && quote == '"' && !raw {
+                open.push(0)
+                quote = 0
+                i += 1
+                out.push_byte(' ')
+            } else if b == quote {
+                quote = 0
+            }
+            out.push_byte(' ')
+        } else if b == '/' && next == '/' {
+            break
+        } else if b == '"' || b == '\'' {
+            quote = b
+            raw = i > 0 && line.byte(i - 1) == 'r' && (i == 1 || !is_word(line.byte(i - 2)))
+            out.push_byte(' ')
+        } else if b == '}' && !open.is_empty() && open[open.len() - 1] == 0 {
+            // The interpolation ends and its string goes on. Only a string that is not raw has one.
+            open.truncate(open.len() - 1)
+            quote = '"'
+            raw = false
+            out.push_byte(' ')
+        } else {
+            if !open.is_empty() {
+                let top = open.len() - 1
+                if b == '{' { open[top] += 1 }
+                if b == '}' { open[top] -= 1 }
+            }
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+fn blood_facts(source: str) -> Facts {
+    let out = no_facts()
+    let scan = Scan { depth: 0, open: [] }
+    let number: u64 = 0
+    for line in source.lines() {
+        number += 1
+        let code = code_of(line)
+        if declared(line) is .Some(d) {
+            if !code.trim().is_empty() {
+                let trimmed = after_attributes(line)
+                // Everything opened at this depth or deeper has ended by now.
+                out.definitions.push(Definition {
+                    name: d.1.clone(), kind: blood_kind(d.0), first_line: number, last_line: number,
+                    exported: trimmed.starts_with("pub "), signature: signature(trimmed, 0),
+                })
+                scan.open.push((out.definitions.len() - 1, scan.depth))
+            }
+        }
+        let had_brace = false
+        for i in 0..code.len() {
+            let b = code.byte(i)
+            if b == '{' { scan.depth += 1; had_brace = true }
+            if b == '}' && scan.depth > 0 {
+                scan.depth -= 1
+                had_brace = true
+            }
+        }
+        // A definition ends on the line that brings the depth back to where it began.
+        while !scan.open.is_empty() {
+            let (index, depth) = scan.open[scan.open.len() - 1]
+            let ends_here = scan.depth <= depth && (had_brace || !continues(code))
+            if !ends_here { break }
+            out.definitions[index].last_line = number
+            scan.open.truncate(scan.open.len() - 1)
+        }
+        if !code.trim().starts_with("namespace ") { line_mentions(code, number, mut out.mentions) }
+    }
+    out
+}
+
+/// Whether a line without braces leaves a signature unfinished.
+fn continues(code: str) -> bool {
+    let t = code.trim()
+    t.ends_with("(") || t.ends_with(",") || t.ends_with("=")
+}
+
+fn blood_kind(keyword: str) -> str {
+    if keyword == "fn" || keyword == "test" { "function" }
+    else if keyword == "struct" { "struct" }
+    else if keyword == "enum" { "enum" }
+    else if keyword == "const" { "constant" }
+    else if keyword == "impl" { "impl" }
+    else if keyword == "type" { "type" }
+    else { "trait" }
+}
+
+fn declares(line: str, word: str) -> bool {
+    let found = declared(line)
+    let .Some(d) = found else { return false }
+    d.1 == word
+}
+
+fn line_mentions(code: str, number: u64, mut out: Vec<Mention>) {
+    let i: u64 = 0
+    while i < code.len() {
+        let b = code.byte(i)
+        if !is_word(b) { i += 1; continue }
+        let end = word_end(code, i)
+        let word: str = code[i..end].clone()
+        let starts_with_digit = b >= '0' && b <= '9'
+        if !starts_with_digit && !is_keyword(word) && !declares(code, word) {
+            let kind: MentionKind = if end < code.len() && code.byte(end) == '(' { .Call }
+                else if b >= 'A' && b <= 'Z' { .Type } else { .Name }
+            out.push(Mention { name: word, line: number, kind })
+        }
+        i = end
+    }
+}

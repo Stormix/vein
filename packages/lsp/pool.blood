@@ -1,0 +1,250 @@
+namespace vein.lsp
+
+/// A server that was not asked anything for this long is stopped.
+pub const IDLE_STOP_MS: u64 = 600_000
+/// A request a loaded server ignored for at least this long counts towards stopping it.
+pub const STALL_MS: u64 = 2_000
+pub const MAX_STALLS: u64 = 3
+/// Starts allowed per server within `RESTART_WINDOW_MS` before it is left alone.
+pub const MAX_STARTS: u64 = 4
+pub const RESTART_WINDOW_MS: u64 = 600_000
+const SHUTDOWN_MS: u64 = 2_000
+
+@derive(Eq, Show)
+pub struct Config {
+    /// Vein's data folder. Managed servers and build output of servers go under it.
+    pub data_dir: str
+    pub idle_ms: u64
+    pub overrides: Vec<Override>
+}
+
+pub fn Config.new(data_dir: str) -> Config {
+    Config { data_dir: data_dir.clone(), idle_ms: IDLE_STOP_MS, overrides: [] }
+}
+
+struct Slot {
+    key: str
+    session: Session
+    child: Option<std.sys.IoChild>
+    last_used: u64
+    starts: Vec<u64>
+}
+
+/// The language servers in use. It holds child processes, so end it with `Pool.close`.
+pub linear struct Pool {
+    priv config: Config
+    priv clock: std.time.Timer
+    priv slots: Vec<Slot>
+}
+
+pub fn Pool.new(move config: Config) -> Pool needs { std.sys.Clock } {
+    Pool { config, clock: std.time.Timer.start(), slots: Vec.new_linear() }
+}
+
+fn put(mut slot: Option<std.sys.IoChild>, move io: std.sys.IoChild) needs { std.sys.Process } {
+    let old = std.mem.replace(mut slot, .Some(move io))
+    match move old {
+        .None => {}
+        .Some(extra) => extra.abort(),
+    }
+}
+
+fn kill(mut slot: Option<std.sys.IoChild>) needs { std.sys.Process } {
+    let old = std.mem.replace(mut slot, .None)
+    match move old {
+        .None => {}
+        .Some(io) => io.abort(),
+    }
+}
+
+/// Asks a server to exit and kills it if it does not.
+fn stop(mut s: Session, move io: std.sys.IoChild) needs { std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    s.until = s.now() + SHUTDOWN_MS
+    try {
+        if s.initialized {
+            let until = s.now() + SHUTDOWN_MS
+            let _ = ask(mut s, mut io, "shutdown", "", until)?
+            notify(mut s, mut io, "exit", "")?
+        }
+    } catch {
+        why => {
+            s.stderr_tail = why.reason()
+            s.dead = true
+        }
+    }
+    io.close_stdin()
+    let exit: Option<std.sys.Exit> = io.wait_within(SHUTDOWN_MS * 1_000_000) catch { std.sys.IoError { .. } => .None }
+    if exit.is_some() {
+        try { let _ = io.close_exit()? } catch { std.sys.IoError { .. } => s.dead = true }
+    } else {
+        io.abort()
+    }
+}
+
+fn stop_slot(mut slot: Slot) needs { std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    let old = std.mem.replace(mut slot.child, .None)
+    match move old {
+        .None => {}
+        .Some(io) => stop(mut slot.session, move io),
+    }
+}
+
+/// Stops every server.
+pub fn Pool.close(move pool: Pool) needs { std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    let Pool { config: _, clock: _, slots } = move pool
+    slots.drain_with { move slot =>
+        let Slot { key: _, session, child, last_used: _, starts: _ } = move slot
+        match move child {
+            .None => {}
+            .Some(io) => stop(mut session, move io),
+        }
+    }
+}
+
+/// Stops servers nothing has used for `idle_ms`, and says how many.
+pub fn sweep(mut pool: Pool) -> u64 needs { std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    let now = pool.clock.elapsed_ms()
+    let stopped: u64 = 0
+    for i in 0..pool.slots.len() {
+        if pool.slots[i].child.is_some() && now >= pool.slots[i].last_used + pool.config.idle_ms {
+            stop_slot(mut pool.slots[i])
+            stopped += 1
+        }
+    }
+    stopped
+}
+
+/// Changes how long a server may sit unused before `sweep` stops it.
+pub fn Pool.set_idle(mut pool: Pool, idle_ms: u64) {
+    pool.config.idle_ms = idle_ms
+}
+
+/// How many servers are running.
+pub fn running(pool: Pool) -> u64 {
+    let n: u64 = 0
+    for i in 0..pool.slots.len() {
+        if pool.slots[i].child.is_some() { n += 1 }
+    }
+    n
+}
+
+/// Reads what running servers sent while nobody was asking, so their pipes never fill up.
+pub fn drain(mut pool: Pool) needs { std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    for i in 0..pool.slots.len() {
+        let old = std.mem.replace(mut pool.slots[i].child, .None)
+        match move old {
+            .None => {}
+            .Some(io) => {
+                try { pump(mut pool.slots[i].session, mut io, 0)? } catch { why => pool.slots[i].session.stderr_tail = why.reason() }
+                if pool.slots[i].session.dead { io.abort() } else { put(mut pool.slots[i].child, move io) }
+            }
+        }
+    }
+}
+
+/// One server taken out of the pool for the length of a request.
+linear struct Link {
+    slot: u64
+    io: std.sys.IoChild
+    until: u64
+}
+
+fn configured(config: Config, root: str, file: str) -> Spec needs { std.sys.Env, std.sys.Fs } fails { Unavailable } {
+    let .Some(language) = language_of(file) else { fail Unavailable.NoServer { language: "this kind of file" } }
+    for o in config.overrides {
+        if o.language == language { return o.spec.clone() }
+    }
+    let .Some(spec) = spec_for(root, file, config.data_dir) else { fail Unavailable.NoServer { language } }
+    spec
+}
+
+fn slot_for(mut pool: Pool, root: str, spec: Spec) -> u64 {
+    let key = "${path_key(root)}|${spec.name}"
+    for i in 0..pool.slots.len() {
+        if pool.slots[i].key == key { return i }
+    }
+    pool.slots.push_linear(Slot {
+        key,
+        session: Session.new(spec, slashed(root), pool.clock),
+        child: .None,
+        last_used: 0,
+        starts: [],
+    })
+    pool.slots.len() - 1
+}
+
+/// Starts the server process of `slot` with a fresh session, unless it keeps crashing.
+fn launch(mut slot: Slot, spec: Spec, root: str, clock: std.time.Timer) -> std.sys.IoChild needs { std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { Unavailable } {
+    let now = clock.elapsed_ms()
+    let recent: Vec<u64> = []
+    for at in slot.starts {
+        if now < at + RESTART_WINDOW_MS { recent.push(at) }
+    }
+    if recent.len() >= MAX_STARTS { fail Unavailable.Failed { what: "${spec.name} keeps stopping, so it was left off" } }
+    recent.push(now)
+    slot.starts = recent
+    slot.session = Session.new(spec, slashed(root), clock)
+    let cmd = std.sys.command(spec.program)
+    for a in spec.args {
+        std.sys.arg(mut cmd, a)
+    }
+    std.sys.in_dir(mut cmd, root)
+    let io = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch {
+        std.sys.IoError { kind, .. } => fail Unavailable.Failed { what: "cannot start ${spec.name}: ${std.sys.IoKind.message(kind)}" }
+    }
+    let started = try start_handshake(mut slot.session, mut io)
+    if started.is_err() {
+        io.abort()
+        fail Unavailable.Failed { what: "${spec.name} exited as soon as it started" }
+    }
+    io
+}
+
+/// The server for `file`, started when needed, taken out of the pool until `release`.
+fn acquire(mut pool: Pool, root: str, file: str, budget_ms: u64) -> Link needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { Unavailable } {
+    let until = pool.clock.elapsed_ms() + budget_ms
+    let spec = configured(pool.config, root, file)?
+    if spec.name == "rust-analyzer" && lacks_lock_file(root, file) {
+        fail Unavailable.NotReady { what: "this Cargo project has no Cargo.lock, and checking it would create one" }
+    }
+    let i = slot_for(mut pool, root, spec)
+    pool.slots[i].last_used = pool.clock.elapsed_ms()
+    let old = std.mem.replace(mut pool.slots[i].child, .None)
+    let alive: Option<std.sys.IoChild> = match move old {
+        .None => .None,
+        .Some(io) => {
+            let gone = try { io.try_wait()?.is_some() } catch { std.sys.IoError { .. } => true }
+            if gone {
+                io.abort()
+                .None
+            } else {
+                .Some(move io)
+            }
+        }
+    }
+    let io = match move alive {
+        .Some(io) => move io,
+        .None => launch(mut pool.slots[i], spec, root, pool.clock)?,
+    }
+    pool.slots[i].session.until = until
+    pool.slots[i].session.catching_up = pool.slots[i].session.initialized
+    let caught_up = try pump(mut pool.slots[i].session, mut io, 0)
+    pool.slots[i].session.catching_up = false
+    if caught_up is .Err(why) { pool.slots[i].session.stderr_tail = why.reason() }
+    let ready = try wait_initialized(mut pool.slots[i].session, mut io, until)
+    let link = Link { slot: i, io, until }
+    if ready is .Err(e) {
+        let why = e.clone()
+        release(mut pool, move link)
+        fail why
+    }
+    link
+}
+
+/// Puts a server back, or kills it when the request broke it.
+fn release(mut pool: Pool, move link: Link) needs { std.sys.Clock, std.sys.Process } {
+    let Link { slot, io, until: _ } = move link
+    pool.slots[slot].last_used = pool.clock.elapsed_ms()
+    pool.slots[slot].session.idle_since = pool.clock.elapsed_ms()
+    if pool.slots[slot].session.dead { io.abort() } else { put(mut pool.slots[slot].child, move io) }
+}

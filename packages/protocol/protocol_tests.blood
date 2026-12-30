@@ -1,0 +1,74 @@
+namespace vein.protocol
+
+fn sample_event() -> HookEvent {
+    HookEvent {
+        agent: .Codex,
+        kind: .AfterTool,
+        session_id: "s-1",
+        cwd: "C:/fixture/repo",
+        transcript_path: "C:/fixture/t.jsonl",
+        agent_id: .None,
+        source: .None,
+        prompt: .None,
+        tool: .Some(ToolCall { input: "{\"command\":\"rg \\\"x y\\\"\"}", output: .Some("line 1\nline \"2\""), ..ToolCall.new(.Shell, "Bash") }),
+    }
+}
+
+test "request survives a round trip" {
+    let r = Request { token: "t0k", id: 7, method: METHOD_HOOK, params: std.json.encode(sample_event()) }
+    let line = encode_line(r)
+    assert line.ends_with("\n")
+    assert !line.trim().contains("\n")
+    let back: Request = decode_line(line)?
+    assert back.id == 7 && back.token == "t0k" && back.method == "hook"
+    let event: HookEvent = std.json.decode(back.params)?
+    assert event == sample_event()
+}
+
+test "response survives a round trip" {
+    let ok: Response = decode_line(encode_line(Response.success(3, "{}")))?
+    assert ok == Response { id: 3, ok: true, result: "{}", error: .None }
+    let bad: Response = decode_line(encode_line(Response.failure(4, "bad token")))?
+    assert !bad.ok && bad.error == .Some("bad token")
+}
+
+test "session start event survives a round trip" {
+    let e = HookEvent { kind: .SessionStart, source: .Some(.Compact), prompt: .Some("héllo"), agent_id: .Some("a1"), tool: .None, ..sample_event() }
+    let back: HookEvent = std.json.decode(std.json.encode(e))?
+    assert back.source == .Some(.Compact) && back.prompt == .Some("héllo") && back.agent_id == .Some("a1")
+}
+
+test "decision is empty until something is set" {
+    assert HookDecision.none().is_empty()
+    let d = HookDecision { add_context: .Some("note"), ..HookDecision.none() }
+    assert !d.is_empty()
+    let back: HookDecision = std.json.decode(std.json.encode(d))?
+    assert back == d
+}
+
+test "service info and pong survive a round trip" {
+    let info = ServiceInfo { port: 51234, pid: 42, version: version(), token: "abc" }
+    let back: ServiceInfo = std.json.decode(std.json.encode(info))?
+    assert back == info
+    let pong: Pong = std.json.decode(std.json.encode(Pong { version: version(), pid: 42, uptime_ms: 9, hooks_seen: 2 }))?
+    assert pong.uptime_ms == 9 && pong.hooks_seen == 2
+}
+
+test "garbage is refused, not trapped" {
+    let r = try decode_line<Request>("not json")
+    assert r.is_err()
+    let missing = try decode_line<Request>("{\"token\":\"t\"}")
+    assert missing.is_err()
+}
+
+test "agents parse by name" {
+    assert Agent.parse("claude") == .Some(.Claude)
+    assert Agent.parse("codex") == .Some(.Codex)
+    assert Agent.parse("other") == .None
+    assert Agent.Codex.name() == "codex"
+}
+
+test "a line is complete once it has a newline" {
+    assert !has_line("{\"a\":1}")
+    assert has_line("{\"a\":1}\n")
+}

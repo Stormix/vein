@@ -1,0 +1,265 @@
+namespace vein.harness.claude
+
+pub fn tool_kind(name: str) -> vein.protocol.ToolKind {
+    if name == "Bash" || name == "PowerShell" { .Shell }
+    else if name == "Read" { .Read }
+    else if name == "Grep" { .Search }
+    else if name == "Glob" || name == "LS" { .List }
+    else if name == "Edit" || name == "MultiEdit" || name == "NotebookEdit" { .Edit }
+    else if name == "Write" { .Write }
+    else if name.starts_with("mcp__") { .Mcp }
+    else { .Other }
+}
+
+pub fn parse(json: str) -> vein.protocol.HookEvent fails { std.json.Bad, vein.harness.Unsupported } {
+    let c = vein.harness.common(json)?
+    let tool: Option<vein.protocol.ToolCall> = if c.tool_name is .Some(name) { .Some(tool_call(name, c)?) } else { .None }
+    vein.harness.event(.Claude, c, move tool)?
+}
+
+fn tool_call(name: str, c: vein.harness.Common) -> vein.protocol.ToolCall fails { std.json.Bad } {
+    let t = vein.protocol.ToolCall.new(tool_kind(name), name)
+    t.input = c.tool_input.clone()
+    t.output = c.tool_output.clone()
+    read_input(mut t, c.cwd)?
+    if c.event_name == "PostToolUseFailure" {
+        t.failed = true
+        t.replaceable = false
+        t.text = c.error.clone()
+    } else if c.tool_output is .Some(out) {
+        read_output(mut t, out)?
+    } else {
+        t.replaceable = false
+    }
+    t
+}
+
+fn read_input(mut t: vein.protocol.ToolCall, cwd: str) fails { std.json.Bad } {
+    let input = std.json.Cursor.new(t.input)
+    if input.kind()? is .Object {} else { return }
+    if t.kind == .Shell { t.command = input.opt_str("command")? }
+    if t.kind == .Search {
+        t.pattern = input.opt_str("pattern")?
+        t.narrowed = narrowed(t.input, cwd)?
+    }
+    if t.kind == .Read || t.kind == .Edit || t.kind == .Write {
+        let path: Option<str> = if input.opt_str("file_path")? is .Some(p) { .Some(p) } else { input.opt_str("notebook_path")? }
+        if path is .Some(p) { t.files.push(vein.harness.resolve(cwd, p)) }
+    }
+    if t.kind == .Read {
+        t.offset = input.opt_u64("offset")?
+        t.limit = input.opt_u64("limit")?
+    }
+}
+
+fn narrowed(input: str, cwd: str) -> bool fails { std.json.Bad } {
+    let fields = std.json.Cursor.new(input)
+    loop {
+        let .Some(f) = fields.next_field()? else { break }
+        let key = f.key_str()?
+        // A count asks for numbers, which the graph does not have.
+        if key == "output_mode" && f.value.as_str()? == "count" { return true }
+        if key == "pattern" || key == "output_mode" || key == "-n" || key == "head_limit" { continue }
+        if key == "path" {
+            let path = f.value.as_str()?
+            if path == "." || path == cwd { continue }
+        }
+        return true
+    }
+    false
+}
+
+fn read_output(mut t: vein.protocol.ToolCall, out: str) fails { std.json.Bad } {
+    let c = std.json.Cursor.new(out)
+    if t.kind == .Shell {
+        if c.bool_or("isImage", false)? {
+            t.replaceable = false
+            return
+        }
+        let text = c.str_or("stdout", "")?
+        let err = c.str_or("stderr", "")?
+        if !err.is_empty() {
+            if !text.is_empty() && !text.ends_with("\n") { text.push("\n") }
+            text.push(err)
+        }
+        t.text = .Some(text)
+    } else if t.kind == .Read {
+        if c.str_or("type", "")? != "text" {
+            t.replaceable = false
+            return
+        }
+        let file = c.field("file")?
+        t.text = .Some(file.str_or("content", "")?)
+        t.start_line = file.u64_or("startLine", 1)?
+        t.total_lines = file.u64_or("totalLines", 0)?
+    } else if t.kind == .Search {
+        let content = c.str_or("content", "")?
+        let mode = c.str_or("mode", "")?
+        t.entries = mode == "files_with_matches" || mode == "count"
+        t.text = .Some(if mode == "files_with_matches" { names(c)? } else { content })
+    } else if t.kind == .List {
+        if c.kind()? is .Object {
+            t.text = .Some(names(c)?)
+            t.entries = true
+        } else {
+            t.replaceable = false
+        }
+    } else if t.kind == .Mcp {
+        // A plain string result arrives already unquoted.
+        let found = if out.starts_with("[") || out.starts_with("{") { vein.harness.blocks(out)? } else { vein.harness.Blocks { text: out.clone(), text_only: true } }
+        t.replaceable = found.text_only
+        t.text = .Some(found.text)
+    } else {
+        t.replaceable = false
+    }
+}
+
+fn names(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    let out = ""
+    let .Some(list) = c.opt_field("filenames")? else { return out }
+    loop {
+        let .Some(item) = list.next_elem()? else { break }
+        if !out.is_empty() { out.push("\n") }
+        out.push(item.as_str()?)
+    }
+    out
+}
+
+fn event_name(event: vein.protocol.HookEvent) -> Option<str> {
+    let failed = if event.tool is .Some(t) { t.failed } else { false }
+    match event.kind {
+        .SessionStart => .Some("SessionStart"),
+        .Prompt => .Some("UserPromptSubmit"),
+        .BeforeTool => .Some("PreToolUse"),
+        .AfterTool => .Some(if failed { "PostToolUseFailure" } else { "PostToolUse" }),
+        .SubagentStart => .Some("SubagentStart"),
+        .Stop | .SubagentStop | .Compact | .SessionEnd => .None,
+    }
+}
+
+/// Claude Code's reply. It can add context, replace a result in the tool's own shape, or
+/// deny a call with a reason. There is no way here to approve or rewrite one.
+pub fn reply(event: vein.protocol.HookEvent, decision: vein.protocol.HookDecision) -> str {
+    let .Some(name) = event_name(event) else { return "" }
+    let body = "{"
+    vein.harness.push_field(mut body, "hookEventName", name)
+    let said = false
+    if decision.deny is .Some(reason) {
+        if event.kind == .BeforeTool {
+            vein.harness.push_field(mut body, "permissionDecision", "deny")
+            vein.harness.push_field(mut body, "permissionDecisionReason", vein.harness.clip_chars(reason, vein.protocol.CLAUDE_CONTEXT_MAX_CHARS))
+            said = true
+        }
+    }
+    if decision.replace_output is .Some(text) {
+        if event.kind == .AfterTool {
+            if event.tool is .Some(tool) {
+                if replacement(tool, text, decision.first_line) is .Some(shaped) {
+                    vein.harness.push_raw(mut body, "updatedToolOutput", shaped)
+                    said = true
+                }
+            }
+        }
+    }
+    if decision.add_context is .Some(text) {
+        vein.harness.push_field(mut body, "additionalContext", vein.harness.clip_chars(text, vein.protocol.CLAUDE_CONTEXT_MAX_CHARS))
+        said = true
+    }
+    if !said { return "" }
+    let out = "{\"hookSpecificOutput\":"
+    out.push(body)
+    out.push("}}")
+    out
+}
+
+/// The result in the shape of the tool's own, because Claude Code ignores any other.
+fn replacement(tool: vein.protocol.ToolCall, text: str, first_line: Option<u64>) -> Option<str> {
+    if !tool.replaceable { return .None }
+    let .Some(original) = tool.output else { return .None }
+    try { shaped(tool.kind, original, text, first_line)? } catch { std.json.Bad { .. } => .None }
+}
+
+fn shaped(kind: vein.protocol.ToolKind, original: str, text: str, first_line: Option<u64>) -> Option<str> fails { std.json.Bad } {
+    let lines = text.lines().len()
+    if kind == .Shell {
+        let changes: Vec<Change> = [Change.text("stdout", text), Change.text("stderr", "")]
+        .Some(rewrite(original, changes)?)
+    } else if kind == .Read {
+        let file = std.json.Cursor.new(original).field("file")?
+        let inner: Vec<Change> = [Change.text("content", text), Change.number("numLines", lines)]
+        if first_line is .Some(n) { inner.push(Change.number("startLine", n)) }
+        let outer: Vec<Change> = [Change { key: "file", raw: rewrite(vein.harness.raw_text(file)?, inner)? }]
+        .Some(rewrite(original, outer)?)
+    } else if kind == .Search {
+        let mode = std.json.Cursor.new(original).str_or("mode", "")?
+        if mode == "files_with_matches" {
+            let files = text.lines()
+            let changes: Vec<Change> = [Change { key: "filenames", raw: std.json.encode(files) }, Change.number("numFiles", files.len())]
+            .Some(rewrite(original, changes)?)
+        } else if mode == "count" {
+            let changes: Vec<Change> = [Change.text("content", text)]
+            .Some(rewrite(original, changes)?)
+        } else {
+            let changes: Vec<Change> = [Change.text("content", text), Change.number("numLines", lines), Change.number("totalLines", lines)]
+            .Some(rewrite(original, changes)?)
+        }
+    } else if kind == .List {
+        let files = text.lines()
+        let changes: Vec<Change> = [
+            Change { key: "filenames", raw: std.json.encode(files) },
+            Change.number("numFiles", files.len()),
+            Change { key: "truncated", raw: "true" },
+        ]
+        .Some(rewrite(original, changes)?)
+    } else if kind == .Mcp {
+        if !original.starts_with("[") && !original.starts_with("{") {
+            .Some(std.json.encode(text))
+        } else {
+            let out = "[{\"type\":\"text\""
+            vein.harness.push_field(mut out, "text", text)
+            out.push("}]")
+            .Some(out)
+        }
+    } else {
+        .None
+    }
+}
+
+struct Change {
+    key: str
+    raw: str
+}
+
+fn Change.text(key: str, value: str) -> Change { Change { key: key.clone(), raw: std.json.encode(value) } }
+
+fn Change.number(key: str, value: u64) -> Change { Change { key: key.clone(), raw: "$value" } }
+
+/// The object with some members given new values and the rest kept as they were.
+fn rewrite(object: str, changes: Vec<Change>) -> str fails { std.json.Bad } {
+    let fields = std.json.Cursor.new(object)
+    let out = "{"
+    loop {
+        let .Some(f) = fields.next_field()? else { break }
+        let key = f.key_str()?
+        let raw = vein.harness.raw_text(f.value)?
+        for change in changes {
+            if change.key == key { raw = change.raw.clone() }
+        }
+        vein.harness.push_raw(mut out, key, raw)
+    }
+    out.push("}")
+    out
+}
+
+/// The `hooks` block for Claude Code's settings. The program is started directly, with no
+/// shell, and Claude Code gives up on it after 2 seconds.
+pub fn hook_settings(program: str) -> str {
+    let events: Vec<str> = ["SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "PostToolUseFailure", "SubagentStart", "PreCompact"]
+    let entry = "[{\"hooks\":[{\"type\":\"command\",\"command\":"
+    entry.push(std.json.encode(program))
+    entry.push(",\"args\":[\"hook\",\"claude\"],\"timeout\":2}]}]")
+    let out = "{"
+    for name in events { vein.harness.push_raw(mut out, name, entry) }
+    out.push("}")
+    out
+}

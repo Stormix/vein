@@ -1,0 +1,82 @@
+namespace vein.edit
+
+/// The most folder entries looked at, and the most files handed to a server, when searching a
+/// project for a name. A search that reaches either refuses the edit.
+pub const MAX_SEARCHED: u64 = 20_000
+pub const MAX_MENTIONING: u64 = 500
+
+fn skipped_folder(name: str) -> bool {
+    name.starts_with(".") || name == "node_modules" || name == "target"
+}
+
+/// Components that import TypeScript without being it.
+fn family_of(path: str) -> Option<str> {
+    let p = vein.lsp.path_key(path)
+    if p.ends_with(".vue") || p.ends_with(".svelte") || p.ends_with(".astro") || p.ends_with(".mdx") { .Some("typescript") }
+    else { vein.lsp.language_of(path) }
+}
+
+fn has_bytes(path: str, name: str) -> bool needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return true }
+    let wanted = std.bytes.of_str(name)
+    if wanted.is_empty() || bytes.len() < wanted.len() { return false }
+    for at in 0..=bytes.len() - wanted.len() {
+        let same = loop (i: u64 = 0) {
+            if i >= wanted.len() { break true }
+            if bytes[at + i] != wanted[i] { break false }
+            continue(i + 1)
+        }
+        if same { return true }
+    }
+    false
+}
+
+/// Source files of the same language as `file` that contain `name` as a word. Fails rather than
+/// answer from part of the project.
+pub fn mentioning(root: str, file: str, name: str) -> Vec<str> needs { std.sys.Fs } fails { Refused } {
+    let out: Vec<str> = []
+    let language = family_of(file)
+    let folders: Vec<str> = [vein.lsp.slashed(root)]
+    let seen: u64 = 0
+    while !folders.is_empty() {
+        let folder = folders.pop() catch { std.NotFound { .. } => break }
+        let entries = std.sys.Fs.list(folder) catch { std.sys.IoError { kind, .. } => fail Refused { what: "cannot search $folder for $name: ${std.sys.IoKind.message(kind)}" } }
+        for e in entries {
+            seen += 1
+            if seen > MAX_SEARCHED { fail Refused { what: "the project is too large to be sure where $name is used (over $MAX_SEARCHED entries)" } }
+            let path = "$folder/${e.name}"
+            if e.kind is .Dir {
+                if !skipped_folder(e.name) { folders.push(path) }
+            } else if family_of(path) == language {
+                let content = std.sys.Fs.read_text(path) catch {
+                    std.sys.IoError { kind, .. } => fail Refused { what: "cannot search $path for $name: ${std.sys.IoKind.message(kind)}" },
+                    std.Malformed { .. } => {
+                        // A file in another encoding matters only if the name's bytes are in it.
+                        if has_bytes(path, name) { fail Refused { what: "$path is not UTF-8 text but contains $name, so it cannot be checked" } }
+                        continue
+                    }
+                }
+                if content.contains(name) && words(content).contains(name) {
+                    if out.len() >= MAX_MENTIONING { fail Refused { what: "$name appears in more than $MAX_MENTIONING files, too many to check" } }
+                    out.push(vein.lsp.short_path(root, path))
+                }
+            }
+        }
+    }
+    out.sort()
+    out
+}
+
+/// The identifier at `at`.
+fn word_at(root: str, at: vein.lsp.Location) -> str needs { std.sys.Fs } fails { Refused } {
+    let .Some(content) = read_file(vein.lsp.full_path(root, at.file))? else { fail Refused { what: "${at.file} does not exist" } }
+    let lines = lines_of(content)
+    if at.line == 0 || at.line > lines.len() || at.column == 0 { fail Refused { what: "there is no line ${at.line} in ${at.file}" } }
+    let line = lines[at.line - 1].clone()
+    let start = line.floor_char_boundary(std.num.min(at.column - 1, line.len()))
+    while start > 0 && is_word(line.byte(start - 1)) { start -= 1 }
+    let end = start
+    while end < line.len() && is_word(line.byte(end)) { end += 1 }
+    if start == end { fail Refused { what: "there is no name at ${at.file}:${at.line}:${at.column}" } }
+    line[start..end].clone()
+}

@@ -1,0 +1,7 @@
+.cart {
+  --gap: 4px;
+}
+
+#checkout { color: red; }
+
+@keyframes pulse { from { opacity: 0 } }

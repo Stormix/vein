@@ -1,0 +1,202 @@
+namespace vein.cli
+
+// Reading and writing the agents' files. A file is replaced in one rename, keeps its own
+// permissions, and is only replaced while it still holds what was read.
+
+fn read_file(path: str) -> str needs { std.sys.Fs } fails { Unsafe } {
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => fail Unsafe { why: "cannot read $path" },
+        std.Malformed { .. } => fail Unsafe { why: "$path is not UTF-8 text" },
+    }
+}
+
+pub fn hash_of(text: str) -> u64 {
+    std.hash.xxh64(std.bytes.of_str(text).view_of(), 0)
+}
+
+fn slashes(path: str) -> str {
+    let out = path.replace("/", "\\")
+    while out.len() > 3 && out.ends_with("\\") { out = out[0..out.len() - 1].clone() }
+    out
+}
+
+/// Whether any folder in a path names a work account's home, which Vein never touches.
+pub fn is_work_home(path: str) -> bool {
+    let found = false
+    for part in slashes(path.trim()).split("\\") {
+        let low = lower_ascii(part)
+        while low.ends_with(".") || low.ends_with(" ") { low = low[0..low.len() - 1].clone() }
+        if low.ends_with("-work") { found = true }
+    }
+    found
+}
+
+fn full_path(path: str) -> str needs { std.sys.Fs } {
+    let resolved: Option<str> = try std.sys.Fs.resolve(path)
+    slashes(resolved ?? path.clone())
+}
+
+/// Refuses a path that is in a work home, as written or after its links are followed.
+fn check_target(path: str) needs { std.sys.Fs } fails { Unsafe } {
+    if is_work_home(path) || is_work_home(full_path(path)) { fail Unsafe { why: "$path is in a work home; Vein leaves those alone" } }
+}
+
+fn current_text(path: str) -> Option<str> needs { std.sys.Fs } fails { Unsafe } {
+    check_target(path)?
+    if !(std.sys.Fs.exists(path) ?? false) { return .None }
+    .Some(read_file(path)?)
+}
+
+/// The file a link names, so that a linked dotfile stays linked.
+fn real_file(path: str) -> str needs { std.sys.Fs } fails { Unsafe } {
+    let stat: Option<std.sys.Stat> = try std.sys.Fs.lstat(path)
+    if stat is .Some(s) {
+        if s.kind == .Symlink {
+            return try { std.sys.Fs.resolve(path)? } catch { std.sys.IoError { .. } => fail Unsafe { why: "cannot follow the link $path" } }
+        }
+    }
+    path.clone()
+}
+
+fn temp_of(path: str) -> str { "$path.vein-tmp" }
+
+pub fn backup_of(path: str) -> str { "$path.vein-backup" }
+
+/// Creates an empty file, or empties one, keeping whatever permissions it has.
+fn fill(path: str, text: str, how: std.sys.OpenHow) needs { std.sys.Fs } fails { Unsafe } {
+    try {
+        let fd = std.sys.Fs.open(path, how)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, std.bytes.of_str(text).view_of())?
+        std.sys.Fs.sync(fd, .Stable)?
+    } catch { std.sys.IoError { .. } => fail Unsafe { why: "cannot write $path" } }
+}
+
+fn system_program(name: str) -> str needs { std.sys.Env } {
+    "${std.sys.Env.var("SystemRoot") ?? "C:\\Windows"}\\System32\\$name"
+}
+
+fn output_of(program: str, args: Vec<str>, extra: Vec<str>) -> Option<str> needs { std.sys.Env, std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for arg in args { std.sys.arg(mut cmd, arg) }
+    if !extra.is_empty() {
+        let env: Vec<str> = []
+        for pair in std.sys.Env.vars() {
+            let (name, value) = pair
+            if !name.is_empty() && !name.starts_with("=") { env.push("$name=$value") }
+        }
+        for line in extra { env.push(line.clone()) }
+        cmd.env = .Some(env)
+    }
+    try {
+        let output = std.sys.Process.run(cmd)?
+        .Some(output.stdout)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.sys.Nonzero { .. } => .None,
+    }
+}
+
+/// Whether a file has permissions of its own, beyond what its folder hands down.
+fn has_own_permissions(path: str) -> bool needs { std.sys.Env, std.sys.Process } {
+    let .Some(listing) = output_of(system_program("icacls.exe"), [path.clone()], []) else { return true }
+    let own = false
+    for line in listing.lines() {
+        if line.contains(":(") && !line.contains("(I)") { own = true }
+    }
+    own
+}
+
+// No cmdlets: without a module cache, the first one makes PowerShell scan every installed module.
+const COPY_ACCESS: str = "$$ErrorActionPreference='Stop'; $$from=[IO.File]::GetAccessControl($$env:VEIN_ACL_FROM,'Access'); $$to=[Security.AccessControl.FileSecurity]::new(); $$to.SetSecurityDescriptorSddlForm($$from.GetSecurityDescriptorSddlForm('Access'),'Access'); [IO.File]::SetAccessControl($$env:VEIN_ACL_TO,$$to)"
+
+fn copy_permissions(from: str, to: str) needs { std.sys.Env, std.sys.Process } fails { Unsafe } {
+    let shell = system_program("WindowsPowerShell\\v1.0\\powershell.exe")
+    let args: Vec<str> = ["-NoProfile", "-NonInteractive", "-Command", COPY_ACCESS]
+    if output_of(shell, args, ["VEIN_ACL_FROM=$from", "VEIN_ACL_TO=$to"]).is_none() {
+        fail Unsafe { why: "cannot keep the permissions of $from, so it was left alone" }
+    }
+}
+
+/// Leaves only this user able to read a file.
+fn restrict_to_user(path: str) needs { std.sys.Env, std.sys.Process } fails { Unsafe } {
+    let user = "${std.sys.Env.var("USERDOMAIN") ?? "."}\\${std.sys.Env.var("USERNAME") ?? ""}"
+    if output_of(system_program("icacls.exe"), [path.clone(), "/inheritance:r", "/grant:r", "$user:(F)"], []).is_none() {
+        fail Unsafe { why: "cannot restrict $path to your user" }
+    }
+}
+
+/// A copy of a file from before Vein's first change, beside it and readable only by this user.
+fn write_backup(path: str, text: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Unsafe } {
+    let copy = backup_of(path)
+    check_target(copy)?
+    if std.sys.Fs.exists(copy) ?? false { delete_file(copy)? }
+    fill(copy, "", .CreateNew)?
+    restrict_to_user(copy)?
+    fill(copy, text, .Truncate)?
+}
+
+/// Replaces `path` with `text` if it still holds `expected`; `.None` means it must not exist yet.
+/// The new file is complete, with the old one's permissions, before the last look at the old one,
+/// so that the time between that look and the rename is as short as it can be.
+fn replace_file(path: str, text: str, expected: Option<str>) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Unsafe } {
+    check_target(path)?
+    let target = real_file(path)?
+    let temp = temp_of(target)
+    if std.sys.Fs.exists(temp) ?? false { delete_file(temp)? }
+    fill(temp, "", .CreateNew)?
+    let staged: Result<(), Unsafe> = try stage(target, temp, text)
+    let now = current_text(path)?
+    if staged.is_err() || now != expected {
+        delete_file(temp)?
+        if staged is .Err(e) { fail e }
+        return false
+    }
+    try { std.sys.Fs.rename(temp, target)? } catch { std.sys.IoError { .. } => {
+        forget(temp)
+        fail Unsafe { why: "cannot write $path; close any program that holds it open" }
+    } }
+    true
+}
+
+fn stage(target: str, temp: str, text: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Unsafe } {
+    if (std.sys.Fs.exists(target) ?? false) && has_own_permissions(target) { copy_permissions(target, temp)? }
+    fill(temp, text, .Truncate)?
+}
+
+/// Fails before anything is changed, not halfway.
+fn check_writable(path: str) needs { std.sys.Fs } fails { Unsafe } {
+    if !(std.sys.Fs.exists(path) ?? false) { return }
+    let fd = try { std.sys.Fs.open(path, .Append)? } catch { std.sys.IoError { .. } => fail Unsafe { why: "$path is read-only" } }
+    std.sys.Fs.close_quiet(move fd)
+}
+
+fn make_folder(path: str) needs { std.sys.Fs } fails { Unsafe } {
+    try { std.sys.Fs.make_dir_all(path)? } catch { std.sys.IoError { .. } => fail Unsafe { why: "cannot create the folder $path" } }
+}
+
+fn delete_file(path: str) needs { std.sys.Fs } fails { Unsafe } {
+    check_target(path)?
+    try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { .. } => fail Unsafe { why: "cannot remove $path" } }
+}
+
+/// Removes something whose staying behind harms nothing, such as a folder that is still in use.
+fn forget(path: str) needs { std.sys.Fs } {
+    let gone: Result<(), std.sys.IoError> = try std.sys.Fs.remove(path)
+    if gone is .Err(_) { return }
+}
+
+/// Removes the half-written copies a killed run leaves beside a file.
+fn sweep_temps(path: str) needs { std.sys.Fs } {
+    let folder = vein.protocol.folder_of(path)
+    if folder.is_empty() || is_work_home(full_path(folder)) { return }
+    let from = folder.len() + 1
+    if from >= path.len() { return }
+    let name = path[from..path.len()].clone()
+    let entries: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try std.sys.Fs.list(folder)
+    let .Ok(found) = entries else { return }
+    for entry in found {
+        let mine = entry.name == "$name.vein-tmp" || entry.name.starts_with(".$name.blood-tmp-") || entry.name.starts_with(".$name.vein-backup.blood-tmp-")
+        if mine && entry.kind != .Dir { forget("$folder\\${entry.name}") }
+    }
+}

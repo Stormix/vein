@@ -1,0 +1,90 @@
+namespace veindev
+
+const VENDOR: str = "packages/grammars/vendor"
+
+/// A source archive from GitHub, pinned by ref and by the SHA-256 of the archive.
+struct Source {
+    name: str
+    repo: str
+    ref: str
+    sha256: str
+}
+
+fn sources() -> Vec<Source> {
+    let ts = "tree-sitter/tree-sitter"
+    [
+        Source { name: "tree-sitter", repo: "tree-sitter/tree-sitter", ref: "refs/tags/v0.25.10", sha256: "ad5040537537012b16ef6e1210a572b927c7cdc2b99d1ee88d44a7dcdc3ff44c" },
+        Source { name: "typescript", repo: "$ts-typescript", ref: "refs/tags/v0.23.2", sha256: "2c4ce711ae8d1218a3b2f899189298159d672870b5b34dff5d937bed2f3e8983" },
+        Source { name: "rust", repo: "$ts-rust", ref: "refs/tags/v0.24.0", sha256: "79c9eb05af4ebcce8c40760fc65405e0255e2d562702314b813a5dec1273b9a2" },
+        Source { name: "javascript", repo: "tree-sitter/tree-sitter-javascript", ref: "refs/tags/v0.25.0", sha256: "9712fc283d3dc01d996d20b6392143445d05867a7aad76fdd723824468428b86" },
+        Source { name: "python", repo: "tree-sitter/tree-sitter-python", ref: "refs/tags/v0.25.0", sha256: "4609a3665a620e117acf795ff01b9e965880f81745f287a16336f4ca86cf270c" },
+        Source { name: "go", repo: "tree-sitter/tree-sitter-go", ref: "refs/tags/v0.25.0", sha256: "2dc241b97872c53195e01b86542b411a3c1a6201d9c946c78d5c60c063bba1ef" },
+        Source { name: "c", repo: "tree-sitter/tree-sitter-c", ref: "refs/tags/v0.24.1", sha256: "25dd4bb3dec770769a407e0fc803f424ce02c494a56ce95fedc525316dcf9b48" },
+        Source { name: "cpp", repo: "tree-sitter/tree-sitter-cpp", ref: "refs/tags/v0.23.4", sha256: "7a2c55afe3028f4105f25762ea58cc16537d1f5a1dcd9cca90410b3cd5d46051" },
+        Source { name: "c-sharp", repo: "tree-sitter/tree-sitter-c-sharp", ref: "refs/tags/v0.23.1", sha256: "c0b008dca3c6820604bf0853b9668ba034f9750d89d170ba834261e94e2cd917" },
+        Source { name: "java", repo: "tree-sitter/tree-sitter-java", ref: "refs/tags/v0.23.5", sha256: "cb199e0faae4b2c08425f88cbb51c1a9319612e7b96315a174a624db9bf3d9f0" },
+        Source { name: "kotlin", repo: "fwcd/tree-sitter-kotlin", ref: "refs/tags/0.3.8", sha256: "7dd60975786bf9cb4be6a5176f5ccb5fed505f9929a012da30762505b1015669" },
+        Source { name: "swift", repo: "alex-pinkus/tree-sitter-swift", ref: "refs/tags/0.7.1-with-generated-files", sha256: "94872416957927442db58a4b3dd2f2c6a767c7bc378650929710348144478a42" },
+        Source { name: "php", repo: "tree-sitter/tree-sitter-php", ref: "refs/tags/v0.24.2", sha256: "0e73ad63dda67ac12c0e012726a4e1a9811c26b020a0a2dea3e889f8246d9cf4" },
+        Source { name: "ruby", repo: "tree-sitter/tree-sitter-ruby", ref: "refs/tags/v0.23.1", sha256: "e7e49577ddc1f2de8e42d42353b477e338c15bbb95b2558e123ddc13d88789f0" },
+        Source { name: "lua", repo: "tree-sitter-grammars/tree-sitter-lua", ref: "refs/tags/v0.4.0", sha256: "b0977aced4a63bb75f26725787e047b8f5f4a092712c840ea7070765d4049559" },
+        Source { name: "bash", repo: "tree-sitter/tree-sitter-bash", ref: "refs/tags/v0.25.0", sha256: "9d6bad618e712b51ff060515b0ce6872e33727148f35becb8aa3ad80044c2348" },
+        Source { name: "sql", repo: "DerekStride/tree-sitter-sql", ref: "df94628d6880d4850573bd8e632959b118c457de", sha256: "f40dbe7cb1cfc64a31cb54074779302d37ec7ceaf8031f0d98c98f96835be69b" },
+        Source { name: "html", repo: "tree-sitter/tree-sitter-html", ref: "refs/tags/v0.23.2", sha256: "21fa4f2d4dcb890ef12d09f4979a0007814f67f1c7294a9b17b0108a09e45ef7" },
+        Source { name: "css", repo: "tree-sitter/tree-sitter-css", ref: "refs/tags/v0.23.2", sha256: "5d442e8b04d8c743603172fb02664ae2b404f38f7a871d97cf2c89c1eedf8251" },
+        Source { name: "json", repo: "tree-sitter/tree-sitter-json", ref: "refs/tags/v0.24.8", sha256: "acf6e8362457e819ed8b613f2ad9a0e1b621a77556c296f3abea58f7880a9213" },
+        Source { name: "yaml", repo: "tree-sitter-grammars/tree-sitter-yaml", ref: "refs/tags/v0.7.1", sha256: "0626a1d89d713a46acd0581b745d3dcfe0b3714279eb6cf858fe78ff850a5a2b" },
+        Source { name: "toml", repo: "tree-sitter-grammars/tree-sitter-toml", ref: "refs/tags/v0.7.0", sha256: "7d52a7d4884f307aabc872867c69084d94456d8afcdc63b0a73031a8b29036dc" },
+    ]
+}
+
+/// Downloads every pinned grammar that is not already unpacked. Run from the repo root.
+pub fn grammars() -> bool needs { std.sys.Process, std.sys.Stdio, std.sys.Fs } {
+    let ok = true
+    for source in sources() {
+        if !fetch(source) { ok = false }
+    }
+    ok
+}
+
+fn fetch(source: Source) -> bool needs { std.sys.Process, std.sys.Stdio, std.sys.Fs } {
+    let folder = "$VENDOR/${source.name}"
+    let stamp = "$folder/.vein-sha256"
+    if (std.sys.Fs.read_text(stamp) ?? "") == source.sha256 { return true }
+    let archive = "$VENDOR/${source.name}.tar.gz"
+    try {
+        std.sys.Fs.make_dir_all(folder)?
+        let url = "https://github.com/${source.repo}/archive/${source.ref}.tar.gz"
+        if !passes(["curl", "-sSfL", "--retry", "3", "-o", archive.clone(), url]) { return false }
+        let bytes = std.sys.Fs.read(archive)?
+        if !matches_pin(bytes.view_of(), source.sha256) {
+            std.sys.Fs.remove(archive)?
+            say("${source.name}: the download does not match its pinned hash")
+            return false
+        }
+        if !passes(["tar", "-xzf", archive.clone(), "-C", folder.clone(), "--strip-components=1"]) { return false }
+        std.sys.Fs.remove(archive)?
+        std.sys.write_text(stamp, source.sha256)?
+        true
+    } catch {
+        std.sys.IoError { path, .. } => {
+            say("could not write $path")
+            false
+        }
+    }
+}
+
+/// Whether a download is the archive that was pinned.
+fn matches_pin(bytes: [u8], sha256: str) -> bool { sha256_hex(bytes) == sha256 }
+
+fn sha256_hex(bytes: [u8]) -> str {
+    let h = std.crypto.Sha256.new()
+    h.update(bytes)
+    let digest = h.finish()
+    let out = std.bytes.Bytes.new()
+    for b in digest {
+        out.push_byte(std.enc.hex_digit_lower((b / 16).to_u64()))
+        out.push_byte(std.enc.hex_digit_lower((b % 16).to_u64()))
+    }
+    out.to_str() ?? ""
+}

@@ -1,0 +1,11 @@
+{"type":"session_meta","payload":{"id":"codex-one","cwd":"C:\\fixture\\shop"}}
+{"type":"response_item","payload":{"type":"custom_tool_call","name":"exec","input":"ignored"}}
+{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","id":"u","content":[{"type":"text","text":"<environment_context>ignored</environment_context>"}]}}}
+{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","id":"u","content":[{"type":"text","text":"Cart total rounding, please data:image/png;base64,QUJDREVG"}]}}}
+{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"CommandExecution","id":"c","command":["pwsh.exe","-NoProfile","-Command","rg -n cartTotal src"],"cwd":"C:\\fixture\\shop","exit_code":0,"parsed_cmd":[{"type":"unknown","cmd":"rg -n cartTotal src"}],"aggregated_output":"data:image/png;base64,AAAA"}}}
+{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"CommandExecution","id":"c","command":["pwsh.exe","-NoProfile","-Command","Get-Content src\\price.ts; Get-Content -Raw 'src\\cart.ts'"],"cwd":"C:\\fixture\\shop","exit_code":0,"parsed_cmd":[{"type":"unknown","cmd":"Get-Content src\\price.ts; Get-Content -Raw 'src\\cart.ts'"}],"aggregated_output":"data:image/png;base64,AAAA"}}}
+{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"CommandExecution","id":"c","command":["pwsh.exe","-NoProfile","-Command","cat src/absent.ts"],"cwd":"C:\\fixture\\shop","exit_code":1,"parsed_cmd":[{"type":"unknown","cmd":"cat src/absent.ts"}],"aggregated_output":"data:image/png;base64,AAAA"}}}
+{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"FileChange","id":"f","status":"completed","changes":{"C:\\fixture\\shop\\src\\cart.ts":{"type":"update","unified_diff":""}}}}}
+{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"FileChange","id":"f","status":"failed","changes":{"C:\\fixture\\shop\\src\\rejected.ts":{"type":"update","unified_diff":""}}}}}
+{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","id":"u","content":[{"type":"text","text":"the test too"}]}}}
+{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"FileChange","id":"f","status":"completed","changes":{"C:\\fixture\\shop\\src\\cart.test.ts":{"type":"update","unified_diff":""}}}}}

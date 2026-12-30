@@ -1,0 +1,69 @@
+namespace vein.cli
+
+/// Prints the agent's reply, or nothing. Nothing is always safe: the agent then behaves as if Vein were not installed.
+fn hook(agent_name: str) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let Option.Some(agent) = vein.protocol.Agent.parse(agent_name) else { return }
+    if !running() { return }
+    let input = try { std.sys.Stdio.read_all_bytes(STDIN_MAX_BYTES)?.to_str()? } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => { return }
+    }
+    let text = hook_message(agent, input)
+    if !text.is_empty() { print(text) }
+}
+
+fn running() -> bool needs { std.sys.Env, std.sys.Fs } {
+    vein.protocol.enabled() && (std.sys.Fs.exists(vein.protocol.service_file(vein.protocol.data_dir())) ?? false)
+}
+
+/// One hook message as JSON in, the agent's reply out, empty for "do nothing". `vein hook`
+/// goes through here, and so should the `vein_hook` tool that Codex's hook settings call.
+pub fn hook_message(agent: vein.protocol.Agent, input: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    if !running() { return "" }
+    let reply: Option<str> = try ask(agent, vein.protocol.data_dir(), input)
+    reply ?? ""
+}
+
+/// The check after an edit may take 1.5 s by itself, so an edit's result gets a little longer.
+fn budget(event: vein.protocol.HookEvent) -> u64 {
+    let .Some(tool) = event.tool else { return HOOK_BUDGET_NS }
+    let edit = tool.kind == .Edit || tool.kind == .Write || tool.kind == .Patch
+    if edit && event.kind == .AfterTool { 1900000000 } else { HOOK_BUDGET_NS }
+}
+
+@derive(Eq, Show, Copy)
+struct NoReply {}
+
+fn ask(agent: vein.protocol.Agent, dir: str, input: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { NoReply } {
+    try {
+        let event = vein.harness.parse(agent, input)?
+        event.switches = vein.protocol.Overrides.from_env()
+        let result = call(dir, vein.protocol.METHOD_HOOK, std.json.encode(without_raw_output(event)), budget(event))?
+        let decision: vein.protocol.HookDecision = std.json.decode(result)?
+        vein.harness.reply(event, decision)
+    } catch {
+        std.json.Bad { .. } | vein.harness.Unsupported { .. } => fail NoReply {},
+        NoAnswer.NotRunning | NoAnswer.Unreachable | NoAnswer.TimedOut | NoAnswer.Garbled | NoAnswer.Refused { .. } => fail NoReply {},
+    }
+}
+
+/// How much of the agent's own copy of a result the service gets; more than this is large
+/// enough to slow the hook.
+const RAW_OUTPUT_MAX: u64 = 32768
+
+/// The rules work from `text`. The running log also reads the call's own JSON and result, so
+/// only a large result is cut, to its end, where failures are reported.
+fn without_raw_output(event: vein.protocol.HookEvent) -> vein.protocol.HookEvent {
+    let slim = event.clone()
+    if slim.tool is .Some(t) {
+        let call = t.clone()
+        if call.output is .Some(raw) {
+            if raw.len() > RAW_OUTPUT_MAX {
+                let text = call.text.clone() ?? ""
+                let from = if text.len() > RAW_OUTPUT_MAX { text.floor_char_boundary(text.len() - RAW_OUTPUT_MAX) } else { 0 }
+                call.output = .Some(text[from..text.len()].clone())
+            }
+        }
+        slim.tool = .Some(call)
+    }
+    slim
+}

@@ -1,0 +1,6 @@
+Package {
+    name: "vein.hooks"
+    version: "0.1.0"
+    test_deps: [Dep { name: "vein.harness" }]
+    deps: [Dep { name: "vein.protocol" }, Dep { name: "vein.history" }, Dep { name: "vein.output" }, Dep { name: "vein.context" }, Dep { name: "vein.grammars", allow_ffi: true }]
+}

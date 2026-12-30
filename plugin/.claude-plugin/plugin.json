@@ -1,0 +1,11 @@
+{
+  "name": "vein",
+  "version": "0.1.0",
+  "description": "Code graph, tools, hints, memory and a review loop for coding agents.",
+  "author": {
+    "name": "Stormix"
+  },
+  "license": "AGPL-3.0-only",
+  "hooks": "./hooks/claude.json",
+  "mcpServers": "./.mcp.json"
+}

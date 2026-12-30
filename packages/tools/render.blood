@@ -1,0 +1,62 @@
+namespace vein.tools
+
+/// Text a tool returns, built from facts the other packages provide.
+pub fn render_symbols(symbols: Vec<vein.graph.Symbol>) -> str {
+    if symbols.is_empty() { return "no symbol has that name" }
+    let out: Vec<str> = []
+    for s in symbols {
+        let exported = if s.exported { ", exported" } else { "" }
+        out.push("${s.file}:${s.line} ${kind_name(s.kind)} ${s.name}$exported")
+    }
+    std.text.join(out, "\n")
+}
+
+fn kind_name(kind: vein.graph.SymbolKind) -> str {
+    match kind {
+        .Function => "function",
+        .Method => "method",
+        .Class => "class",
+        .Type => "type",
+        .Constant => "constant",
+        .Variable => "variable",
+        .Module => "module",
+    }
+}
+
+/// Confirmed entries come first, and every guess says it is one.
+pub fn render_references(references: Vec<vein.graph.Reference>) -> str {
+    if references.is_empty() { return "none found" }
+    let sure: Vec<str> = []
+    let guesses: Vec<str> = []
+    for r in references {
+        match r.certainty {
+            .Confirmed => sure.push("${r.file}:${r.line} confirmed"),
+            .Guess => guesses.push("${r.file}:${r.line} guess (matched by name)"),
+        }
+    }
+    for g in guesses { sure.push(g.clone()) }
+    std.text.join(sure, "\n")
+}
+
+pub fn render_ranked(files: Vec<vein.graph.RankedFile>) -> str {
+    let out: Vec<str> = []
+    for f in files { out.push(f.path.clone()) }
+    if out.is_empty() { "no files are indexed" } else { std.text.join(out, "\n") }
+}
+
+pub fn render_outline(file: str, items: Vec<vein.grammars.Outline>) -> str {
+    if items.is_empty() { return "$file has no symbols" }
+    let out: Vec<str> = [file.clone()]
+    for o in items { out.push("  ${o.first_line}-${o.last_line} ${o.kind} ${o.name}") }
+    std.text.join(out, "\n")
+}
+
+pub fn render_pairs(file: str, pairs: Vec<vein.history.Pair>) -> str {
+    if pairs.is_empty() { return "nothing usually changes together with $file" }
+    let out: Vec<str> = []
+    for p in pairs {
+        let other = if p.a == file { p.b.clone() } else { p.a.clone() }
+        out.push("$other (${p.count} commits together)")
+    }
+    std.text.join(out, "\n")
+}

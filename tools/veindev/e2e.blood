@@ -1,0 +1,97 @@
+namespace veindev
+
+const CLAUDE_FIXTURE: str = "tests/fixtures/hooks/claude-post-bash.json"
+const CODEX_FIXTURE: str = "tests/fixtures/hooks/codex-post-shell.json"
+const DOWN_LIMIT_MS: u64 = 250
+
+fn expect(mut failed: u64, ok: bool, what: str) needs { std.sys.Stdio } {
+    if ok {
+        say("  ok    $what")
+    } else {
+        say("  FAIL  $what")
+        failed += 1
+    }
+}
+
+fn temp_home(label: str) -> str needs { std.sys.Env } {
+    std.path.join(std.sys.temp_dir(), "vein-$label-${std.os.current_pid()}")
+}
+
+/// The whole path through both programs, against a throwaway data folder.
+pub fn e2e() -> bool needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let home = temp_home("e2e")
+    let env = env_for(home)
+    let claude = std.sys.Fs.read_text(CLAUDE_FIXTURE) ?? ""
+    let codex = std.sys.Fs.read_text(CODEX_FIXTURE) ?? ""
+    let failed: u64 = 0
+    say("e2e in $home")
+    expect(mut failed, !claude.is_empty() && !codex.is_empty(), "fixtures are readable")
+
+    let before = vein(["hook", "claude"], claude, env)
+    expect(mut failed, before.code == 0 && before.stdout.is_empty(), "before the service starts, a hook prints nothing and exits 0")
+    expect(mut failed, vein(["service", "status"], "", env).code == 1, "status says stopped")
+
+    let started = vein(["service", "start"], "", env)
+    expect(mut failed, started.code == 0 && started.stdout.contains("running"), "the service starts")
+    expect(mut failed, std.sys.Fs.exists(std.path.join(home, "service.json")) ?? false, "service.json is written to the data folder")
+    expect(mut failed, vein(["service", "status"], "", env).code == 0, "status says running")
+
+    let c1 = vein(["hook", "claude"], claude, env)
+    expect(mut failed, c1.code == 0 && c1.stdout.is_empty(), "a Claude result passes through: exit 0, nothing printed")
+    let c2 = vein(["hook", "codex"], codex, env)
+    expect(mut failed, c2.code == 0 && c2.stdout.is_empty(), "a Codex result passes through: exit 0, nothing printed")
+    let junk = vein(["hook", "claude"], "this is not json", env)
+    expect(mut failed, junk.code == 0 && junk.stdout.is_empty(), "garbage on stdin still exits 0 with nothing printed")
+    let other = vein(["hook", "someone"], claude, env)
+    expect(mut failed, other.code == 0 && other.stdout.is_empty(), "an unknown agent still exits 0 with nothing printed")
+    expect(mut failed, wrong_token_is_refused(home, env, claude), "a wrong token gets no answer, and the hook still exits 0")
+    let after = vein(["service", "status"], "", env)
+    expect(mut failed, after.code == 0, "the service is still running after bad input")
+    expect(mut failed, after.stdout.contains("2 hooks seen"), "the service saw exactly the two real hooks")
+
+    let off = env.clone()
+    off.push("VEIN=0")
+    let disabled = vein(["hook", "claude"], claude, off)
+    expect(mut failed, disabled.code == 0 && disabled.stdout.is_empty(), "VEIN=0 makes the hook a no-op")
+
+    let stopped = vein(["service", "stop"], "", env)
+    expect(mut failed, stopped.code == 0, "the service stops")
+    expect(mut failed, !(std.sys.Fs.exists(std.path.join(home, "service.json")) ?? true), "service.json is removed on a clean stop")
+
+    let d1 = vein(["hook", "claude"], claude, env)
+    expect(mut failed, d1.code == 0 && d1.stdout.is_empty(), "after the stop, a Claude hook prints nothing and exits 0")
+    let d2 = vein(["hook", "codex"], codex, env)
+    expect(mut failed, d2.code == 0 && d2.stdout.is_empty(), "after the stop, a Codex hook prints nothing and exits 0")
+    expect(mut failed, d1.ms < DOWN_LIMIT_MS && d2.ms < DOWN_LIMIT_MS, "with the service down a hook returns fast (${d1.ms} ms, ${d2.ms} ms)")
+
+    expect(mut failed, stale_file_is_survived(home, env, claude), "a stale service.json costs one slow hook, then is cleared")
+
+    try { std.sys.Fs.remove_tree(home)? } catch { std.sys.IoError { path, .. } => say("could not remove $path") }
+    if failed == 0 { say("e2e passed") } else { say("e2e FAILED: ${failed}") }
+    failed == 0
+}
+
+/// Swaps the token in service.json for a wrong one, runs a hook, and puts the real one back.
+fn wrong_token_is_refused(home: str, env: Vec<str>, input: str) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let file = std.path.join(home, "service.json")
+    let real = std.sys.Fs.read_text(file) ?? ""
+    let found: Option<u64> = try real.find("\"token\":\"")
+    let Option.Some(at) = found else { return false }
+    let forged = real[0..at + 9].clone()
+    forged.push("0000\"}")
+    if (try std.sys.write_text(file, forged)).is_err() { return false }
+    let ran = vein(["hook", "claude"], input, env)
+    let status = vein(["service", "status"], "", env)
+    if (try std.sys.write_text(file, real)).is_err() { return false }
+    ran.code == 0 && ran.stdout.is_empty() && status.code == 1
+}
+
+/// A service that died without cleaning up leaves a file naming a dead port.
+fn stale_file_is_survived(home: str, env: Vec<str>, input: str) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let file = std.path.join(home, "service.json")
+    if (try std.sys.write_text(file, "{\"port\":9,\"pid\":1,\"version\":\"0.1.0\",\"token\":\"x\"}")).is_err() { return false }
+    let first = vein(["hook", "claude"], input, env)
+    let gone = !(std.sys.Fs.exists(file) ?? true)
+    let second = vein(["hook", "claude"], input, env)
+    first.code == 0 && first.stdout.is_empty() && first.ms < 2000 && gone && second.code == 0 && second.ms < DOWN_LIMIT_MS
+}

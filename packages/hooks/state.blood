@@ -1,0 +1,159 @@
+namespace vein.hooks
+
+// What the rules remember, kept in memory by the service. The files under the data folder are only
+// copies, written after a hook was answered, so that a restart loses nothing.
+
+/// Sessions kept in memory once their file is written.
+const LIVE_MAX: u64 = 64
+
+pub struct Live {
+    priv dir: str
+    priv sessions: Map<str, Session>
+    priv claude: Follow
+    priv codex: Follow
+    /// Sessions and hint counts whose files are behind.
+    priv unsaved: Set<str>
+    priv follow_unsaved: bool
+}
+
+/// A file that is behind and what it should hold.
+pub struct StateFile {
+    pub path: str
+    pub text: str
+}
+
+pub fn Live.new(dir: str) -> Live needs { std.sys.Fs } {
+    Live {
+        dir: dir.clone(), sessions: Map.new(), claude: load_follow(follow_file(dir, .Claude)), codex: load_follow(follow_file(dir, .Codex)),
+        unsaved: Set.new(), follow_unsaved: false,
+    }
+}
+
+fn Live.load(mut live: Live, key: str) needs { std.sys.Fs } {
+    if live.sessions.contains(key) { return }
+    let found: Option<Session> = try read_json(session_file(live.dir, key))
+    live.sessions.insert(key.clone(), found ?? Session.new())
+}
+
+/// The session without the fingerprints of what it read, which only the rules use.
+pub fn Live.glance(mut live: Live, key: str) -> Session needs { std.sys.Fs } {
+    live.load(key)
+    let .Some(s) = live.sessions.get_view(key) else { return Session.new() }
+    let seen: Vec<SeenFile> = []
+    for file in s.seen { seen.push(SeenFile { path: file.path.clone(), lines: [] }) }
+    Session {
+        touched_ms: s.touched_ms, seen, refused: [], hinted: [], hints: s.hints, pending: [], opened: s.opened.clone(),
+        map_due: s.map_due, prompt_ms: s.prompt_ms, edited: s.edited.clone(), changed_from_ms: s.changed_from_ms, notes: s.notes.clone(),
+    }
+}
+
+/// Runs the rules on one event with the session's state.
+pub fn Live.decide(mut live: Live, event: vein.protocol.HookEvent, facts: Facts, switches: vein.protocol.Settings, now_ms: u64) -> Outcome needs { std.sys.Fs } {
+    let key = session_key(event)
+    live.load(key)
+    let session = live.sessions.remove(key) ?? Session.new()
+    let before: Follow = if event.agent == .Claude { live.claude } else { live.codex }
+    let follow = before
+    let outcome = decide(event, facts, switches, Store { dir: live.dir.clone(), now_ms }, mut session, mut follow)
+    live.sessions.insert(key.clone(), session)
+    let _ = live.unsaved.insert(key)
+    if follow != before {
+        if event.agent == .Claude { live.claude = follow } else { live.codex = follow }
+        live.follow_unsaved = true
+    }
+    outcome
+}
+
+/// Hint counts of both agents together.
+pub fn Live.follows(live: Live) -> Follow {
+    Follow { shown: live.claude.shown + live.codex.shown, followed: live.claude.followed + live.codex.followed }
+}
+
+/// The files that are behind. The caller writes them, without holding whatever guards `live`.
+pub fn Live.take_unsaved(mut live: Live) -> Vec<StateFile> {
+    let out: Vec<StateFile> = []
+    for key in live.unsaved.items_view() {
+        if live.sessions.get_view(key) is .Some(s) { out.push(StateFile { path: session_file(live.dir, key), text: std.json.encode(s) }) }
+    }
+    live.unsaved = Set.new()
+    if live.follow_unsaved {
+        out.push(StateFile { path: follow_file(live.dir, .Claude), text: std.json.encode(live.claude) })
+        out.push(StateFile { path: follow_file(live.dir, .Codex), text: std.json.encode(live.codex) })
+        live.follow_unsaved = false
+    }
+    // The ones used longest ago are read again from their files.
+    while live.sessions.len() > LIVE_MAX {
+        let oldest: str = ""
+        let at: u64 = std.u64.MAX
+        for key in live.sessions.keys_view() {
+            if live.sessions.get_view(key) is .Some(s) {
+                if s.touched_ms < at {
+                    at = s.touched_ms
+                    oldest = key.clone()
+                }
+            }
+        }
+        let _ = live.sessions.remove(oldest)
+    }
+    out
+}
+
+pub fn write_state(files: Vec<StateFile>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for file in files {
+        std.sys.Fs.make_dir_all(vein.protocol.folder_of(file.path.replace("\\", "/")))?
+        std.sys.Fs.write_atomic(file.path, std.bytes.of_str(file.text))?
+    }
+}
+
+fn read_json(file: str) -> Session needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    std.json.decode(std.sys.Fs.read_text(file)?)?
+}
+
+fn sessions_dir(dir: str) -> str { std.path.join(dir, "sessions") }
+
+fn session_file(dir: str, key: str) -> str {
+    let hash = std.hash.Xxh64.new(2)
+    std.hash.Xxh64.update(mut hash, std.bytes.of_str(key))
+    std.path.join(sessions_dir(dir), "${std.hash.Xxh64.finish(hash)}.json")
+}
+
+pub fn session_key(event: vein.protocol.HookEvent) -> str {
+    "${event.agent.name()}|${event.session_id}|${event.agent_id ?? ""}"
+}
+
+fn follow_file(dir: str, agent: vein.protocol.Agent) -> str {
+    std.path.join(dir, "hints-${agent.name()}.json")
+}
+
+fn load_follow(file: str) -> Follow needs { std.sys.Fs } {
+    let found: Option<Follow> = try read_follow(file)
+    found ?? Follow.none()
+}
+
+fn read_follow(file: str) -> Follow needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    std.json.decode(std.sys.Fs.read_text(file)?)?
+}
+
+/// Deletes session files untouched for 7 days.
+fn prune_sessions(dir: str, now_ms: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let folder = sessions_dir(dir)
+    if !std.sys.Fs.exists(folder)? { return }
+    for entry in std.sys.Fs.list(folder)? {
+        if !entry.name.ends_with(".json") { continue }
+        let file = std.path.join(folder, entry.name)
+        let written = (std.num.max(std.sys.Fs.stat(file)?.modified.ns, 0) / 1000000).to_u64()
+        if written + vein.output.KEEP_DAYS * 86400000 < now_ms { std.sys.Fs.remove(file)? }
+    }
+}
+
+/// Deletes saved results and session files past their 7 days. A file that cannot be deleted now is
+/// tried again the next time.
+pub fn tidy(dir: str, now_ms: u64) -> bool needs { std.sys.Fs } {
+    try {
+        let _ = vein.output.prune(dir, now_ms)?
+        prune_sessions(dir, now_ms)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}

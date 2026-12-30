@@ -1,0 +1,99 @@
+namespace vein.review
+
+// What a goal's wording and a repository's file names say.
+
+pub const VAGUE_WORDS: u64 = 8
+pub const MAX_GOAL_FILES: u64 = 5
+const MAX_GOAL_DEPTH: u64 = 64
+const SKIPPED_FOLDERS: str = " node_modules vendor vendored third_party target dist build out coverage .git .blood .next "
+
+/// Short, and naming nothing concrete: no path, code name, number or quoted text.
+pub fn is_vague(goal: str) -> bool {
+    let parts: Vec<str> = []
+    for piece in goal.replace("\n", " ").replace("\t", " ").replace("\r", " ").split(" ") {
+        if !piece.trim().is_empty() { parts.push(piece.trim().clone()) }
+    }
+    if parts.len() >= VAGUE_WORDS { return false }
+    for p in parts {
+        let inner = if p.ends_with(".") { p[0..p.len() - 1].clone() } else { p.clone() }
+        if inner.contains("/") || inner.contains("\\") || inner.contains("_") || inner.contains("`") || inner.contains("\"") || inner.contains(".") || inner.contains("(") { return false }
+        let small = false
+        let inner_capital = false
+        for i in 0..inner.len() {
+            let b = inner.byte(i)
+            if b >= '0' && b <= '9' { return false }
+            if b >= 'a' && b <= 'z' { small = true }
+            if i > 0 && b >= 'A' && b <= 'Z' { inner_capital = true }
+        }
+        // parseRow is a code name; BUG in a shouted goal is not.
+        if small && inner_capital { return false }
+    }
+    true
+}
+
+/// Files that state a goal or how to accept it, nearest the root first, at most `MAX_GOAL_FILES`.
+pub fn goal_files(repo_files: Vec<str>) -> Vec<str> {
+    let found: Vec<str> = []
+    for path in repo_files {
+        if vendored(path) { continue }
+        let name = lower(file_name(path))
+        let stem = if name.ends_with(".md") { name[0..name.len() - 3].clone() }
+            else if name.ends_with(".txt") { name[0..name.len() - 4].clone() }
+            else { name.clone() }
+        if stem == "goal" || stem == "goals" || stem == "acceptance" || stem == "acceptance-criteria" || stem == "acceptance_criteria" {
+            found.push(path.clone())
+        }
+    }
+    let out: Vec<str> = []
+    for depth in 0..=MAX_GOAL_DEPTH {
+        for path in found {
+            if out.len() >= MAX_GOAL_FILES { return out }
+            if std.num.min(slashes(path).split("/").len(), MAX_GOAL_DEPTH) == depth { out.push(path.clone()) }
+        }
+    }
+    out
+}
+
+fn slashes(path: str) -> str { path.replace("\\", "/") }
+
+fn vendored(path: str) -> bool {
+    let parts = lower(slashes(path)).split("/")
+    for i in 0..parts.len() {
+        if i + 1 < parts.len() && SKIPPED_FOLDERS.contains(" ${parts[i]} ") { return true }
+    }
+    false
+}
+
+fn file_name(path: str) -> str {
+    let folder = vein.protocol.folder_of(path)
+    if folder.len() >= path.len() || (folder.is_empty() && !path.starts_with("/")) { return path.clone() }
+    path[folder.len() + 1..path.len()].clone()
+}
+
+/// How each language names its test files. Only source files count, so fixtures such as
+/// `tests/fixtures/data.json` do not.
+pub fn is_test_file(path: str) -> bool {
+    let full = slashes(path)
+    let name = file_name(full)
+    let parts = name.split(".")
+    if parts.len() < 2 { return false }
+    let extension = lower(parts[parts.len() - 1].clone())
+    let stem = name[0..name.len() - extension.len() - 1].clone()
+    let low = lower(stem)
+    let folders = "/${lower(full[0..full.len() - name.len()].clone())}"
+    let in_tests = folders.contains("/test/") || folders.contains("/tests/") || folders.contains("/__tests__/")
+    let in_fixtures = folders.contains("/fixtures/") || folders.contains("/testdata/")
+    match extension {
+        "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" | "mts" | "cts" =>
+            low.ends_with(".test") || low.ends_with(".spec") || low.ends_with(".cy") || low.ends_with(".e2e") || (in_tests && !in_fixtures),
+        "py" => low.starts_with("test_") || low.ends_with("_test") || (in_tests && !in_fixtures),
+        "go" => low.ends_with("_test"),
+        "rs" => low.ends_with("_test") || low.ends_with("_tests") || (in_tests && !in_fixtures),
+        "java" | "kt" => stem.ends_with("Test") || stem.ends_with("Tests") || stem.ends_with("IT") || folders.contains("/src/test/"),
+        "cs" | "swift" | "php" => stem.ends_with("Test") || stem.ends_with("Tests"),
+        "rb" => low.ends_with("_spec") || low.ends_with("_test"),
+        "blood" => low.ends_with("_tests") || low.ends_with("_spec") || low == "tests",
+        "c" | "cc" | "cpp" => low.ends_with("_test") || low.starts_with("test_"),
+        _ => false,
+    }
+}

@@ -1,0 +1,446 @@
+namespace vein.memory
+
+/// The most bytes of log added back. Claude keeps 10,000 characters inline and Codex 10,000 bytes.
+pub const LOG_BYTES: u64 = 8000
+/// Entries kept per session, the task not counted.
+pub const LOG_KEEP: u64 = 400
+/// The other agent carries the log over when it starts this soon after.
+pub const CARRY_OVER_MS: u64 = 1800000
+
+const ENTRY_BYTES: u64 = 300
+/// The task and later requests are kept nearly whole: their last sentence is often a rule.
+const REQUEST_BYTES: u64 = 2000
+const PLAN_BYTES: u64 = 1500
+
+/// In the order the sections are written.
+@derive(Eq, Show, Copy)
+pub enum LogKind { Task, Requirement, Plan, Environment, FileEdited, FileRead, Decision, Fix, OpenFailure, Command, Discovery, Note, Background }
+
+pub fn LogKind.name(k: LogKind) -> str {
+    match k {
+        .Task => "task",
+        .Requirement => "requirement",
+        .Plan => "plan",
+        .Environment => "environment",
+        .FileEdited => "edited",
+        .FileRead => "read",
+        .Decision => "decision",
+        .Fix => "fix",
+        .OpenFailure => "failing",
+        .Command => "command",
+        .Discovery => "discovery",
+        .Note => "note",
+        .Background => "background",
+    }
+}
+
+fn LogKind.title(k: LogKind) -> str {
+    match k {
+        .Task => "Task",
+        .Requirement => "Later requests",
+        .Plan => "Plan",
+        .Environment => "Environment",
+        .FileEdited => "Files edited",
+        .FileRead => "Files read",
+        .Decision => "Decisions",
+        .Fix => "Fixed",
+        .OpenFailure => "Still failing",
+        .Command => "Commands",
+        .Discovery => "Discoveries",
+        .Note => "Notes",
+        .Background => "From the session before this one, which may be unrelated",
+    }
+}
+
+fn all_kinds() -> Vec<LogKind> {
+    [.Task, .Requirement, .Plan, .Environment, .FileEdited, .FileRead, .Decision, .Fix, .OpenFailure, .Command, .Discovery, .Note, .Background]
+}
+
+/// An entry with the same kind and key as an earlier one replaces it.
+@derive(Eq, Show)
+pub struct LogEntry {
+    pub kind: LogKind
+    pub key: str
+    pub text: str
+}
+
+fn clip(text: str, limit: u64) -> str {
+    let t = text.trim()
+    if t.len() <= limit { return t.clone() }
+    let out = t[0..t.floor_char_boundary(limit)].clone()
+    out.push("...")
+    out
+}
+
+/// Long keys are hashed whole, so that texts with one start stay apart.
+fn key_of(key: str) -> str {
+    let k = key.trim()
+    if k.len() <= 64 { return k.clone() }
+    let h = std.hash.Xxh64.new(0)
+    h.update(std.bytes.of_str(k).view_of())
+    "#${h.finish()}"
+}
+
+fn entry(kind: LogKind, key: str, text: str) -> LogEntry {
+    let limit = if kind == .Plan { PLAN_BYTES } else if kind == .Task || kind == .Requirement { REQUEST_BYTES } else { ENTRY_BYTES }
+    LogEntry { kind, key: key_of(key), text: clip(text, limit) }
+}
+
+/// A string field of a JSON object, empty when there is none.
+fn field(json: str, name: str) -> str {
+    let c = std.json.Cursor.new(json)
+    let found: Option<str> = try c.str_or(name, "")
+    found ?? ""
+}
+
+/// Claude sends a shell result as `{stdout, stderr}`, Codex as plain text.
+fn output_text(output: str) -> str {
+    if !output.starts_with("{") { return output.clone() }
+    let text = field(output, "stdout")
+    let errors = field(output, "stderr")
+    if text.is_empty() && errors.is_empty() { return output.clone() }
+    text.push("\n")
+    text.push(errors)
+    text
+}
+
+/// Whether a shell command failed. `reported` is the agent's own answer, when it gave one.
+fn command_failed(reported: Option<bool>, command: str, output: str) -> bool {
+    if reported is .Some(failed) { return failed }
+    // Printing a log that mentions an error is not a failure.
+    !only_reads(command) && looks_failed(output)
+}
+
+fn only_reads(command: str) -> bool {
+    for words in vein.history.sessions.commands(command) {
+        if !reading_command(words) { return false }
+    }
+    true
+}
+
+fn reading_command(words: Vec<str>) -> bool {
+    if words.is_empty() { return true }
+    let program = std.text.ascii_lower_str(words[0])
+    if program == "git" {
+        if words.len() < 2 { return false }
+        let verbs: Vec<str> = ["log", "show", "diff", "grep", "status", "blame"]
+        return verbs.contains(words[1])
+    }
+    if program == "sed" { return !words.contains("-i") }
+    let readers: Vec<str> = ["cat", "rg", "grep", "type", "get-content", "gc", "head", "tail", "ls", "dir", "findstr", "select-string", "sls", "bat", "nl", "wc", "cd", "set-location"]
+    readers.contains(program)
+}
+
+/// A guess from the text.
+fn looks_failed(output: str) -> bool {
+    for raw in output.lines() {
+        let l = raw.trim()
+        if l.starts_with("Exit code") && !l.ends_with(" 0") { return true }
+        if l.starts_with("error:") || l.starts_with("error[") || l.starts_with("FAILED") || l.starts_with("Traceback ") || l.starts_with("fatal:") { return true }
+        if l.contains("panicked at") || l.contains("test result: FAILED") { return true }
+    }
+    false
+}
+
+/// Where a hook ran: the project root and the agent's working folder.
+struct Place {
+    root: str
+    cwd: str
+}
+
+fn file_entry(kind: LogKind, place: Place, path: str, mut out: Vec<LogEntry>) {
+    if path.is_empty() { return }
+    let p = note_path(place.root, vein.history.sessions.full_path(place.cwd, path))
+    out.push(entry(kind, p, p))
+}
+
+fn patch_entries(place: Place, patch: str, mut out: Vec<LogEntry>) {
+    let marks: [str; 4] = ["*** Update File: ", "*** Add File: ", "*** Delete File: ", "*** Move to: "]
+    for l in patch.lines() {
+        for mark in marks {
+            if l.starts_with(mark) { file_entry(.FileEdited, place, l[mark.len()..l.len()].trim().clone(), mut out) }
+        }
+    }
+}
+
+/// The `content`/`step` of each item of a to-do or plan list, with its status.
+fn plan_text(input: str, list: str, name: str) -> str {
+    let c = std.json.Cursor.new(input)
+    let lines: Vec<str> = []
+    // A list in an unknown shape leaves whatever was read so far.
+    let r = try {
+        if c.opt_field(list)? is .Some(items) {
+            let each = items
+            while each.next_elem()? is .Some(item) {
+                let status = item.str_or("status", "")?
+                let what = item.str_or(name, "")?
+                lines.push("[$status] $what")
+            }
+        }
+    }
+    if r.is_err() { lines.push("(rest of the list not understood)") }
+    std.text.join(lines, "; ")
+}
+
+/// The answers of a question the agent asked the user.
+fn answers(output: str) -> Vec<str> {
+    let c = std.json.Cursor.new(output)
+    let out: Vec<str> = []
+    let r = try {
+        if c.opt_field("answers")? is .Some(found) {
+            let fields = found
+            while fields.next_field()? is .Some(f) {
+                let question = f.key_str()?
+                let answer = f.value.as_str()?
+                out.push("$question -> $answer")
+            }
+        }
+    }
+    if r.is_err() { out.push("an answer was not understood") }
+    out
+}
+
+fn tool_entries(place: Place, main: bool, tool: vein.protocol.ToolCall, mut out: Vec<LogEntry>) {
+    let name = tool.name
+    let output = tool.output.clone() ?? ""
+    // A read or edit that failed did not happen.
+    if tool.failed && tool.kind != .Shell { return }
+    if tool.kind == .Read {
+        file_entry(.FileRead, place, field(tool.input, "file_path"), mut out)
+    } else if tool.kind == .Edit || tool.kind == .Write {
+        let path = field(tool.input, "file_path")
+        file_entry(.FileEdited, place, if path.is_empty() { field(tool.input, "notebook_path") } else { path }, mut out)
+    } else if tool.kind == .Patch {
+        patch_entries(place, field(tool.input, "command"), mut out)
+    } else if tool.kind == .Shell {
+        let command = field(tool.input, "command")
+        if command.trim().is_empty() { return }
+        for step in vein.history.sessions.shell_steps(place.cwd, command) {
+            if step.kind == .Read { file_entry(.FileRead, place, step.value, mut out) }
+        }
+        out.push(entry(.Command, command, command))
+        // A call without the flag is not proof of success: a pipe hides the exit code.
+        let reported: Option<bool> = if tool.failed { .Some(true) } else { .None }
+        let text = if tool.failed { tool.text.clone() ?? output_text(output) } else { output_text(output) }
+        if command_failed(reported, command, text) {
+            let short = clip(command, 120)
+            let why = first_problem(text)
+            out.push(entry(.OpenFailure, command, "$short: $why"))
+        }
+    } else if !main && (name == "TodoWrite" || name == "update_plan" || name == "ExitPlanMode") {
+        // A subagent's own plan must not replace the session's.
+        return
+    } else if name == "TodoWrite" {
+        let text = plan_text(tool.input, "todos", "content")
+        if !text.is_empty() { out.push(entry(.Plan, "plan", text)) }
+    } else if name == "update_plan" {
+        let text = plan_text(tool.input, "plan", "step")
+        if !text.is_empty() { out.push(entry(.Plan, "plan", text)) }
+    } else if name == "ExitPlanMode" {
+        let text = field(tool.input, "plan")
+        if !text.is_empty() { out.push(entry(.Plan, "plan", text)) }
+    } else if name == "AskUserQuestion" {
+        for a in answers(output) { out.push(entry(.Decision, a, a)) }
+    } else if name == "Agent" || name == "Task" {
+        let what = field(tool.input, "description")
+        let result = agent_result(output)
+        if !result.is_empty() { out.push(entry(.Discovery, what, "$what: $result")) }
+    } else if name.starts_with("mcp__vein__") && name.contains("remember") {
+        let text = field(tool.input, "text")
+        if !text.is_empty() { out.push(entry(.Note, text, text)) }
+    }
+}
+
+/// A subagent's answer: plain text, or the text blocks of its result.
+fn agent_result(output: str) -> str {
+    if !output.starts_with("{") { return output.clone() }
+    let c = std.json.Cursor.new(output)
+    let found = ""
+    let r = try {
+        if c.opt_field("content")? is .Some(content) {
+            let each = content
+            while each.next_elem()? is .Some(item) { found.push(item.str_or("text", "")?) }
+        }
+    }
+    if r.is_err() { found.push("(rest of the result not understood)") }
+    found
+}
+
+fn first_problem(output: str) -> str {
+    for raw in output.lines() {
+        let l = raw.trim()
+        if looks_failed(l) { return l.clone() }
+    }
+    "failed"
+}
+
+/// Prompts that the agent or its app wrote, such as notices about background work.
+fn automatic(prompt: str) -> bool {
+    let t = prompt.trim()
+    t.is_empty() || t.starts_with("<task-notification") || t.starts_with("<system-reminder") || t.starts_with("<command-") || t.starts_with("<local-command")
+}
+
+/// What one hook event adds to the log. A prompt is a requirement; `record` makes the first one the task.
+pub fn entries(root: str, event: vein.protocol.HookEvent) -> Vec<LogEntry> {
+    let out: Vec<LogEntry> = []
+    match event.kind {
+        .SessionStart => {
+            let agent = event.agent.name()
+            out.push(entry(.Environment, "env", "$agent working in ${event.cwd}"))
+        }
+        .Prompt => {
+            // A subagent's task is not something the user asked for.
+            if event.agent_id.is_none() && event.prompt is .Some(p) {
+                if !automatic(p) { out.push(entry(.Requirement, p, p)) }
+            }
+        }
+        .AfterTool => {
+            if event.tool is .Some(tool) { tool_entries(Place { root: root.clone(), cwd: event.cwd.clone() }, event.agent_id.is_none(), tool, mut out) }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Adds one entry, for callers that learn something no hook event carries.
+pub fn add_entry(mut s: vein.store.Store, root: str, session: str, agent: vein.protocol.Agent, item: LogEntry, now_ms: u64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let who = vein.store.LogSession { session: session.clone(), project: project_key(root), agent: agent.name() }
+    vein.store.touch_log(mut s, who, now_ms)?
+    let row = vein.store.LogRow { kind: item.kind.name(), key: item.key.clone(), body: item.text.clone(), at_ms: now_ms }
+    vein.store.append_log(mut s, session, row)?
+}
+
+/// An event waiting to be written to its session's log.
+pub struct LogItem {
+    pub root: str
+    pub event: vein.protocol.HookEvent
+    pub at_ms: u64
+}
+
+/// Appends what the events show to their sessions' logs, in one commit.
+pub fn record(mut s: vein.store.Store, items: Vec<LogItem>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let found = (items.filter { i => !entries(i.root, i.event).is_empty() })
+    if found.is_empty() { return }
+    vein.store.begin(mut s)?
+    errdefer vein.store.rollback(mut s)
+    for i in found { append_all(mut s, i.root, i.event, entries(i.root, i.event), i.at_ms)? }
+    vein.store.commit(mut s)?
+}
+
+fn append_all(mut s: vein.store.Store, root: str, event: vein.protocol.HookEvent, found: Vec<LogEntry>, now_ms: u64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let failed = false
+    let prompt = event.prompt.clone() ?? ""
+    for item in found {
+        if item.kind == .OpenFailure { failed = true }
+    }
+    for item in found {
+        let kept = item.clone()
+        if kept.kind == .Requirement && !vein.store.has_log_kind(mut s, event.session_id, LogKind.Task.name())? {
+            kept = entry(.Task, "task", prompt)
+        }
+        // A command that failed before and now passes turns its failure into a fix, and the reverse.
+        if kept.kind == .Command && !failed && vein.store.remove_log(mut s, event.session_id, LogKind.OpenFailure.name(), kept.key)? {
+            let text = "now passes: ${kept.text}"
+            add_entry(mut s, root, event.session_id, event.agent, entry(.Fix, kept.key, text), now_ms)?
+        }
+        if kept.kind == .OpenFailure { let _ = vein.store.remove_log(mut s, event.session_id, LogKind.Fix.name(), kept.key)? }
+        add_entry(mut s, root, event.session_id, event.agent, kept, now_ms)?
+    }
+    vein.store.trim_log(mut s, event.session_id, LOG_KEEP, LogKind.Task.name())?
+}
+
+/// The log as text within `budget` bytes, empty when there is nothing. The oldest entries are
+/// dropped first and counted; the task always stays. `dropped` were deleted earlier.
+pub fn render_log(rows: Vec<vein.store.LogRow>, dropped: u64, budget: u64) -> str {
+    if rows.is_empty() { return "" }
+    // Room for the header, the section titles and the dropped line.
+    let used: u64 = 400
+    let task = LogKind.Task.name()
+    for r in rows {
+        if r.kind == task { used += r.body.len() + 3 }
+    }
+    let keep: Vec<bool> = []
+    for r in rows { keep.push(r.kind == task) }
+    let full = false
+    let left_out = dropped
+    for back in 0..rows.len() {
+        let i = rows.len() - 1 - back
+        if rows[i].kind == task { continue }
+        let size = rows[i].body.len() + 3
+        if !full && used + size <= budget {
+            used += size
+            keep[i] = true
+        } else {
+            full = true
+            left_out += 1
+        }
+    }
+    let out = "Vein's running log of this work, kept so that it survives compaction.\n"
+    if left_out > 0 { out.push("($left_out older entries were left out)\n") }
+    for kind in all_kinds() {
+        let name = kind.name()
+        let titled = false
+        for i in 0..rows.len() {
+            if !keep[i] || rows[i].kind != name { continue }
+            if !titled {
+                out.push("${kind.title()}:\n")
+                titled = true
+            }
+            out.push("- ${rows[i].body}\n")
+        }
+    }
+    out
+}
+
+/// The current log of a session; empty when it has none.
+pub fn session_log(mut s: vein.store.Store, session: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = vein.store.log_rows(mut s, session)?
+    let dropped = vein.store.log_dropped(mut s, session)?
+    render_log(rows, dropped, LOG_BYTES)
+}
+
+/// Copies the other agent's recent log into a session that is just starting.
+fn carry_over(mut s: vein.store.Store, root: str, event: vein.protocol.HookEvent, now_ms: u64) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !vein.store.log_rows(mut s, event.session_id)?.is_empty() { return .None }
+    let since = if now_ms > CARRY_OVER_MS { now_ms - CARRY_OVER_MS } else { 0 }
+    for other in vein.store.other_agent_sessions(mut s, project_key(root), event.agent.name(), since)? {
+        // A session nobody asked anything of has nothing to hand over.
+        if vein.store.has_log_kind(mut s, other.session, LogKind.Task.name())? {
+            vein.store.begin(mut s)?
+            errdefer vein.store.rollback(mut s)
+            let text = copy_log(mut s, root, event, other, now_ms)?
+            vein.store.commit(mut s)?
+            return text
+        }
+    }
+    .None
+}
+
+fn copy_log(mut s: vein.store.Store, root: str, event: vein.protocol.HookEvent, other: vein.store.LogSession, now_ms: u64) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = vein.store.log_rows(mut s, other.session)?
+    let who = vein.store.LogSession { session: event.session_id.clone(), project: project_key(root), agent: event.agent.name() }
+    vein.store.touch_log(mut s, who, now_ms)?
+    for r in rows {
+        // Only the other session's own work: not where it ran, nor what it was itself handed.
+        if r.kind == LogKind.Environment.name() || r.kind == LogKind.Background.name() { continue }
+        let body = "${r.kind}: ${r.body}"
+        vein.store.append_log(mut s, event.session_id, vein.store.LogRow { kind: LogKind.Background.name(), key: "${r.kind}/${r.key}", body, at_ms: r.at_ms })?
+    }
+    vein.store.add_log_dropped(mut s, event.session_id, vein.store.log_dropped(mut s, other.session)?)?
+    let from = other.agent.clone()
+    let text = "Carried over from a $from session in this project.\n"
+    text.push(session_log(mut s, event.session_id)?)
+    .Some(text)
+}
+
+/// The text to add to the agent's context when a session starts: the log after compaction, or what
+/// carries over from the other agent. `record` keeps the event itself.
+pub fn at_start(mut s: vein.store.Store, root: str, event: vein.protocol.HookEvent, now_ms: u64) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if event.kind != .SessionStart || event.agent_id.is_some() { return .None }
+    if event.source == .Some(.Compact) {
+        let text = session_log(mut s, event.session_id)?
+        return if text.is_empty() { .None } else { .Some(text) }
+    }
+    if event.source == .Some(.Startup) { return carry_over(mut s, root, event, now_ms)? }
+    .None
+}

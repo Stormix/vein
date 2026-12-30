@@ -1,0 +1,147 @@
+namespace veindev
+
+/// Claude's settings without what may hold a secret.
+pub fn claude_settings(json: str) -> str fails { std.json.Bad } {
+    let fields = std.json.Cursor.new(json)
+    let kept: Vec<str> = []
+    loop {
+        let .Some(f) = fields.next_field()? else { break }
+        let key = f.key_str()?
+        if key == "env" || key == "apiKeyHelper" { continue }
+        let raw = std.text.from_utf8_slice(f.value.raw()?) ?? "null"
+        kept.push("${std.json.encode(key)}:$raw")
+    }
+    "{${std.text.join(kept, ",")}}\n"
+}
+
+const CODEX_KEYS: [str; 7] = ["command", "args", "model", "model_reasoning_effort", "model_provider", "base_url", "wire_api"]
+
+/// Codex's config cut to table headers and the keys that carry no secret. `env_key` names the
+/// environment variable every model provider takes its key from, since the key itself is left out.
+pub fn codex_config(toml: str, env_key: str) -> str {
+    let out = ""
+    let table = Table { header: "", body: "" }
+    // Set while a kept value runs over several lines.
+    let open: u64 = 0
+    for line in toml.lines() {
+        let t = line.trim()
+        if open > 0 {
+            table.body.push(line)
+            table.body.push("\n")
+            open = depth_after(open, t)
+            continue
+        }
+        if t.starts_with("[") {
+            emit_table(table, env_key, mut out)
+            table = Table { header: t.clone(), body: "" }
+            continue
+        }
+        let found: Option<u64> = try t.find("=")
+        let .Some(at) = found else { continue }
+        let key = t[0..at].trim()
+        for wanted in CODEX_KEYS {
+            if key == wanted {
+                table.body.push(t)
+                table.body.push("\n")
+                open = depth_after(0, t[at + 1..t.len()])
+            }
+        }
+    }
+    emit_table(table, env_key, mut out)
+    out
+}
+
+struct Table {
+    header: str
+    body: str
+}
+
+/// Adds a table, except an MCP server Codex would refuse: one reached by `url` has no kept
+/// key left to say how to start it, and its subtables would bring it back.
+fn emit_table(table: Table, env_key: str, mut out: str) {
+    if table.header.starts_with("[mcp_servers.") && !table.body.starts_with("command") && !table.body.contains("\ncommand") { return }
+    if !table.header.is_empty() {
+        out.push(table.header)
+        out.push("\n")
+    }
+    if provider_of(table.header) is .Some(name) {
+        // Codex refuses a provider without a name, and the id serves as one.
+        out.push("name = ${std.json.encode(name.clone())}\n")
+        if !env_key.is_empty() { out.push("env_key = ${std.json.encode(env_key.clone())}\n") }
+    }
+    out.push(table.body)
+}
+
+/// The id in a `[model_providers.id]` header.
+fn provider_of(header: str) -> Option<str> {
+    let start = "[model_providers."
+    if !header.starts_with(start) || !header.ends_with("]") { return .None }
+    let id = header[start.len()..header.len() - 1].clone()
+    if id.contains(".") { return .None }
+    .Some(id.replace("\"", "").replace("'", ""))
+}
+
+/// How many `[` are still open after `text`.
+fn depth_after(open: u64, text: str) -> u64 {
+    let depth = open
+    let quote: u8 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if quote != 0 {
+            if b == quote { quote = 0 }
+        } else if b == '"' || b == '\'' {
+            quote = b
+        } else if b == '[' {
+            depth += 1
+        } else if b == ']' && depth > 0 {
+            depth -= 1
+        }
+    }
+    depth
+}
+
+/// This process's environment for an agent: nothing of the agent or app running the harness,
+/// and only the folders of this run. An empty folder is not set.
+pub fn agent_env(claude_home: str, codex_home: str, vein_home: str) -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    for pair in std.sys.Env.vars() {
+        if dropped(pair.0) { continue }
+        out.push("${pair.0}=${pair.1}")
+    }
+    if !claude_home.is_empty() { out.push("CLAUDE_CONFIG_DIR=$claude_home") }
+    if !codex_home.is_empty() { out.push("CODEX_HOME=$codex_home") }
+    if !vein_home.is_empty() { out.push("VEIN_HOME=$vein_home") }
+    out
+}
+
+pub fn dropped(name: str) -> bool {
+    for prefix in ["CLAUDE", "CODEX", "VEIN", "T3"] {
+        if name.starts_with(prefix) { return true }
+    }
+    false
+}
+
+struct Home {
+    agent: str
+    from: str
+    to: str
+    env_key: str
+}
+
+/// A throwaway home with the settings of the real one. The real one is only read.
+fn make_home(home: Home) -> bool needs { std.sys.Fs } {
+    let Home { agent, from, to, env_key } = home
+    try {
+        std.sys.Fs.make_dir_all(to)?
+        if agent == "claude" {
+            let settings = std.sys.Fs.read_text(std.path.join(from, "settings.json"))?
+            std.sys.write_text(std.path.join(to, "settings.json"), claude_settings(settings)?)?
+        } else {
+            let config = std.sys.Fs.read_text(std.path.join(from, "config.toml"))?
+            std.sys.write_text(std.path.join(to, "config.toml"), codex_config(config, env_key))?
+        }
+        true
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => false
+    }
+}

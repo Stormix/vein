@@ -1,0 +1,95 @@
+namespace veindev
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        let command = args.get_cloned(0) ?? ""
+        let ok = if command == "build" {
+            grammars() && build()
+        } else if command == "check" {
+            grammars() && check()
+        } else if command == "e2e" {
+            grammars() && build() && e2e() && windowless() && crash() && idle() && e2e_install() && e2e_mcp()
+        } else if command == "release" {
+            grammars() && build() && release()
+        } else if command == "replay" {
+            grammars() && replay(args)
+        } else if command == "speed" {
+            (as_built(args) || (grammars() && build())) && speed(args)
+        } else if command == "live" {
+            live(args)
+        } else if command == "grammars" {
+            grammars()
+        } else if command == "clients" {
+            grammars() && quickjs() && build() && clients()
+        } else if command == "bench" {
+            grammars() && build() && bench(std.num.parse_u64(args.get_cloned(1) ?? "") ?? 200)
+        } else {
+            std.sys.Stdio.eprintln("usage: veindev build | check | e2e | bench [RUNS] | replay ... | speed ... | live ... | clients | grammars | release   (run from the repo root)")
+            return 2
+        }
+        if ok { 0 } else { 1 }
+    }
+}
+
+fn say(line: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(line)
+}
+
+/// Runs a program with this terminal's output and says whether it exited 0.
+fn passes(argv: Vec<str>) -> bool needs { std.sys.Process, std.sys.Stdio } {
+    say("> ${std.text.join(argv, " ")}")
+    let cmd = std.sys.argv_command(argv)
+    cmd.stdout = .Inherit
+    cmd.stderr = .Inherit
+    try {
+        let _ = std.sys.Process.run(cmd)?
+        true
+    } catch {
+        std.sys.IoError { path, .. } => {
+            say("could not run $path")
+            false
+        }
+        std.sys.Nonzero { .. } => false
+    }
+}
+
+pub fn build() -> bool needs { std.sys.Process, std.sys.Stdio, std.sys.Fs } {
+    try { std.sys.Fs.make_dir_all("dist")? } catch {
+        std.sys.IoError { path, .. } => {
+            say("could not create $path")
+            return false
+        }
+    }
+    if !quickjs() { return false }
+    passes(["blood", "build", "vein.cli.main", "-o", "dist/vein.exe"])
+        && passes(["blood", "build", "vein.service.main", "-o", "dist/vein-service.exe"])
+}
+
+/// Runs every check, even after one fails, so one run shows everything that is wrong.
+pub fn check() -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if !quickjs() { return false }
+    let tests = passes(["blood", "test"])
+    let types = passes(["blood", "check"])
+    let lint = lint_is_clean()
+    tests && types && lint
+}
+
+/// Lint covers our folders only, because a plain run also reports on fetched packages. Advice does
+/// not change the exit code, so the output has to say there were no findings.
+fn lint_is_clean() -> bool needs { std.sys.Process, std.sys.Stdio } {
+    let argv: Vec<str> = ["blood", "lint", "apps", "packages", "tools"]
+    say("> ${std.text.join(argv, " ")}")
+    let cmd = std.sys.argv_command(argv)
+    cmd.stdout = .Capture
+    let output = try { std.sys.Process.run(cmd)? } catch {
+        std.sys.IoError { path, .. } => {
+            say("could not run $path")
+            return false
+        }
+        std.sys.Nonzero { output } => output
+    }
+    say(output.stdout.trim())
+    if !output.stderr.trim().is_empty() { say(output.stderr.trim()) }
+    output.stdout.contains("ok: 0 lint findings")
+}

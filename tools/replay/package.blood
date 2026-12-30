@@ -1,0 +1,15 @@
+Package {
+    name: "vein.replay"
+    version: "0.1.0"
+    entry: "vein.replay.main"
+    deps: [
+        Dep { name: "vein.protocol" }
+        Dep { name: "vein.harness" }
+        Dep { name: "vein.output" }
+        Dep { name: "vein.context" }
+        Dep { name: "vein.hooks", allow_ffi: true }
+        Dep { name: "vein.grammars", allow_ffi: true }
+        Dep { name: "vein.history" }
+        Dep { name: "vein.planuse" }
+    ]
+}

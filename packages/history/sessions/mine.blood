@@ -1,0 +1,220 @@
+namespace vein.history.sessions
+
+/// Sessions a lesson must be seen in before it is used.
+pub const LESSON_SESSIONS: u64 = 3
+pub const SKIPPED_SESSIONS: u64 = 2
+/// A session counts half as much after this many days.
+pub const FADE_HALF_DAYS: f64 = 30.0
+/// A lesson is dropped once its sessions weigh less than this share of the number it needs.
+pub const FADE_FLOOR: f64 = 0.25
+/// Sessions that must have edited two files for one request before they count as usual partners.
+pub const USUAL_PARTNER_SESSIONS: u64 = 2
+
+const DAY_MS: f64 = 86400000.0
+
+const MAX_SESSION_FILES: u64 = 12
+const MAX_SESSION_WORD_LINKS: u64 = 200
+const MAX_PROMPT_WORDS: u64 = 12
+const MAX_TURN_FILES: u64 = 8
+const SEARCH_REACH: u64 = 3
+
+/// What `a` and `b` are depends on the kind:
+/// `ReadTogether` two files, `a` sorting first. `ReadBeforeEdit` the edited file and the file read first.
+/// `SkippedPartner` an edited file and the partner that was only edited after a follow-up.
+/// `EditedTogether` two files edited for one request, `a` sorting first; evidence only, never a lesson.
+/// `SearchLed` a search and the file it led to. `PromptWord` a word of a prompt and a file of that turn.
+@derive(Eq, Show, Copy)
+pub enum LessonKind { ReadTogether, ReadBeforeEdit, SkippedPartner, EditedTogether, SearchLed, PromptWord }
+
+pub fn LessonKind.name(k: LessonKind) -> str {
+    match k {
+        .ReadTogether => "together",
+        .ReadBeforeEdit => "before",
+        .SkippedPartner => "skipped",
+        .EditedTogether => "edited",
+        .SearchLed => "search",
+        .PromptWord => "word",
+    }
+}
+
+pub fn LessonKind.parse(name: str) -> Option<LessonKind> {
+    let kinds: Vec<LessonKind> = [.ReadTogether, .ReadBeforeEdit, .SkippedPartner, .EditedTogether, .SearchLed, .PromptWord]
+    for k in kinds {
+        if k.name() == name { return .Some(k) }
+    }
+    .None
+}
+
+pub fn LessonKind.sessions_needed(k: LessonKind) -> u64 {
+    if k == .SkippedPartner { SKIPPED_SESSIONS } else { LESSON_SESSIONS }
+}
+
+/// One thing one session showed.
+@derive(Eq, Show)
+pub struct Observation {
+    pub kind: LessonKind
+    pub a: str
+    pub b: str
+}
+
+/// An observation as it is kept: which session showed it, and when.
+@derive(Eq, Show)
+pub struct Seen {
+    pub kind: LessonKind
+    pub a: str
+    pub b: str
+    pub session: str
+    pub at_ms: u64
+}
+
+@derive(Eq, Show)
+pub struct Lesson {
+    pub kind: LessonKind
+    pub a: str
+    pub b: str
+    pub sessions: u64
+    pub score: f64
+}
+
+fn note(kind: LessonKind, a: str, b: str, mut seen: Set<str>, mut out: Vec<Observation>) {
+    if a == b { return }
+    let name = kind.name()
+    if seen.insert("$name\n$a\n$b") { out.push(Observation { kind, a: a.clone(), b: b.clone() }) }
+}
+
+struct Turn {
+    words: Vec<str>
+    touched: Vec<str>
+    edited: Vec<str>
+}
+
+/// What one session shows about the project at `root`. Each observation appears once.
+pub fn observe(session: Session, root: str) -> Vec<Observation> {
+    let out: Vec<Observation> = []
+    let seen: Set<str> = Set.new()
+    let read: Vec<str> = []
+    let edited: Set<str> = Set.new()
+    let turns: Vec<Turn> = [Turn { words: [], touched: [], edited: [] }]
+    let searches: Vec<(str, u64)> = []
+    let file_steps: u64 = 0
+    for step in session.steps {
+        if step.kind == .Prompt {
+            turns.push(Turn { words: words(step.value), touched: [], edited: [] })
+            continue
+        }
+        if step.kind == .Search {
+            let pattern = std.text.ascii_lower_str(step.value)
+            if pattern.len() >= 3 && pattern.len() <= 60 { searches.push((pattern, file_steps)) }
+            continue
+        }
+        file_steps += 1
+        let .Some(file) = relative_to(root, step.value) else { continue }
+        for search in searches {
+            if file_steps - search.1 <= SEARCH_REACH { note(.SearchLed, search.0, file, mut seen, mut out) }
+        }
+        let turn = turns.len() - 1
+        if !turns[turn].touched.contains(file) { turns[turn].touched.push(file.clone()) }
+        if step.kind == .Read {
+            if !read.contains(file) && read.len() < MAX_SESSION_FILES { read.push(file) }
+        } else {
+            if edited.insert(file.clone()) {
+                for earlier in read { note(.ReadBeforeEdit, file, earlier, mut seen, mut out) }
+            }
+            if !turns[turn].edited.contains(file) { turns[turn].edited.push(file) }
+        }
+    }
+    read.sort()
+    for i in 0..read.len() {
+        for j in i + 1..read.len() { note(.ReadTogether, read[i], read[j], mut seen, mut out) }
+    }
+    skipped_partners(turns, mut seen, mut out)
+    for turn in turns {
+        let together = turn.edited.clone()
+        together.sort()
+        for i in 0..std.num.min(together.len(), MAX_TURN_FILES) {
+            for j in i + 1..std.num.min(together.len(), MAX_TURN_FILES) {
+                note(.EditedTogether, together[i], together[j], mut seen, mut out)
+            }
+        }
+    }
+    let linked = out.len()
+    for turn in turns {
+        if out.len() - linked >= MAX_SESSION_WORD_LINKS { break }
+        for i in 0..std.num.min(turn.words.len(), MAX_PROMPT_WORDS) {
+            for j in 0..std.num.min(turn.touched.len(), MAX_TURN_FILES) {
+                note(.PromptWord, turn.words[i], turn.touched[j], mut seen, mut out)
+            }
+        }
+    }
+    out
+}
+
+/// A file that was not opened while `a` was edited, then needed its own edit after the user came back.
+fn skipped_partners(turns: Vec<Turn>, mut seen: Set<str>, mut out: Vec<Observation>) {
+    let known: Set<str> = Set.new()
+    let done: Vec<str> = []
+    for turn in turns {
+        for b in turn.edited {
+            if known.contains(b) { continue }
+            for i in 0..std.num.min(done.len(), MAX_TURN_FILES) { note(.SkippedPartner, done[i], b, mut seen, mut out) }
+        }
+        for file in turn.touched { let _ = known.insert(file.clone()) }
+        for file in turn.edited { done.push(file.clone()) }
+    }
+}
+
+/// Pairs that are usually edited together: from sessions, or from git history.
+fn usual_partners(seen: Vec<Seen>, pairs: Vec<vein.history.Pair>) -> Set<str> {
+    let sessions: Set<str> = Set.new()
+    let count: Map<str, u64> = Map.new()
+    let usual: Set<str> = Set.new()
+    for s in seen {
+        if s.kind != .EditedTogether || !sessions.insert("${s.a}\n${s.b}\n${s.session}") { continue }
+        let key = "${s.a}\n${s.b}"
+        let n = (count.lookup(key) ?? 0) + 1
+        count.insert(key.clone(), n)
+        if n >= USUAL_PARTNER_SESSIONS { let _ = usual.insert(key) }
+    }
+    for p in pairs {
+        let _ = usual.insert("${p.a}\n${p.b}")
+        let _ = usual.insert("${p.b}\n${p.a}")
+    }
+    usual
+}
+
+/// The observations seen in enough sessions, weighted by age, strongest first. A skipped
+/// partner also needs the two files to be usual partners; `pairs` adds those from git history,
+/// as project paths.
+pub fn lessons(seen: Vec<Seen>, pairs: Vec<vein.history.Pair>, now_ms: u64) -> Vec<Lesson> {
+    let found: Vec<Lesson> = []
+    let index: Map<str, u64> = Map.new()
+    let counted: Set<str> = Set.new()
+    for s in seen {
+        let name = s.kind.name()
+        let key = "$name\n${s.a}\n${s.b}"
+        if !counted.insert("$key\n${s.session}") { continue }
+        let age_days = if now_ms > s.at_ms { (now_ms - s.at_ms).to_f64() / DAY_MS } else { 0.0 }
+        let weight = std.f64.exp2(0.0 - age_days / FADE_HALF_DAYS)
+        if index.lookup(key) is .Some(i) {
+            found[i].sessions += 1
+            found[i].score += weight
+        } else {
+            index.insert(key, found.len())
+            found.push(Lesson { kind: s.kind, a: s.a.clone(), b: s.b.clone(), sessions: 1, score: weight })
+        }
+    }
+    let used: Vec<Lesson> = []
+    let usual = usual_partners(seen, pairs)
+    for l in found {
+        if l.kind == .EditedTogether { continue }
+        if l.kind == .SkippedPartner && !usual.contains("${l.a}\n${l.b}") && !usual.contains("${l.b}\n${l.a}") { continue }
+        let needed = l.kind.sessions_needed()
+        if l.sessions >= needed && l.score >= needed.to_f64() * FADE_FLOOR { used.push(l.clone()) }
+    }
+    used.sort_by { x, y => strongest_first(x, y) }
+    used
+}
+
+fn strongest_first(x: Lesson, y: Lesson) -> std.Ordering {
+    if x.score > y.score { .Less } else if x.score < y.score { .Greater } else if x.b < y.b { .Less } else if x.b > y.b { .Greater } else { .Equal }
+}

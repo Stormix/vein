@@ -1,0 +1,156 @@
+namespace veindev
+
+// Reruns the client examples in `examples/` against the built programs, each in a throwaway home.
+// The config, prompt and expected lines are read from the example, so it cannot drift from the run.
+
+const CLIENT_TIMEOUT_NS: u64 = 240000000000
+
+/// The text of the first fenced block under `## heading`.
+pub fn block(document: str, heading: str) -> str {
+    let out: Vec<str> = []
+    let under = false
+    let open = false
+    for line in document.lines() {
+        if open {
+            if line.starts_with("```") { break }
+            out.push(line.clone())
+        } else if line == "## $heading" {
+            under = true
+        } else if under && line.starts_with("```") {
+            open = true
+        }
+    }
+    std.text.join(out, "\n")
+}
+
+struct Place {
+    home: str
+    repo: str
+    vein_home: str
+    vein: str
+    base_url: str
+}
+
+fn filled(text: str, place: Place) -> str {
+    text.replace("{{VEIN}}", place.vein).replace("{{VEIN_HOME}}", place.vein_home).replace("{{BASE_URL}}", place.base_url)
+}
+
+/// The environment of a client that must see nothing of the user's own setup.
+fn client_env(place: Place) -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    for pair in std.sys.Env.vars() {
+        let name = pair.0
+        if name.starts_with("CLAUDE") || name.starts_with("CODEX") || name.starts_with("OPENCODE") || name.starts_with("XDG_") { continue }
+        if name == "HOME" || name == "PWD" || name == "USERPROFILE" || name == "VEIN_HOME" || name == "VEIN" { continue }
+        out.push("$name=${pair.1}")
+    }
+    let home = place.home.clone()
+    for set in ["HOME=$home", "USERPROFILE=$home", "CLAUDE_CONFIG_DIR=$home/claude", "CODEX_HOME=$home/codex", "XDG_CONFIG_HOME=$home/config", "XDG_DATA_HOME=$home/data", "XDG_STATE_HOME=$home/state", "XDG_CACHE_HOME=$home/cache", "VEIN_HOME=${place.vein_home}", "PWD=${place.repo}"] {
+        out.push(set.clone())
+    }
+    out
+}
+
+/// Writes the client's files and gives the command that asks it the prompt.
+fn prepare(client: str, document: str, place: Place) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let prompt = block(document, "Prompt")
+    let config = filled(block(document, "Config"), place)
+    for folder in ["codex", "claude", "config/opencode"] { std.sys.Fs.make_dir_all("${place.home}/$folder")? }
+    if client == "claude-code" {
+        std.sys.write_text("${place.home}/claude-mcp.json", config)?
+        ["claude", "-p", prompt, "--model", "claude-haiku-5-5", "--setting-sources", "user", "--mcp-config", "${place.home}/claude-mcp.json", "--strict-mcp-config", "--allowedTools", "mcp__vein__search,mcp__vein__status"]
+    } else if client == "codex" {
+        std.sys.write_text("${place.home}/codex/config.toml", config)?
+        ["codex", "exec", "--skip-git-repo-check", "-s", "read-only", "-c", "approval_policy=\"never\"", prompt]
+    } else {
+        std.sys.write_text("${place.repo}/opencode.json", config)?
+        std.sys.write_text("${place.home}/config/opencode/opencode.json", filled(block(document, "Provider config"), place))?
+        ["opencode", "run", "--standalone", "--auto", "-m", "anthropic/claude-haiku-4-5", prompt]
+    }
+}
+
+fn ask(command: Vec<str>, repo: str, env: Vec<str>) -> str needs { std.sys.Process, std.sys.Stdio } {
+    let cmd = std.sys.command(command[0])
+    for i in 1..command.len() { std.sys.arg(mut cmd, command[i].clone()) }
+    cmd.cwd = repo.clone()
+    cmd.env = .Some(env.clone())
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    std.sys.timeout(mut cmd, CLIENT_TIMEOUT_NS)
+    let output = try { std.sys.Process.run(cmd)? } catch {
+        std.sys.IoError { path, .. } => {
+            say("could not run $path")
+            return ""
+        }
+        std.sys.Nonzero { output } => output
+    }
+    "${output.stdout}\n${output.stderr}"
+}
+
+/// Runs every client example. A client that is missing or does not answer as written fails it.
+pub fn clients() -> bool needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+    let base = temp_home("clients").replace("\\", "/")
+    let url = std.sys.Env.var("ANTHROPIC_BASE_URL") ?? ""
+    while url.ends_with("/") { url = url[0..url.len() - 1].clone() }
+    if url.is_empty() {
+        say("set ANTHROPIC_BASE_URL and ANTHROPIC_AUTH_TOKEN first")
+        return false
+    }
+    let failed: u64 = 0
+    for client in ["claude-code", "codex", "opencode"] {
+        let root = "$base/$client"
+        let place = Place { home: "$root/home", repo: "$root/repo", vein_home: "$root/data", vein: "$root/vein.exe", base_url: url.clone() }
+        let ran: Option<bool> = try run_client(client, root, place)
+        expect(mut failed, ran ?? false, "$client answers as examples/$client.md says")
+    }
+    try { std.sys.Fs.remove_tree(base)? } catch { std.sys.IoError { path, .. } => say("could not remove $path") }
+    failed == 0
+}
+
+fn run_client(client: str, root: str, place: Place) -> bool needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
+    let document = std.sys.Fs.read_text("examples/$client.md")?
+    for folder in [place.home.clone(), place.repo.clone(), place.vein_home.clone()] { std.sys.Fs.make_dir_all(folder)? }
+    // Copies, so that a client which leaves a server running does not block the next build.
+    std.sys.Fs.write(place.vein, std.sys.Fs.read("dist/vein.exe")?)?
+    std.sys.Fs.write("$root/vein-service.exe", std.sys.Fs.read("dist/vein-service.exe")?)?
+    std.sys.write_text("${place.repo}/lib.rs", "fn zebra_needle() {}\n")?
+    if !passes(["git", "-C", place.repo.clone(), "init", "-q"]) { return false }
+    let env = client_env(place)
+    let command = prepare(client, document, place)?
+    if !service(place.vein, "start", env) { return false }
+    let answer = ask(command, place.repo, env)
+    let stopped = service(place.vein, "stop", env)
+    let expected = block(document, "Expected")
+    let held = !expected.is_empty()
+    for line in expected.lines() {
+        if !answer.contains(line) {
+            say("$client did not answer with: $line")
+            say(answer[answer.floor_char_boundary(answer.len() - std.num.min(answer.len(), 2000))..answer.len()].clone())
+            held = false
+            break
+        }
+    }
+    held && stopped
+}
+
+/// Starts or stops the copied service. Its output is left alone, so that the child can outlive us.
+fn service(vein: str, action: str, env: Vec<str>) -> bool needs { std.sys.Process, std.sys.Stdio } {
+    let cmd = std.sys.command(vein)
+    std.sys.arg(mut cmd, "service")
+    std.sys.arg(mut cmd, action)
+    cmd.env = .Some(env.clone())
+    std.sys.timeout(mut cmd, 20000000000)
+    let ran = try {
+        let child = std.sys.spawn_io(cmd, pipes())?
+        std.sys.IoChild.close(move child)?
+    } catch {
+        std.sys.IoError { path, .. } => {
+            say("could not run $path")
+            return false
+        }
+    }
+    match ran.status {
+        .Code { code } => code == 0,
+        .Signal { .. } | .Unknown => false,
+    }
+}

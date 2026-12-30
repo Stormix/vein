@@ -1,0 +1,202 @@
+namespace vein.review
+
+// The goal loop's rules. Nothing here reads files, runs tests or calls a model: the caller passes
+// the facts in.
+
+pub const MAX_ROUNDS: u64 = 5
+pub const STRONG_REVIEWER_ROUND: u64 = 3
+pub const STRONG_CODER_ROUND: u64 = 4
+pub const RETHINK_ROUND: u64 = 5
+pub const SIMILAR_PERCENT: u64 = 60
+pub const MIN_REASON_WORD_CHARS: u64 = 3
+pub const DEFAULT_TOKEN_CAP: u64 = 500000
+pub const MAX_GOAL_CHARS: u64 = 4000
+pub const FILES_CHANGED: str = "files changed during review"
+/// Words too common to tell two failures apart.
+const COMMON_WORDS: str = " the and for with that this these those not are was were has have had but from into its when does did can will would should still because than then there their fail fails failed failing failure test tests testing error errors bug bugs code file files function returns return value "
+
+@derive(std.Json, Eq, Show)
+pub struct Round {
+    pub verdict: Verdict
+    /// What the reviewer used; `.None` when it could not be counted.
+    pub tokens: Option<u64>
+    /// The agent that opened and judged the review; empty when the coder passed the verdict on.
+    pub reviewer: str
+}
+
+/// The agent behind a call. A subagent has an id of its own.
+@derive(Eq, Show)
+pub struct Caller { pub id: str }
+
+/// The review a brief opened: the id its verdict must carry, the working tree at that moment, the
+/// agent that asked for it and the one that opened it.
+@derive(std.Json, Eq, Show)
+pub struct Pending {
+    pub review: str
+    pub tree: str
+    pub brief: str
+    pub coder: str
+    pub reviewer: str
+}
+
+/// One goal's loop.
+@derive(std.Json, Eq, Show)
+pub struct Goal {
+    pub id: str
+    pub goal: str
+    pub goal_files: Vec<str>
+    pub token_cap: u64
+    pub rounds: Vec<Round>
+    pub pending: Option<Pending>
+}
+
+/// What happens next. `round` is the review to run; when `stop` is set there is none.
+@derive(std.Json, Eq, Show)
+pub struct Step {
+    pub round: u64
+    pub stop: Option<Stop>
+    pub strong_reviewer: bool
+    pub strong_coder: bool
+    pub rethink: bool
+    pub instruction: str
+}
+
+@derive(std.Json, Eq, Show, Copy)
+pub enum Stop { Passed, RoundLimit, TokenCap, SameFailure, NoVerdict }
+
+/// `repo_files` are the repository's own files, ignored ones left out. A `token_cap` of 0 means
+/// `DEFAULT_TOKEN_CAP`.
+pub fn new_goal(id: str, goal: str, repo_files: Vec<str>, token_cap: u64) -> Goal {
+    let cap = if token_cap == 0 { DEFAULT_TOKEN_CAP } else { token_cap }
+    let files: Vec<str> = if is_vague(goal) { goal_files(repo_files) } else { [] }
+    Goal { id: id.clone(), goal: capped(goal, MAX_GOAL_CHARS), goal_files: files, token_cap: cap, rounds: [], pending: .None }
+}
+
+/// Adds a round. A loop that has stopped stays stopped and ignores further verdicts.
+pub fn add_round(mut goal: Goal, move round: Round) {
+    if next_step(goal).stop is .None { goal.rounds.push(round) }
+}
+
+pub fn cost_of(goal: Goal) -> Cost {
+    let cost = Cost { tokens: 0, token_cap: goal.token_cap, uncounted_rounds: 0 }
+    for r in goal.rounds {
+        if r.tokens is .Some(n) { cost.tokens = std.u64.saturating_add(cost.tokens, n) } else { cost.uncounted_rounds += 1 }
+    }
+    cost
+}
+
+pub fn next_step(goal: Goal) -> Step {
+    let done = goal.rounds.len()
+    let stop = stopped(goal)
+    let round = done + 1
+    let open = stop is .None
+    let strong_reviewer = open && round >= STRONG_REVIEWER_ROUND
+    let strong_coder = open && round >= STRONG_CODER_ROUND
+    let rethink = open && round >= RETHINK_ROUND
+    let instruction = if stop is .Some(why) {
+        match why {
+            .Passed => "Stop: the review passed.",
+            .RoundLimit => "Stop: $MAX_ROUNDS rounds used. Report what still fails.",
+            .TokenCap => "Stop: the token cap is used up. Report what still fails.",
+            .SameFailure => "Stop: two reviews in a row failed for the same reason. Report it and ask the user.",
+            .NoVerdict => "Stop: two reviews in a row gave no clear verdict. Report it and ask the user.",
+        }
+    } else if done == 0 {
+        if is_vague(goal.goal) && goal.goal_files.is_empty() {
+            "The goal is vague and no goal or acceptance file was found. Ask the user what done means before you work."
+        } else {
+            "Do the work, then review it with a fresh reviewer."
+        }
+    } else {
+        let text = "Fix the findings"
+        if strong_coder { text.push(" with a stronger coder") }
+        if rethink { text.push(". Rethink the approach before editing") }
+        text.push(", then run review $round with a fresh ")
+        if strong_reviewer { text.push("stronger ") }
+        text.push("reviewer.")
+        text
+    }
+    Step { round, stop, strong_reviewer, strong_coder, rethink, instruction }
+}
+
+fn stopped(goal: Goal) -> Option<Stop> {
+    let done = goal.rounds.len()
+    if done == 0 { return .None }
+    if goal.rounds[done - 1].verdict.pass { return .Some(.Passed) }
+    if done >= MAX_ROUNDS { return .Some(.RoundLimit) }
+    if cost_of(goal).tokens >= goal.token_cap { return .Some(.TokenCap) }
+    if done >= 2 {
+        let before = goal.rounds[done - 2].verdict.clone()
+        let now = goal.rounds[done - 1].verdict.clone()
+        if before.missing && now.missing { return .Some(.NoVerdict) }
+        if same_failure(before, now) { return .Some(.SameFailure) }
+    }
+    .None
+}
+
+/// Two failures are the same when their shared words are at least `SIMILAR_PERCENT` of the longer
+/// reason. A missing verdict has no reason to compare.
+pub fn same_failure(a: Verdict, b: Verdict) -> bool {
+    if a.missing || b.missing { return false }
+    let first = reason_words(reason(a))
+    let second = reason_words(reason(b))
+    let longest = std.num.max(first.len(), second.len())
+    if longest == 0 { return false }
+    let shared: u64 = 0
+    for w in first {
+        if second.contains(w) { shared += 1 }
+    }
+    shared * 100 >= longest * SIMILAR_PERCENT
+}
+
+fn reason(v: Verdict) -> str {
+    let out = v.summary.clone()
+    for f in v.findings {
+        out.push(" ")
+        out.push(f.consequence)
+    }
+    out
+}
+
+fn reason_words(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in words(text) {
+        if w.len() >= MIN_REASON_WORD_CHARS && !COMMON_WORDS.contains(" $w ") { out.push(w.clone()) }
+    }
+    out
+}
+
+/// The distinct words of `text`, lowercased. A path or identifier such as `src/a.ts` or `parse_row`
+/// stays one word; punctuation at either end is dropped. Bytes above ASCII count as letters.
+fn words(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..=text.len() {
+        let b: u8 = if i < text.len() { text.byte(i) } else { ' ' }
+        let inside = is_letter(b) || b == '.' || b == '/' || b == '\\' || b == '-'
+        if inside { continue }
+        let from = start
+        let to = i
+        while from < to && !is_letter(text.byte(from)) { from += 1 }
+        while to > from && !is_letter(text.byte(to - 1)) { to -= 1 }
+        if to > from {
+            let word = lower(text[from..to].clone())
+            if !out.contains(word) { out.push(word) }
+        }
+        start = i + 1
+    }
+    out
+}
+
+fn is_letter(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b >= 128
+}
+
+fn lower(text: str) -> str {
+    let out: Vec<u8> = []
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        out.push(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
+    }
+    std.text.from_utf8(out) ?? text.clone()
+}

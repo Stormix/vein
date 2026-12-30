@@ -1,0 +1,8 @@
+{
+  "session_id": "session-002",
+  "transcript_path": "C:\\fixture\\home\\projects\\C--fixture-repo\\session-002.jsonl",
+  "cwd": "C:\\fixture\\repo",
+  "prompt_id": "prompt-002",
+  "hook_event_name": "SessionEnd",
+  "reason": "clear"
+}

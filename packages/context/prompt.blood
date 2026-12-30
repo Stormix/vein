@@ -1,0 +1,212 @@
+namespace vein.context
+
+pub const LOOKUP_ITEMS: u64 = 6
+pub const LOOKUP_NEIGHBORS: u64 = 3
+pub const LOOKUP_EXAMPLES: u64 = 2
+pub const CHANGED_FILES: u64 = 15
+pub const RECALL_NOTES: u64 = 3
+pub const RECALL_CHARACTERS: u64 = 2400
+
+@derive(Eq, Show, Copy)
+pub enum MentionKind { Path, Name }
+
+/// A file or name a message talks about.
+@derive(Eq, Show)
+pub struct Mention {
+    pub kind: MentionKind
+    pub text: str
+}
+
+/// File paths, names in backticks, and camelCase and snake_case names, at most 6. Pasted
+/// text is not the user's own words, so it is skipped.
+pub fn mentions(message: str) -> Vec<Mention> {
+    let found: Vec<Mention> = []
+    let pasted = false
+    for line in message.lines() {
+        if line.trim().starts_with("<pasted_content") {
+            pasted = true
+            continue
+        }
+        if line.trim().starts_with("</pasted_content") {
+            pasted = false
+            continue
+        }
+        if pasted { continue }
+        if found.len() == LOOKUP_ITEMS { break }
+        let ticked = false
+        for part in line.split("`") {
+            if ticked {
+                add(mut found, part.trim().replace("()", ""), true)
+            } else {
+                for word in part.replace("(", " ").replace(")", " ").replace(",", " ").replace("\"", " ").replace("'", " ").split(" ") {
+                    add(mut found, trim_dots(word), false)
+                }
+            }
+            ticked = !ticked
+        }
+    }
+    found
+}
+
+fn trim_dots(word: str) -> str {
+    let w = word.trim()
+    let end = w.len()
+    while end > 0 {
+        let b = w.byte(end - 1)
+        if b == '.' || b == ':' || b == ';' || b == '?' || b == '!' { end -= 1 } else { break }
+    }
+    w[0..end].clone()
+}
+
+fn add(mut found: Vec<Mention>, word: str, quoted: bool) {
+    if found.len() == LOOKUP_ITEMS || word.len() < 3 || word.contains("://") || word.contains(" ") { return }
+    let kind: MentionKind = if looks_like_path(word) {
+        .Path
+    } else if is_identifier(word) && (quoted || is_compound(word)) {
+        .Name
+    } else {
+        return
+    }
+    for m in found {
+        if m.text == word { return }
+    }
+    found.push(Mention { kind, text: word.clone() })
+}
+
+pub fn looks_like_path(word: str) -> bool {
+    for ending in [".ts", ".tsx", ".js", ".jsx", ".rs", ".go", ".py", ".java", ".kt", ".cs", ".c", ".h", ".cpp", ".rb", ".php", ".swift", ".blood", ".md", ".json", ".toml", ".yaml", ".yml", ".css", ".html", ".sql", ".sh", ".ps1", ".vue", ".svelte"] {
+        if word.ends_with(ending) && word.len() > ending.len() { return true }
+    }
+    false
+}
+
+pub fn is_identifier(word: str) -> bool {
+    if word.is_empty() { return false }
+    for i in 0..word.len() {
+        let b = word.byte(i)
+        let letter = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b == '$'
+        if !(letter || (i > 0 && b >= '0' && b <= '9')) { return false }
+    }
+    true
+}
+
+/// camelCase or snake_case, which ordinary words are not.
+fn is_compound(word: str) -> bool {
+    for i in 1..word.len() {
+        let b = word.byte(i)
+        let before = word.byte(i - 1)
+        if b == '_' && i + 1 < word.len() { return true }
+        if b >= 'A' && b <= 'Z' && before >= 'a' && before <= 'z' { return true }
+    }
+    false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CallSite {
+    pub file: str
+    pub line: u64
+    /// A language server confirmed it; otherwise it was matched by name.
+    pub confirmed: bool
+}
+
+@derive(std.Json, Eq, Show)
+pub struct FileFact {
+    pub path: str
+    pub importers: Vec<str>
+    pub changes_with: Vec<str>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct NameFact {
+    pub name: str
+    pub kind: str
+    pub file: str
+    pub line: u64
+    pub other_definitions: u64
+    pub calls: u64
+    pub examples: Vec<CallSite>
+}
+
+fn first_of(list: Vec<str>) -> str {
+    let shown: Vec<str> = []
+    for item in list {
+        if shown.len() == LOOKUP_NEIGHBORS { break }
+        shown.push(item.clone())
+    }
+    std.text.join(shown, ", ")
+}
+
+/// Computed facts about what the message mentions, at most 6 items.
+pub fn prompt_lookup(files: Vec<FileFact>, names: Vec<NameFact>) -> Option<str> {
+    if files.is_empty() && names.is_empty() { return .None }
+    let out = "[vein] Already looked up from the code for this message, so there is no need to search for these:"
+    let items: u64 = 0
+    for f in files {
+        if items == LOOKUP_ITEMS { break }
+        out.push("\n- ${f.path}")
+        if !f.importers.is_empty() { out.push("; imported by ${first_of(f.importers)}") }
+        if !f.changes_with.is_empty() { out.push("; usually changes with ${first_of(f.changes_with)}") }
+        items += 1
+    }
+    for n in names {
+        if items == LOOKUP_ITEMS { break }
+        out.push("\n- ${n.name}: ${n.kind} at ${n.file}:${n.line}")
+        if n.other_definitions > 0 { out.push(", ${n.other_definitions} more definitions") }
+        out.push("; ${n.calls} calls")
+        let examples: Vec<str> = []
+        for c in n.examples {
+            if examples.len() == LOOKUP_EXAMPLES { break }
+            let mark = if c.confirmed { "" } else { " (by name)" }
+            examples.push("${c.file}:${c.line}$mark")
+        }
+        if !examples.is_empty() { out.push(", for example ${std.text.join(examples, ", ")}") }
+        items += 1
+    }
+    .Some(out)
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Changed {
+    pub path: str
+    /// The change did not come from this session's own edits.
+    pub by_other: bool
+}
+
+pub const GIT_BUSY: str = "[vein] Many files changed by Git since your last message. Edits among them will be listed with a later message."
+
+/// Files changed since the session's last message.
+pub fn changed_files(changed: Vec<Changed>) -> Option<str> {
+    if changed.is_empty() { return .None }
+    let out = "[vein] Changed since your last message:"
+    let shown: u64 = 0
+    for c in changed {
+        if shown == CHANGED_FILES {
+            out.push("\n- and ${changed.len() - shown} more")
+            break
+        }
+        out.push("\n- ${c.path}")
+        if c.by_other { out.push(" (perhaps not by this session)") }
+        shown += 1
+    }
+    .Some(out)
+}
+
+/// At most 3 recalled notes in 2,400 characters.
+pub fn recalled(notes: Vec<str>) -> Option<str> {
+    if notes.is_empty() { return .None }
+    let out = "[vein] Notes from earlier work on this project:"
+    let used: u64 = 0
+    let shown: u64 = 0
+    for note in notes {
+        if shown == RECALL_NOTES || used >= RECALL_CHARACTERS { break }
+        let line = ""
+        for c in note.chars() {
+            if used == RECALL_CHARACTERS { break }
+            std.text.push_char(mut line, c)
+            used += 1
+        }
+        out.push("\n- $line")
+        shown += 1
+    }
+    .Some(out)
+}

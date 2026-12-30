@@ -1,0 +1,13 @@
+Package {
+    name: "vein.script"
+    version: "0.1.0"
+    deps: [Dep { name: "vein.protocol" }]
+    ffi: Ffi {
+        symbols: ["vein_js_*"]
+        common: Link {
+            c_sources: ["c/shim.c", "vendor/quickjs/quickjs.c", "vendor/quickjs/libregexp.c", "vendor/quickjs/libunicode.c", "vendor/quickjs/dtoa.c"]
+            include_dirs: ["vendor/quickjs"]
+            c_flags: ["-O2", "-DNDEBUG", "-DQUICKJS_NG_BUILD", "-D_GNU_SOURCE", "-D_CRT_SECURE_NO_WARNINGS", "-DWIN32_LEAN_AND_MEAN", "-D_WIN32_WINNT=0x0601", "-w"]
+        }
+    }
+}

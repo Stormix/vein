@@ -1,0 +1,14 @@
+namespace vein.history.git
+
+test "the log is split into subjects and files without rename detection" {
+    let log = std.text.from_utf8_slice([1, 'f', 'i', 'x', 0, 10, 'a', 0, 'b', 'c', 0, 1, 'e', 'm', 'p', 't', 'y', 0, 1, 'x', 0, 10, 'd', 0]) ?? ""
+    let commits = parse_log(log)
+    assert commits.len() == 3
+    assert commits[0].subject == "fix" && commits[0].files == ["a", "bc"]
+    assert commits[1].subject == "empty" && commits[1].files.is_empty()
+    assert commits[2].files == ["d"]
+    assert log_args().contains("--no-renames") && !log_args().contains("-M")
+    assert log_args().contains(":(exclude).repos")
+    let nested = std.text.from_utf8_slice([1, 's', 0, 10, 'w', '/', 'v', 'e', 'n', 'd', 'o', 'r', '/', 'x', 0, 'a', 0]) ?? ""
+    assert parse_log(nested)[0].files == ["a"]
+}

@@ -1,0 +1,66 @@
+namespace vein.grammars
+
+/// The C parser. `main` and tests provide it: `provide { vein.grammars.TreeSitter } { .. }`.
+pub shareable extern service TreeSitter {
+    fn names(lang: u32, query: [u8], mut out: [u8]) -> i64 = "vein_ts_names";
+    fn captures(lang: u32, src: [u8], query: [u8], budget_ms: u64, mut out: [u32]) -> i64 = "vein_ts_captures";
+}
+
+const CAPTURE_FIELDS: u64 = 6
+
+/// One node a query matched. Rows count from 0.
+@derive(Copy)
+struct Capture {
+    match_number: u32
+    name: u64
+    start: u64
+    end: u64
+    first_row: u64
+    last_row: u64
+}
+
+struct Captured {
+    names: Vec<str>
+    captures: Vec<Capture>
+}
+
+/// The most time one file may take to parse and query.
+pub const PARSE_BUDGET_MS: u64 = 2000
+
+/// Runs `query` over `source`. The error says why there is no answer.
+fn run_query(lang: u32, source: str, query: str) -> Result<Captured, str> needs { TreeSitter } {
+    let name_bytes: Vec<u8> = []
+    for _ in 0..2048 { name_bytes.push(0) }
+    let n = TreeSitter.names(lang, query, mut name_bytes.items.slice_mut(0, name_bytes.len()))
+    if n < 0 || n.to_u64() > name_bytes.len() { return .Err("the parser failed") }
+    let names_text = std.text.from_utf8_slice(name_bytes.view_range(0, n.to_u64())) catch { std.Malformed { .. } => return .Err("the parser failed") }
+    let names: Vec<str> = []
+    for name in names_text.lines() { names.push(name.clone()) }
+
+    let values: Vec<u32> = []
+    let room = source.len() / 2 + 1024
+    for _ in 0..room { values.push(0) }
+    let need = TreeSitter.captures(lang, source, query, PARSE_BUDGET_MS, mut values.items.slice_mut(0, values.len()))
+    if need == -2 { return .Err("too slow to parse") }
+    if need < 0 { return .Err("the parser failed") }
+    if need.to_u64() > values.len() {
+        while values.len() < need.to_u64() { values.push(0) }
+        let again = TreeSitter.captures(lang, source, query, PARSE_BUDGET_MS, mut values.items.slice_mut(0, values.len()))
+        if again != need { return .Err("the parser failed") }
+    }
+
+    let captures: Vec<Capture> = Vec.with_capacity(need.to_u64() / CAPTURE_FIELDS)
+    loop (i: u64 = 0) {
+        if i >= need.to_u64() { break }
+        captures.push(Capture {
+            match_number: values[i],
+            name: values[i + 1].to_u64(),
+            start: values[i + 2].to_u64(),
+            end: values[i + 3].to_u64(),
+            first_row: values[i + 4].to_u64(),
+            last_row: values[i + 5].to_u64(),
+        })
+        continue(i + CAPTURE_FIELDS)
+    }
+    .Ok(Captured { names, captures })
+}

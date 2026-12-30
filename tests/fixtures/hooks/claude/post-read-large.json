@@ -1,0 +1,32 @@
+{
+  "session_id": "session-001",
+  "transcript_path": "C:\\fixture\\home\\projects\\C--fixture-repo\\session-001.jsonl",
+  "cwd": "C:\\fixture\\repo",
+  "prompt_id": "prompt-003",
+  "permission_mode": "default",
+  "effort": {
+    "level": "medium"
+  },
+  "model": "claude-haiku-5-5",
+  "context_window": {
+    "context_window_size": 1000000
+  },
+  "hook_event_name": "PostToolUse",
+  "tool_name": "Read",
+  "tool_input": {
+    "file_path": "C:\\fixture\\repo\\big.txt"
+  },
+  "tool_response": {
+    "type": "text",
+    "file": {
+      "filePath": "C:\\fixture\\repo\\big.txt",
+      "content": "line 1 filler text for the big file\nline 2 filler text for the big file\nline 3 filler text for the big file\nline 4 filler text for the big file\nline 5 filler text for the big file\nline 6 filler text for the big file\nline 7 filler text for the big file\nline 8 filler text for the big file\nline 9 filler text for the big file\nline 10 filler text for the big file\nline 11 filler text for the big file\nli…[trimmed from 64295 chars]",
+      "numLines": 1677,
+      "startLine": 1,
+      "totalLines": 3000,
+      "truncatedByTokenCap": true
+    }
+  },
+  "tool_use_id": "toolu-003",
+  "duration_ms": 199
+}

@@ -1,0 +1,27 @@
+namespace vein.protocol
+
+/// Where Vein keeps everything it writes: `VEIN_HOME` when set, else `%LOCALAPPDATA%\vein`.
+pub fn data_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("VEIN_HOME") is .Some(home) { return home }
+    if std.sys.Env.var_non_empty("LOCALAPPDATA") is .Some(base) { return std.path.join(base, "vein") }
+    if std.sys.Env.var_non_empty("HOME") is .Some(home) { return std.path.join(home, ".local/share/vein") }
+    std.path.join(std.sys.temp_dir(), "vein")
+}
+
+pub fn service_file(dir: str) -> str { std.path.join(dir, "service.json") }
+
+/// `VEIN=0` turns everything off.
+pub fn enabled() -> bool needs { std.sys.Env } {
+    (std.sys.Env.var("VEIN") ?? "") != "0"
+}
+
+/// The folder part of a path written with `/` or `\`. `std.path.parent` only splits on `/`.
+pub fn folder_of(path: str) -> str {
+    let cut = loop (i: u64 = path.len()) {
+        if i == 0 { break 0 }
+        let b = path.byte(i - 1)
+        if b == '/' || b == '\\' { break i - 1 }
+        continue(i - 1)
+    }
+    path[0..cut].clone()
+}

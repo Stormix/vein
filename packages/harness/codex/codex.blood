@@ -1,0 +1,152 @@
+namespace vein.harness.codex
+
+pub fn tool_kind(name: str) -> vein.protocol.ToolKind {
+    if name == "Bash" { .Shell }
+    else if name == "apply_patch" { .Patch }
+    else if name.starts_with("mcp__") { .Mcp }
+    else { .Other }
+}
+
+/// Takes the message a command hook reads on stdin, or the arguments of the `vein_hook`
+/// tool call, which carry the same field names.
+pub fn parse(json: str) -> vein.protocol.HookEvent fails { std.json.Bad, vein.harness.Unsupported } {
+    let c = vein.harness.common(json)?
+    let tool: Option<vein.protocol.ToolCall> = if c.tool_name is .Some(name) { .Some(tool_call(name, c)) } else { .None }
+    vein.harness.event(.Codex, c, move tool)?
+}
+
+fn tool_call(name: str, c: vein.harness.Common) -> vein.protocol.ToolCall {
+    let t = vein.protocol.ToolCall.new(tool_kind(name), name)
+    t.input = c.tool_input.clone()
+    t.output = c.tool_output.clone()
+    // A call made from a script hands its result to the script, where a hook cannot change it.
+    t.replaceable = c.tool_output.is_some() && !c.tool_use_id.starts_with("exec-")
+    if t.kind == .Shell { t.command = vein.harness.string_at(t.input, "command") }
+    if t.kind == .Patch {
+        if vein.harness.string_at(t.input, "command") is .Some(patch) { t.files = patch_files(c.cwd, patch) }
+    }
+    if c.tool_output is .Some(out) {
+        if t.kind == .Mcp {
+            let found: Option<vein.harness.Blocks> = try vein.harness.blocks(out)
+            if found is .Some(b) {
+                t.replaceable = t.replaceable && b.text_only
+                t.text = .Some(b.text.clone())
+            } else {
+                t.replaceable = false
+            }
+        } else {
+            t.text = .Some(out.clone())
+            t.failed = nonzero_exit(out)
+        }
+    }
+    t
+}
+
+/// Codex sends no exit code of its own. Patches and some shell results start by naming one;
+/// a result that does not is taken as a success.
+pub fn nonzero_exit(output: str) -> bool {
+    for mark in ["Exit code: ", "Process exited with code "] {
+        if !output.starts_with(mark) { continue }
+        return mark.len() < output.len() && output.byte(mark.len()) != '0'
+    }
+    false
+}
+
+pub const PATCH_FILES_MAX: u64 = 100
+
+pub fn patch_files(cwd: str, patch: str) -> Vec<str> {
+    let marks: Vec<str> = ["*** Add File: ", "*** Update File: ", "*** Delete File: ", "*** Move to: "]
+    let files: Vec<str> = []
+    for line in patch.lines() {
+        for mark in marks {
+            if line.starts_with(mark) && files.len() < PATCH_FILES_MAX {
+                files.push(vein.harness.resolve(cwd, line[mark.len()..line.len()].trim()))
+            }
+        }
+    }
+    files
+}
+
+fn event_name(kind: vein.protocol.EventKind) -> Option<str> {
+    match kind {
+        .SessionStart => .Some("SessionStart"),
+        .Prompt => .Some("UserPromptSubmit"),
+        .BeforeTool => .Some("PreToolUse"),
+        .AfterTool => .Some("PostToolUse"),
+        .SubagentStart => .Some("SubagentStart"),
+        .Stop | .SubagentStop | .Compact | .SessionEnd => .None,
+    }
+}
+
+/// Codex's reply. `continue: false` puts our text in place of a result; `decision: "block"`
+/// is never used, because it throws inside the scripts Codex runs.
+pub fn reply(event: vein.protocol.HookEvent, decision: vein.protocol.HookDecision) -> str {
+    let .Some(name) = event_name(event.kind) else { return "" }
+    let out = "{"
+    if decision.replace_output is .Some(text) {
+        let replaceable = if event.tool is .Some(t) { t.replaceable } else { false }
+        if event.kind == .AfterTool && replaceable {
+            vein.harness.push_raw(mut out, "continue", "false")
+            vein.harness.push_field(mut out, "reason", vein.harness.clip_bytes(text, vein.protocol.CODEX_TEXT_MAX_BYTES))
+        }
+    }
+    let body = "{"
+    vein.harness.push_field(mut body, "hookEventName", name)
+    let said = false
+    if decision.deny is .Some(reason) {
+        if event.kind == .BeforeTool {
+            vein.harness.push_field(mut body, "permissionDecision", "deny")
+            vein.harness.push_field(mut body, "permissionDecisionReason", vein.harness.clip_bytes(reason, vein.protocol.CODEX_TEXT_MAX_BYTES))
+            said = true
+        }
+    }
+    if decision.add_context is .Some(text) {
+        vein.harness.push_field(mut body, "additionalContext", vein.harness.clip_bytes(text, vein.protocol.CODEX_TEXT_MAX_BYTES))
+        said = true
+    }
+    if said {
+        body.push("}")
+        vein.harness.push_raw(mut out, "hookSpecificOutput", body)
+    }
+    if out == "{" { return "" }
+    out.push("}")
+    out
+}
+
+/// `hooks.json` for a Codex home, calling the `vein_hook` tool of the `vein` MCP server.
+/// Each event names only fields it always has: a missing one fails the whole call.
+pub fn hook_settings() -> str {
+    let out = "{\"hooks\":{"
+    let events: Vec<str> = ["SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "SubagentStart", "PreCompact"]
+    for name in events {
+        let input = "{"
+        for field in input_fields(name) {
+            let template = "$"
+            template.push("{")
+            template.push(field)
+            template.push("}")
+            vein.harness.push_field(mut input, field, template)
+        }
+        input.push("}")
+        let entry = "[{\"hooks\":[{\"type\":\"mcp_tool\",\"server\":\"vein\",\"tool\":\"vein_hook\",\"input\":"
+        entry.push(input)
+        entry.push(",\"timeout\":2}]}]")
+        vein.harness.push_raw(mut out, name, entry)
+    }
+    out.push("}}")
+    out
+}
+
+pub fn input_fields(event: str) -> Vec<str> {
+    let fields: Vec<str> = ["hook_event_name", "session_id", "cwd", "transcript_path"]
+    if event == "SessionStart" { fields.push("source") }
+    if event == "UserPromptSubmit" { fields.push("prompt") }
+    if event == "SubagentStart" { fields.push("agent_id") }
+    if event == "PreToolUse" || event == "PostToolUse" {
+        fields.push("tool_name")
+        fields.push("tool_use_id")
+        fields.push("tool_input")
+    }
+    if event == "PostToolUse" { fields.push("tool_response") }
+    fields
+}

@@ -1,0 +1,85 @@
+namespace vein.graph
+
+/// Shorter bodies are too alike by chance to call copies.
+pub const MIN_DUPLICATE_LINES: u64 = 5
+
+@derive(std.Json, Eq, Show)
+pub struct Duplicate {
+    /// Lines of code each copy has.
+    pub lines: u64
+    pub copies: Vec<Symbol>
+}
+
+/// Functions with the same body, the longest first.
+pub fn duplicates(g: Graph, limit: u64) -> Vec<Duplicate> {
+    let at: Map<u64, u64> = Map.new()
+    let groups: Vec<Vec<(u64, u64)>> = []
+    let sizes: Vec<u64> = []
+    for f in 0..g.files.len() {
+        for d in g.files[f].definitions {
+            if d.body_lines < MIN_DUPLICATE_LINES { continue }
+            let i = match at.lookup(d.fingerprint) {
+                .Some(i) => i,
+                .None => {
+                    at.insert(d.fingerprint, groups.len())
+                    groups.push([])
+                    sizes.push(d.body_lines)
+                    groups.len() - 1
+                }
+            }
+            groups[i].push((f, d.first_line))
+        }
+    }
+    let order: Vec<u64> = []
+    for i in 0..groups.len() {
+        if groups[i].len() > 1 { order.push(i) }
+    }
+    order.sort_by { a, b =>
+        let x = sizes[a] * groups[a].len()
+        let y = sizes[b] * groups[b].len()
+        if x != y { y.cmp(x) } else { a.cmp(b) }
+    }
+    order.truncate(limit)
+    let out: Vec<Duplicate> = []
+    for i in order {
+        let copies: Vec<Symbol> = []
+        for place in groups[i] {
+            for d in 0..g.files[place.0].definitions.len() {
+                if g.files[place.0].definitions[d].first_line == place.1 {
+                    copies.push(symbol(g, place.0, d))
+                    break
+                }
+            }
+        }
+        out.push(Duplicate { lines: sizes[i], copies })
+    }
+    out
+}
+
+/// Functions, types and constants whose name no file uses or imports. A guess: code reached by
+/// reflection, by a framework or from outside the project looks the same.
+pub fn dead(g: Graph, limit: u64) -> Vec<Symbol> {
+    let used: Set<str> = Set.new()
+    for f in 0..g.files.len() {
+        for u in g.files[f].uses { let _ = used.insert(u.name.clone()) }
+        for i in g.files[f].imports {
+            for n in i.names { let _ = used.insert(n.name.clone()) }
+        }
+    }
+    let out: Vec<Symbol> = []
+    for f in 0..g.files.len() {
+        if is_test_path(g.files[f].path) { continue }
+        for d in 0..g.files[f].definitions.len() {
+            if out.len() >= limit { return out }
+            let kind: str = g.files[f].definitions[d].kind.clone()
+            let name: str = g.files[f].definitions[d].name.clone()
+            // Methods are often called through an interface, and variables read in ways a name does not show.
+            let judged = kind == "function" || kind == "class" || kind == "struct" || kind == "enum" || kind == "trait"
+                || kind == "interface" || kind == "type" || kind == "constant"
+            // Tests, `init`, and a page's default export are called by a runtime or a framework.
+            if !judged || name == "main" || g.files[f].definitions[d].entry || g.files[f].default_name == name || used.contains(name) { continue }
+            out.push(symbol(g, f, d))
+        }
+    }
+    out
+}

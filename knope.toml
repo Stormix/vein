@@ -1,0 +1,37 @@
+[changes]
+ignore_conventional_commits = true
+
+[package]
+changelog = "CHANGELOG.md"
+# Knope has no built-in reader for Blood files, so each one is matched by a pattern.
+# Add a line here when you add a package.
+versioned_files = [
+    { path = "apps/cli/package.blood", regex = '(?m)^\s*version: "(?<version>[^"]+)"' },
+    { path = "apps/service/package.blood", regex = '(?m)^\s*version: "(?<version>[^"]+)"' },
+    { path = "packages/checks/package.blood", regex = '(?m)^\s*version: "(?<version>[^"]+)"' },
+    { path = "packages/context/package.blood", regex = '(?m)^\s*version: "(?<version>[^"]+)"' },
+    { path = "packages/decide/package.blood", regex = '(?m)^\s*version: "(?<version>[^"]+)"' },
+    { path = "packages/edit/package.blood", regex = '(?m)^\s*version: "(?<version>[^"]+)"' },
+    { path = "packages/grammars/package.blood", regex = '(?m)^\s*version: "(?<version>[^"]+)"' },
+    { path = "packages/graph/package.blood", regex = '(?m)^\s*version: "(?<version>[^"]+)"' },
+    { path = "packages/harness/package.blood", regex = '(?m)^\s*version: "(?<version>[^"]+)"' },
+    { path = "packages/history/package.blood", regex = '(?m)^\s*version: "(?<version>[^"]+)"' },
+    { path = "packages/hooks/package.blood", regex = '(?m)^\s*version: "(?<version>[^"]+)"' },
+    { path = "packages/lsp/package.blood", regex = '(?m)^\s*version: "(?<version>[^"]+)"' },
+    { path = "packages/memory/package.blood", regex = '(?m)^\s*version: "(?<version>[^"]+)"' },
+    { path = "packages/output/package.blood", regex = '(?m)^\s*version: "(?<version>[^"]+)"' },
+    { path = "packages/protocol/package.blood", regex = '(?m)^\s*version: "(?<version>[^"]+)"' },
+    { path = "packages/review/package.blood", regex = '(?m)^\s*version: "(?<version>[^"]+)"' },
+    { path = "packages/script/package.blood", regex = '(?m)^\s*version: "(?<version>[^"]+)"' },
+    { path = "packages/store/package.blood", regex = '(?m)^\s*version: "(?<version>[^"]+)"' },
+    { path = "packages/tools/package.blood", regex = '(?m)^\s*version: "(?<version>[^"]+)"' },
+    { path = "tools/veindev/package.blood", regex = '(?m)^\s*version: "(?<version>[^"]+)"' },
+    { path = "plugin/.claude-plugin/plugin.json", regex = '"version": "(?<version>[^"]+)"' },
+    { path = "plugin/.codex-plugin/plugin.json", regex = '"version": "(?<version>[^"]+)"' },
+    # What `vein version` prints.
+    { path = "packages/protocol/protocol.blood", regex = 'pub fn version\(\) -> str \{ "(?<version>[^"]+)" \}' },
+]
+
+[[workflows]]
+name = "prepare"
+steps = [{ type = "PrepareRelease" }]

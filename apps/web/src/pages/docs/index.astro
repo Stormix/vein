@@ -1,0 +1,12 @@
+---
+import { DocsHome } from '../../components/DocsHome';
+import Layout from '../../layouts/Layout.astro';
+import { allowFumadocs } from '../../lib/csp';
+import '../../styles/docs.css';
+
+allowFumadocs(Astro.csp);
+---
+
+<Layout title="Docs – Vein" description="How to set Vein up on Claude Code and Codex, what each tool does, and how it works." markdown="/llms.txt">
+  <DocsHome client:load />
+</Layout>

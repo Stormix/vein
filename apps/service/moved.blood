@@ -1,0 +1,211 @@
+namespace vein.service
+
+// Which changed files were only written by Git: a checkout, merge, pull, rebase, reset or stash. Git
+// itself says so, in the log it keeps of where HEAD has been. Git is asked in the background, as soon
+// as HEAD moves; a message only looks the answer up, and waits a short while when it is not there yet.
+
+/// The most one message waits for the answer, all in all.
+const GIT_BUDGET_MS: u64 = 120
+const GIT_LOOK_MS: i64 = 5
+const GIT_EVERY_MS: i64 = 100
+const GIT_ASK_NS: u64 = 3000000000
+/// Git writes its log before it is done with the files, so a move this fresh is not asked about yet.
+const GIT_SETTLE_MS: u64 = 200
+/// Commits looked at, newest first. Older ones are longer ago than any message that counts.
+const COMMITS_KEPT: u64 = 200
+
+/// What Git said about one project, as of `asked_ms`.
+struct GitAnswer {
+    /// When the HEAD log and the stash log last changed. Another time makes the answer stale.
+    head_at: u64
+    stash_at: u64
+    asked_ms: u64
+    /// Git could not say, so nothing is left out.
+    failed: bool
+    tracked: Set<str>
+    /// Files that differ from HEAD.
+    differing: Set<str>
+    /// The files of each commit made here with `git commit`, by its hash.
+    commits: Map<str, Set<str>>
+}
+
+/// One line of the HEAD log.
+struct HeadMove {
+    to: str
+    at_ms: u64
+    /// Made with `git commit`, which writes no file: what it holds was edited by someone.
+    committed: bool
+}
+
+fn head_moves(log: str, since_ms: u64) -> Vec<HeadMove> {
+    let out: Vec<HeadMove> = []
+    for line in log.lines() {
+        let tab: Option<u64> = try line.find("\t")
+        let .Some(end) = tab else { continue }
+        // old new Name <mail> seconds zone
+        let words = line[0..end].clone().split(" ")
+        if words.len() < 5 { continue }
+        let at: Option<u64> = try std.num.parse_u64(words[words.len() - 2])
+        // The log counts whole seconds.
+        let at_ms = (at ?? 0) * 1000 + 999
+        if at_ms < since_ms { continue }
+        let what = line[end + 1..line.len()]
+        let committed = what.starts_with("commit: ") || what.starts_with("commit (amend)") || what.starts_with("commit (initial)")
+        out.push(HeadMove { to: words[1].clone(), at_ms, committed })
+    }
+    out
+}
+
+fn stash_log_of(root: str) -> str needs { std.sys.Fs } { "${main_checkout(root)}/.git/logs/refs/stash" }
+
+/// What a Git command prints between its zero bytes, or `.None` when it fails.
+fn git_items(root: str, args: Vec<str>) -> Option<Vec<str>> needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    // Without this a diff may take the index lock, and a Git command of the user's would fail.
+    std.sys.arg(mut cmd, "--no-optional-locks")
+    std.sys.arg(mut cmd, "-C")
+    std.sys.arg(mut cmd, root)
+    for a in args { std.sys.arg(mut cmd, a) }
+    std.sys.timeout(mut cmd, GIT_ASK_NS)
+    cmd.stdout = .Capture
+    let output = try { std.sys.Process.run(cmd)? } catch {
+        std.sys.IoError { .. } => return .None
+        std.sys.Nonzero { .. } => return .None
+    }
+    if output.timed_out { return .None }
+    .Some(output.stdout.split("\0").filter { item => !item.is_empty() })
+}
+
+fn set_of(items: Vec<str>) -> Set<str> {
+    let out: Set<str> = Set.new()
+    for item in items { let _ = out.insert(item.clone()) }
+    out
+}
+
+/// The files of each of these commits.
+fn commit_files(root: str, hashes: Vec<str>) -> Option<Map<str, Set<str>>> needs { std.sys.Process } {
+    let out: Map<str, Set<str>> = Map.new()
+    if hashes.is_empty() { return .Some(out) }
+    let args: Vec<str> = ["show", "-z", "--format=commit:%H", "--name-only", "--no-renames", "--diff-merges=first-parent"]
+    for h in hashes { args.push(h.clone()) }
+    let .Some(items) = git_items(root, args) else { return .None }
+    let current = ""
+    for item in items {
+        // Git puts a line end between a commit's heading and its first file.
+        let text = item.trim().clone()
+        if text.starts_with("commit:") {
+            current = text[7..std.num.min(text.len(), 47)].clone()
+            out.insert(current.clone(), Set.new())
+            if text.len() <= 47 { continue }
+            text = text[47..text.len()].trim().clone()
+        }
+        let files = out.remove(current) ?? Set.new()
+        let _ = files.insert(text)
+        out.insert(current.clone(), files)
+    }
+    .Some(out)
+}
+
+fn ask_git(root: str, head_at: u64, stash_at: u64) -> GitAnswer needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let asked_ms = wall_ms()
+    let hashes: Vec<str> = []
+    let moves = head_moves(std.sys.Fs.read_text(head_log_of(root)) ?? "", 0)
+    for back in 0..moves.len() {
+        let m = moves.len() - 1 - back
+        if hashes.len() == COMMITS_KEPT { break }
+        if moves[m].committed && !hashes.contains(moves[m].to) { hashes.push(moves[m].to.clone()) }
+    }
+    let answer = GitAnswer { head_at, stash_at, asked_ms, failed: true, tracked: Set.new(), differing: Set.new(), commits: Map.new() }
+    scope {
+        let tracked = fork { git_items(root, ["ls-tree", "-r", "-z", "--name-only", "HEAD"]) }
+        let differing = fork { git_items(root, ["diff", "-z", "--name-only", "--no-renames", "HEAD"]) }
+        let commits = commit_files(root, hashes)
+        let t = std.tasks.Task.join_ok(move tracked)
+        let d = std.tasks.Task.join_ok(move differing)
+        if t is .Some(files) && d is .Some(changed) && commits is .Some(made) {
+            answer.failed = false
+            answer.tracked = set_of(files)
+            answer.differing = set_of(changed)
+            answer.commits = made.clone()
+        }
+    }
+    answer
+}
+
+/// Asks Git about every open project whose HEAD or stash moved, until the service stops.
+fn follow_git(server: Server, brain: Brain) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    loop {
+        if server.stop.load(.SeqCst) { break }
+        let roots: Vec<str> = server.index.with { mut s =>
+            let out: Vec<str> = []
+            for v in s.views { out.push(v.root.clone()) }
+            out
+        }
+        for root in roots {
+            if server.stop.load(.SeqCst) { break }
+            let head_at = modified_ms(head_log_of(root))
+            let stash_at = modified_ms(stash_log_of(root))
+            let known = brain.moved.with { mut all => is_current(all, root, head_at, stash_at) }
+            if known || std.num.max(head_at, stash_at) + GIT_SETTLE_MS > wall_ms() { continue }
+            let holder: Option<GitAnswer> = .Some(ask_git(root, head_at, stash_at))
+            brain.moved.with { mut all =>
+                if std.mem.replace(mut holder, .None) is .Some(a) { all.insert(root.clone(), a) }
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(GIT_EVERY_MS))
+    }
+}
+
+fn is_current(all: Map<str, GitAnswer>, root: str, head_at: u64, stash_at: u64) -> bool {
+    match all.get_view(root) {
+        .Some(a) => a.head_at == head_at && a.stash_at == stash_at,
+        .None => false,
+    }
+}
+
+/// The paths of `changed` without the files that hold just what Git put there. A file stays when it
+/// differs from HEAD, is not in Git, was changed by a commit made here, or was written after Git was
+/// asked. `.None` when Git's answer is not there within the budget.
+fn edited_only(brain: Brain, root: str, changed: Vec<ChangedFile>, since_ms: u64) -> Option<Vec<str>> needs { std.sys.Fs, std.sys.Clock } {
+    let all: Vec<str> = []
+    // A change can be seen long after it was made, so what counts is when the files were written.
+    let from = since_ms
+    for c in changed {
+        all.push(c.path.clone())
+        from = std.num.min(from, c.written_ms)
+    }
+    if changed.is_empty() { return .Some(all) }
+    let deadline = std.sys.Clock.now() + GIT_BUDGET_MS * 1000000
+    let head_log = head_log_of(root)
+    let head_at = modified_ms(head_log)
+    let stash_at = modified_ms(stash_log_of(root))
+    let moves: Vec<HeadMove> = if head_at + 999 < from { [] } else { head_moves(std.sys.Fs.read_text(head_log) ?? "", from) }
+    if stash_at < from && (moves.filter { m => !m.committed }).is_empty() { return .Some(all) }
+    loop {
+        let found: Option<Vec<str>> = brain.moved.with { mut answers =>
+            let kept: Vec<str> = []
+            let current = is_current(answers, root, head_at, stash_at)
+            if current && answers.get_view(root) is .Some(a) {
+                for c in changed {
+                    if stays(a, c, moves, since_ms) { kept.push(c.path.clone()) }
+                }
+            }
+            if current { .Some(kept) } else { .None }
+        }
+        if found.is_some() { return found }
+        if std.sys.Clock.now() >= deadline { return .None }
+        std.sys.Clock.sleep(std.time.millis(GIT_LOOK_MS))
+    }
+}
+
+fn stays(a: view GitAnswer, c: ChangedFile, moves: Vec<HeadMove>, since_ms: u64) -> bool {
+    if a.failed || c.written_ms > a.asked_ms || !a.tracked.contains(c.path) || a.differing.contains(c.path) { return true }
+    let from = std.num.min(since_ms, c.written_ms)
+    for m in moves {
+        if !m.committed || m.at_ms < from { continue }
+        if a.commits.get_view(m.to) is .Some(files) {
+            if files.contains(c.path) { return true }
+        }
+    }
+    false
+}

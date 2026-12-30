@@ -1,0 +1,20 @@
+namespace veindev
+
+test "a client example gives its config, prompt and expected lines" {
+    let document = "# x\n## Config\nwords\n```toml\na = 1\n```\n## Prompt\n\n```text\nask\n```\n## Expected\nsay:\n```text\none\ntwo\n```\n"
+    assert block(document, "Config") == "a = 1"
+    assert block(document, "Prompt") == "ask"
+    assert block(document, "Expected") == "one\ntwo"
+    assert block(document, "Provider config") == ""
+}
+
+test "every client example has a config, a prompt and expected lines" {
+    provide { std.sys.Host } {
+        for client in ["claude-code", "codex", "opencode"] {
+            let found: Option<str> = try std.sys.Fs.read_text("examples/$client.md")
+            let document = found ?? ""
+            assert block(document, "Config").contains("{{VEIN}}")
+            assert !block(document, "Prompt").is_empty() && block(document, "Expected").lines().len() == 2
+        }
+    }
+}

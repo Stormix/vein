@@ -1,0 +1,79 @@
+namespace vein.history.sessions
+
+@derive(Eq, Show, Copy)
+pub enum StepKind { Prompt, Read, Edit, Search }
+
+/// One thing that happened in a session. `value` is a full path for `Read` and `Edit`,
+/// the pattern for `Search` and the user's text for `Prompt`.
+@derive(Eq, Show)
+pub struct Step {
+    pub kind: StepKind
+    pub value: str
+}
+
+@derive(Eq, Show)
+pub struct Session {
+    pub agent: vein.protocol.Agent
+    pub id: str
+    pub cwd: str
+    pub steps: Vec<Step>
+}
+
+/// Replaces `data:` image URLs, which would otherwise be read as words.
+pub fn strip_images(text: str) -> str {
+    let out = ""
+    loop (from: u64 = 0) {
+        let at: Option<u64> = try text.find_from("data:image/", from)
+        let .Some(start) = at else {
+            out.push(text[from..text.len()])
+            break
+        }
+        out.push(text[from..start])
+        out.push("[image]")
+        let end = loop (i: u64 = start) {
+            if i >= text.len() { break i }
+            let c = text.byte(i)
+            if c == ' ' || c == '"' || c == '\n' || c == ')' { break i }
+            continue(i + 1)
+        }
+        continue(end)
+    }
+    out
+}
+
+/// A path with `/` separators, made absolute against `cwd` when it is relative.
+pub fn full_path(cwd: str, path: str) -> str {
+    let p = path.replace("\\", "/")
+    let absolute = p.starts_with("/") || (p.len() > 1 && p.byte(1) == ':')
+    let joined = if absolute {
+        p
+    } else {
+        let base = cwd.replace("\\", "/")
+        if !base.ends_with("/") { base.push("/") }
+        base.push(p)
+        base
+    }
+    let parts: Vec<str> = []
+    for part in joined.split("/") {
+        if part == "." || (part.is_empty() && parts.len() > 0) { continue }
+        if part == ".." && parts.len() > 1 {
+            parts = parts.slice(0, parts.len() - 1)
+            continue
+        }
+        parts.push(part.clone())
+    }
+    std.text.join(parts, "/")
+}
+
+/// `path` relative to `root`, or `.None` when it is outside. Drive-letter paths ignore case.
+pub fn relative_to(root: str, path: str) -> Option<str> {
+    let base = full_path("", root)
+    while base.ends_with("/") { base = base[0..base.len() - 1].clone() }
+    let full = full_path(base, path)
+    if full.len() <= base.len() + 1 || full.byte(base.len()) != '/' { return .None }
+    let head = full[0..full.floor_char_boundary(base.len())].clone()
+    let windows = base.len() > 1 && base.byte(1) == ':'
+    let same = if windows { std.text.eq_ignore_ascii_case(head, base) } else { head == base }
+    if !same { return .None }
+    .Some(full[base.len() + 1..full.len()].clone())
+}

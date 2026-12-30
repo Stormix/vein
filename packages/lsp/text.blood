@@ -1,0 +1,258 @@
+namespace vein.lsp
+
+/// The byte offset where each line starts.
+fn line_starts(content: str) -> Vec<u64> {
+    let starts: Vec<u64> = [0]
+    for i in 0..content.len() {
+        if content.byte(i) == '\n' { starts.push(i + 1) }
+    }
+    starts
+}
+
+/// TypeScript and Python servers also end a line at a lone CR, and TypeScript at U+2028 and U+2029,
+/// which everything else counts as ordinary characters. Positions in such a file cannot be trusted.
+pub fn odd_line_breaks(path: str, content: str) -> bool {
+    let language = language_of(path) ?? ""
+    if language != "typescript" && language != "python" { return false }
+    for i in 0..content.len() {
+        if content.byte(i) == '\r' && (i + 1 >= content.len() || content.byte(i + 1) != '\n') { return true }
+    }
+    content.contains("\u{2028}") || content.contains("\u{2029}")
+}
+
+fn odd_breaks_refusal(path: str) -> Unavailable {
+    .Failed("$path has a line break only some tools count (a lone CR, U+2028 or U+2029), so positions in it cannot be trusted")
+}
+
+/// Line `line` (from 0) without its line ending, or `""` past the end.
+pub fn line_at(content: str, line: u64) -> str {
+    let starts = line_starts(content)
+    if line >= starts.len() { return "" }
+    let from = starts[line]
+    let to = if line + 1 < starts.len() { starts[line + 1] - 1 } else { content.len() }
+    let end = if to > from && content.byte(to - 1) == '\r' { to - 1 } else { to }
+    content[from..end].clone()
+}
+
+/// How many bytes and UTF-16 units the character starting with `lead` takes.
+fn char_widths(lead: u8) -> (u64, u64) {
+    if lead < 0x80 { (1, 1) }
+    else if lead < 0xE0 { (2, 1) }
+    else if lead < 0xF0 { (3, 1) }
+    else { (4, 2) }
+}
+
+/// The UTF-16 position of byte `column` in `line`.
+pub fn utf16_column(line: str, column: u64) -> u64 {
+    loop (at: u64 = 0, units: u64 = 0) {
+        if at >= column || at >= line.len() { break units }
+        let (bytes, wide) = char_widths(line.byte(at))
+        continue(at + bytes, units + wide)
+    }
+}
+
+/// The byte position of UTF-16 position `units` in `line`, clamped to the line's end.
+pub fn byte_column(line: str, units: u64) -> u64 {
+    loop (at: u64 = 0, seen: u64 = 0) {
+        if seen >= units || at >= line.len() { break at }
+        let (bytes, wide) = char_widths(line.byte(at))
+        continue(at + bytes, seen + wide)
+    }
+}
+
+/// The byte offset of a position, or `.None` when the file has no such place.
+fn offset_of(content: str, starts: Vec<u64>, line: u64, units: u64) -> Option<u64> {
+    if line >= starts.len() { return if line == starts.len() && units == 0 { .Some(content.len()) } else { .None } }
+    let from = starts[line]
+    let to = if line + 1 < starts.len() { starts[line + 1] - 1 } else { content.len() }
+    let end = if to > from && content.byte(to - 1) == '\r' { to - 1 } else { to }
+    let text = content[from..end].clone()
+    if units > utf16_column(text, text.len()) { return .None }
+    .Some(from + byte_column(text, units))
+}
+
+@derive(Copy)
+struct Span {
+    from: u64
+    to: u64
+    order: u64
+}
+
+/// Where each edit falls in `content`, in order. Fails on a position the file does not have, an end
+/// before its start and two edits that overlap.
+fn spans_of(content: str, edits: Vec<TextEdit>) -> Vec<Span> fails { Unavailable } {
+    let starts = line_starts(content)
+    let spans: Vec<Span> = []
+    for i in 0..edits.len() {
+        let from = offset_of(content, starts, edits[i].start_line, edits[i].start_char)
+        let to = offset_of(content, starts, edits[i].end_line, edits[i].end_char)
+        let .Some(from) = from else { fail Unavailable.Failed { what: "the server's edit points past the file" } }
+        let .Some(to) = to else { fail Unavailable.Failed { what: "the server's edit points past the file" } }
+        if to < from { fail Unavailable.Failed { what: "the server's edit ends before it starts" } }
+        spans.push(Span { from, to, order: i })
+    }
+    spans.sort_by { a, b =>
+        if a.from != b.from { std.Ord.cmp(a.from, b.from) }
+        else if a.to != b.to { std.Ord.cmp(a.to, b.to) }
+        else { std.Ord.cmp(a.order, b.order) }
+    }
+    for i in 1..spans.len() {
+        if spans[i].from < spans[i - 1].to { fail Unavailable.Failed { what: "the server's edits overlap" } }
+    }
+    spans
+}
+
+/// `content` with all `edits` applied. Positions refer to the original content, and several inserts
+/// at one position keep their order.
+pub fn apply_edits(content: str, edits: Vec<TextEdit>) -> str fails { Unavailable } {
+    let out = std.bytes.Bytes.new()
+    let done: u64 = 0
+    for s in spans_of(content, edits)? {
+        out.push_str(content[done..s.from])
+        out.push_str(edits[s.order].text)
+        done = s.to
+    }
+    out.push_str(content[done..content.len()])
+    out.to_str() catch { std.Malformed { .. } => fail Unavailable.Failed { what: "the edit would break a character" } }
+}
+
+fn is_name_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '$' || b >= 0x80
+}
+
+/// The identifier at byte `at`, widened to `to`.
+fn word_around(content: str, at: u64, to: u64) -> str {
+    let start = at
+    while start > 0 && is_name_byte(content.byte(start - 1)) { start -= 1 }
+    let end = to
+    while end < content.len() && is_name_byte(content.byte(end)) { end += 1 }
+    content[start..end].clone()
+}
+
+/// Refuses a rename whose edits do not touch `old`, which means the server counted the file
+/// differently than it is.
+fn expect_name(path: str, content: str, edits: Vec<TextEdit>, old: str) fails { Unavailable } {
+    for s in spans_of(content, edits)? {
+        let found = word_around(content, s.from, s.to)
+        if found != old && !content[s.from..s.to].contains(old) {
+            fail Unavailable.Failed { what: "the server wanted to change `$found` in $path, not `$old`, so nothing was changed" }
+        }
+    }
+}
+
+fn read_or_none(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+struct Pending {
+    file: str
+    /// The text on disk before the edit, `.None` when absent or not text.
+    before: Option<str>
+    now: Option<str>
+    was_there: bool
+    there: bool
+    moved_from: Option<str>
+}
+
+fn pending_index(files: Vec<Pending>, path: str) -> Option<u64> {
+    let key = path_key(path)
+    for i in 0..files.len() {
+        if path_key(files[i].file) == key { return .Some(i) }
+    }
+    .None
+}
+
+fn pending(mut files: Vec<Pending>, root: str, path: str) -> u64 needs { std.sys.Fs } fails { Unavailable } {
+    if pending_index(files, path) is .Some(i) { return i }
+    let full = confine(root, path) catch { Outside { why } => fail Unavailable.Failed { what: "the edit was refused: $why" } }
+    let found: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(full)
+    let there = match found {
+        .Ok(stat) => {
+            if !(stat.kind is .File) { fail Unavailable.Failed { what: "$path is not a file" } }
+            true
+        }
+        .Err(_) => false,
+    }
+    let before = read_or_none(full)
+    let now = before.clone()
+    files.push(Pending { file: full, before, now, was_there: there, there, moved_from: .None })
+    files.len() - 1
+}
+
+fn move_pending(mut files: Vec<Pending>, root: str, from: str, to: str) needs { std.sys.Fs } fails { Unavailable } {
+    let i = pending(mut files, root, from)?
+    if !files[i].there { fail Unavailable.Failed { what: "$from does not exist, so it cannot be moved" } }
+    let j = pending(mut files, root, to)?
+    if i != j && files[j].there { fail Unavailable.Failed { what: "$to already exists" } }
+    let origin: Option<str> = if files[i].moved_from.is_some() { files[i].moved_from.clone() }
+        else if files[i].was_there { .Some(files[i].file.clone()) }
+        else { .None }
+    let now = files[i].now.clone()
+    let before: Option<str> = if origin.is_some() { files[i].before.clone() } else { .None }
+    files[i].there = false
+    files[i].now = .None
+    files[i].moved_from = .None
+    // A move that only changes the case of the name lands on the same entry.
+    if i != j { files[j].before = before }
+    files[j].file = confine(root, to) catch { Outside { why } => fail Unavailable.Failed { what: why.clone() } }
+    files[j].there = true
+    files[j].now = now
+    files[j].moved_from = origin
+}
+
+/// What the workspace edit `steps` would do to the files on disk, without writing anything. Fails
+/// when any step cannot be carried out exactly, so nothing is ever applied in part.
+pub fn preview(root: str, steps: Vec<Step>) -> Vec<Rewrite> needs { std.sys.Fs } fails { Unavailable } {
+    let files: Vec<Pending> = []
+    for step in steps {
+        match step {
+            .Edit { file, edits } => {
+                let i = pending(mut files, root, file)?
+                let .Some(content) = files[i].now.clone() else { fail Unavailable.Failed { what: "$file is missing or not UTF-8 text" } }
+                if odd_line_breaks(file, content) { fail odd_breaks_refusal(file) }
+                files[i].now = .Some(apply_edits(content, edits)?)
+            }
+            .Create(file) => {
+                let i = pending(mut files, root, file)?
+                if !files[i].there {
+                    files[i].there = true
+                    files[i].now = .Some("")
+                }
+            }
+            .Rename { from, to } => move_pending(mut files, root, from, to)?,
+            .Delete(file) => {
+                let i = pending(mut files, root, file)?
+                if !files[i].there || files[i].now.is_none() || files[i].moved_from.is_some() {
+                    fail Unavailable.Failed { what: "$file cannot be deleted in a way that can be undone" }
+                }
+                files[i].there = false
+                files[i].now = .None
+            }
+        }
+    }
+    let out: Vec<Rewrite> = []
+    for f in files {
+        if f.moved_from.is_some() {
+            out.push(Rewrite { file: f.file.clone(), before: f.before.clone(), after: f.now.clone(), moved_from: f.moved_from.clone() })
+            continue
+        }
+        // An entry something moved away from is covered by where it went.
+        if !f.there && f.was_there && moved_elsewhere(files, f.file) { continue }
+        if f.there != f.was_there || f.before != f.now {
+            out.push(Rewrite { file: f.file.clone(), before: f.before.clone(), after: f.now.clone() })
+        }
+    }
+    out
+}
+
+fn moved_elsewhere(files: Vec<Pending>, path: str) -> bool {
+    for f in files {
+        if f.moved_from is .Some(from) {
+            if path_key(from) == path_key(path) { return true }
+        }
+    }
+    false
+}

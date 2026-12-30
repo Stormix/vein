@@ -1,0 +1,388 @@
+namespace vein.cli
+
+// `vein mcp`: an MCP server on stdin and stdout, one JSON-RPC message per line. It holds no tools of
+// its own apart from the hook one; the service lists and runs them.
+
+const LATEST_PROTOCOL: str = "2025-11-25"
+const BUSY_WAIT_MS: i64 = 250
+const CANCEL_WAIT_NS: u64 = 1500000000
+const BUSY_GIVE_UP_NS: u64 = 60000000000
+const LIST_WAIT_NS: u64 = 2000000000
+
+pub const HOOK_TOOL: str = "vein_hook"
+const HOOK_TOOL_JSON: str = "{\"name\":\"vein_hook\",\"description\":\"Used by Vein's own hooks. Never call this yourself.\",\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":true}}"
+/// Listed only when the service has never been reached, so the agent can still learn what is wrong.
+const STATUS_TOOL_JSON: str = "{\"name\":\"status\",\"description\":\"Say whether Vein is running and which project it sees.\",\"inputSchema\":{\"type\":\"object\"}}"
+
+const OFF: str = "Vein is switched off (VEIN=0)."
+
+const DOWN: str = "Vein's service is not running, so this tool cannot answer. Start it with `vein service start`, then call the tool again."
+
+pub fn mcp() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let session = Session.new("mcp-${std.sys.Clock.now()}", vein.protocol.data_dir(), std.sys.cwd() ?? ".")
+    // Tool calls run on their own worker, so that hooks, pings and cancels are answered during one.
+    let calls: std.sync.Channel<Pending> = std.sync.Channel.new(0)
+    scope {
+        let worker = fork { provide { std.sys.Env.Empty } { work(calls, session) } }
+        listen(calls, session)
+        std.sync.Channel.close(calls)
+        std.tasks.Task.join_ok(move worker)
+    }
+    std.sync.Channel.release(move calls)
+    Session.close(move session)
+    0
+}
+
+/// What the reader and the worker share. The data folder and the working directory are read once,
+/// because the worker cannot read the environment.
+struct Session {
+    id: str
+    dir: str
+    cwd: str
+    out: std.sync.Mutex<u64>
+    calls: std.sync.Mutex<Calls>
+}
+
+struct Calls {
+    cancelled: Vec<str>
+    running: str
+    running_call: str
+}
+
+fn Session.new(id: str, dir: str, cwd: str) -> Session {
+    Session { id: id.clone(), dir: dir.clone(), cwd: cwd.clone(), out: std.sync.Mutex.new(0), calls: std.sync.Mutex.new(Calls { cancelled: [], running: "", running_call: "" }) }
+}
+
+fn Session.close(move session: Session) {
+    let Session { id: _, dir: _, cwd: _, out, calls } = session
+    let _ = std.sync.Mutex.into_inner(move out)
+    let _ = std.sync.Mutex.into_inner(move calls)
+}
+
+struct Pending {
+    id: str
+    call: ToolCall
+}
+
+/// Writes one whole line, so that the two threads never mix theirs.
+fn reply_line(session: Session, move line: str) needs { std.sys.Stdio, std.sys.Env } {
+    line.push("\n")
+    session.out.with { mut n =>
+        n += 1
+        print(line)
+    }
+}
+
+fn listen(calls: std.sync.Channel<Pending>, session: Session) needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let lines = Lines.new()
+    let chunk = std.bytes.Bytes.new()
+    loop {
+        chunk.clear()
+        let read = std.sys.Stdio.read_in(mut chunk) ?? 0
+        // The last message may come without a newline.
+        let complete = if read == 0 { feed(mut lines, ['\n']) } else { feed(mut lines, chunk.view_of()) }
+        for line in complete { take(line, calls, session) }
+        if read == 0 { break }
+    }
+}
+
+fn take(line: Line, calls: std.sync.Channel<Pending>, session: Session) needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let message = match line {
+        .Text { text } => handle_message(text),
+        .NotText => Handled.Reply { line: failure("null", -32700, "the message is not UTF-8") },
+        .TooLong => Handled.Reply { line: failure("null", -32600, "the message is too long") },
+    }
+    match message {
+        .Nothing => {}
+        .Reply { line: out } => reply_line(session, out.clone()),
+        .Cancel { id } => cancel_call(session, id),
+        .Call { id, name, arguments } => {
+            let pending = Pending { id: id.clone(), call: ToolCall { name: name.clone(), arguments: arguments.clone() } }
+            match std.sync.Channel.send(calls, move pending) {
+                .Ok(_) => {}
+                .Err(_) => note("a call arrived after the input closed")
+            }
+        }
+    }
+}
+
+fn cancel_call(session: Session, id: str) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let running = ""
+    session.calls.with { mut c =>
+        c.cancelled.push(id.clone())
+        if c.running == id { running = c.running_call.clone() }
+    }
+    if running.is_empty() { return }
+    let params = std.json.encode(vein.protocol.ToolCancel { id: running })
+    let told: Option<str> = try call(vein.protocol.data_dir(), vein.protocol.METHOD_TOOLS_CANCEL, params, CANCEL_WAIT_NS)
+    if told.is_none() { note("the service did not take the cancel") }
+}
+
+fn was_cancelled(session: Session, id: str) -> bool {
+    let found = false
+    session.calls.with { mut c => found = c.cancelled.contains(id.clone()) }
+    found
+}
+
+fn work(calls: std.sync.Channel<Pending>, session: Session) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let count: u64 = 0
+    loop {
+        let next: Option<Pending> = try std.sync.Channel.recv(calls)
+        let .Some(pending) = next else { break }
+        count += 1
+        let call_id = "${std.sys.Clock.now()}-$count"
+        session.calls.with { mut c =>
+            c.running = pending.id.clone()
+            c.running_call = call_id.clone()
+        }
+        // A cancelled request gets no reply.
+        if was_cancelled(session, pending.id) { continue }
+        let result = run_tool(pending.call, call_id, session, pending.id)
+        if !was_cancelled(session, pending.id) { reply_line(session, success(pending.id, result)) }
+    }
+}
+
+/// The longest message read. Anything longer is thrown away as it arrives, and answered once.
+pub const MAX_MESSAGE_BYTES: u64 = 16777216
+
+@derive(Eq, Show)
+enum Line { Text { text: str }, NotText, TooLong }
+
+struct Lines {
+    held: std.bytes.Bytes
+    skipping: bool
+}
+
+fn Lines.new() -> Lines { Lines { held: std.bytes.Bytes.new(), skipping: false } }
+
+/// The lines that `chunk` completes.
+fn feed(mut lines: Lines, chunk: [u8]) -> Vec<Line> {
+    let out: Vec<Line> = []
+    for b in chunk {
+        if b == '\n' {
+            if lines.skipping {
+                out.push(.TooLong)
+            } else {
+                let text: Option<str> = try std.text.from_utf8_slice(lines.held.view_of())
+                if text is .Some(t) {
+                    if !t.trim().is_empty() { out.push(.Text { text: t.trim().clone() }) }
+                } else {
+                    out.push(.NotText)
+                }
+            }
+            lines.held.clear()
+            lines.skipping = false
+        } else if !lines.skipping {
+            lines.held.push_byte(b)
+            if lines.held.len() > MAX_MESSAGE_BYTES {
+                lines.held.clear()
+                lines.skipping = true
+            }
+        }
+    }
+    out
+}
+
+/// What one message asks for.
+@derive(Eq, Show)
+enum Handled {
+    Nothing,
+    Reply { line: str },
+    Cancel { id: str },
+    Call { id: str, name: str, arguments: str },
+}
+
+struct Message {
+    id: Option<str>
+    method: Option<str>
+    params: str
+    answers: bool
+}
+
+/// Valid JSON that is not a JSON-RPC request.
+@derive(Eq, Show, Copy)
+struct NotRequest {}
+
+fn parse_message(line: str) -> Message fails { std.json.Bad, NotRequest } {
+    // A cursor reads only what it is asked for, so walk the whole line once first.
+    let whole = std.json.Cursor.new(line)
+    whole.skip_value()?
+    let c = std.json.Cursor.new(line)
+    if !(c.kind()? is .Object) { fail NotRequest {} }
+    if !whole.at_end() { fail NotRequest {} }
+    let id: Option<str> = if c.get_field("id")? is .Some(v) {
+        let kind = v.kind()?
+        if !(kind is .Str) && !(kind is .Number) && !(kind is .Null) { fail NotRequest {} }
+        .Some(std.text.from_utf8_slice(v.raw()?) ?? "null")
+    } else {
+        .None
+    }
+    let method: Option<str> = if c.opt_field("method")? is .Some(v) {
+        if !(v.kind()? is .Str) { fail NotRequest {} }
+        .Some(v.as_str()?)
+    } else {
+        .None
+    }
+    let params = if c.opt_field("params")? is .Some(v) { std.text.from_utf8_slice(v.raw()?) ?? "{}" } else { "{}" }
+    let answers = c.opt_field("result")?.is_some() || c.opt_field("error")?.is_some()
+    Message { id, method, params, answers }
+}
+
+/// Answers what needs no tool call; `vein_hook` is answered here too, so it never waits for one.
+fn handle_message(line: str) -> Handled needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let problem = ""
+    let code: i64 = 0
+    let parsed: Option<Message> = .None
+    try {
+        parsed = .Some(parse_message(line)?)
+    } catch {
+        std.json.Bad { .. } => {
+            code = -32700
+            problem = "the message is not valid JSON"
+        }
+        NotRequest {} => {
+            code = -32600
+            problem = "the message is not a JSON-RPC request"
+        }
+    }
+    let .Some(m) = parsed else { return .Reply { line: failure("null", code, problem) } }
+    let .Some(method) = m.method else {
+        if m.answers { return .Nothing }
+        return .Reply { line: failure(m.id ?? "null", -32600, "the message has no method") }
+    }
+    let .Some(id) = m.id else {
+        if method == "notifications/cancelled" {
+            let request: Option<str> = try cancelled_id(m.params)
+            if request is .Some(r) { return .Cancel { id: r.clone() } }
+        }
+        return .Nothing
+    }
+    if id == "null" { return .Reply { line: failure(id, -32600, "a request needs an id") } }
+    let on = vein.protocol.enabled()
+    if method == "initialize" {
+        .Reply { line: success(id, initialize(m.params)) }
+    } else if method == "ping" {
+        .Reply { line: success(id, "{}") }
+    } else if method == "tools/list" {
+        let tools = if on { tools_list() } else { "[]" }
+        .Reply { line: success(id, "{\"tools\":$tools}") }
+    } else if method == "tools/call" {
+        let call: Option<ToolCall> = try parse_call(m.params)
+        let .Some(c) = call else { return .Reply { line: failure(id, -32602, "tools/call needs a tool name") } }
+        if !on {
+            // `{}` is how a hook is told to carry on.
+            let text = if c.name == HOOK_TOOL { content("{}", false) } else { content(OFF, true) }
+            .Reply { line: success(id, text) }
+        } else if c.name == HOOK_TOOL {
+            .Reply { line: success(id, content(run_hook(c.arguments), false)) }
+        } else {
+            .Call { id, name: c.name.clone(), arguments: c.arguments.clone() }
+        }
+    } else {
+        .Reply { line: failure(id, -32601, "unknown method $method") }
+    }
+}
+
+/// The request id a cancel notification names, as it was written.
+fn cancelled_id(params: str) -> str fails { std.json.Bad } {
+    let c = std.json.Cursor.new(params)
+    std.text.from_utf8_slice(c.field("requestId")?.raw()?) ?? ""
+}
+
+fn success(id: str, result: str) -> str { "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}" }
+
+fn failure(id: str, code: i64, message: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":${std.json.encode(message.clone())}}}"
+}
+
+fn initialize(params: str) -> str {
+    let asked: Option<str> = try std.json.Cursor.new(params).str_or("protocolVersion", "")
+    let version = asked ?? ""
+    // 2025-03-26 is left out: it requires batches.
+    let supported = version == "2024-11-05" || version == "2025-06-18" || version == LATEST_PROTOCOL
+    let spoken = if supported { version.clone() } else { LATEST_PROTOCOL.clone() }
+    "{\"protocolVersion\":${std.json.encode(spoken)},\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"vein\",\"version\":${std.json.encode(vein.protocol.version())}}}"
+}
+
+/// The service's tools, kept in the data folder so a client that starts while the service is down
+/// still sees them.
+fn tools_list() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let dir = vein.protocol.data_dir()
+    let cache = std.path.join(dir, "tools.json")
+    let answer: Option<str> = try call(dir, vein.protocol.METHOD_TOOLS_LIST, "{}", LIST_WAIT_NS)
+    let listed = if answer is .Some(tools) {
+        let bytes = std.bytes.of_str(tools)
+        try { std.sys.Fs.write_atomic(cache, bytes)? } catch { std.sys.IoError { path, .. } => note("could not write $path") }
+        tools.clone()
+    } else {
+        let kept = std.sys.Fs.read_text(cache) ?? ""
+        if is_array(kept) { kept } else { "[$STATUS_TOOL_JSON]" }
+    }
+    with_hook_tool(listed)
+}
+
+/// Whether the cached list is whole.
+fn is_array(text: str) -> bool {
+    let checked: Option<bool> = try whole_array(text)
+    checked ?? false
+}
+
+fn whole_array(text: str) -> bool fails { std.json.Bad } {
+    let whole = std.json.Cursor.new(text)
+    whole.skip_value()?
+    whole.at_end() && std.json.Cursor.new(text).kind()? is .Array
+}
+
+fn with_hook_tool(tools: str) -> str {
+    let rest = tools.trim()
+    if rest.len() <= 2 || !rest.starts_with("[") { return "[$HOOK_TOOL_JSON]" }
+    "[$HOOK_TOOL_JSON,${rest[1..rest.len()]}"
+}
+
+struct ToolCall {
+    name: str
+    arguments: str
+}
+
+fn parse_call(params: str) -> ToolCall fails { std.json.Bad } {
+    let c = std.json.Cursor.new(params)
+    let arguments = if c.opt_field("arguments")? is .Some(v) { std.text.from_utf8_slice(v.raw()?) ?? "{}" } else { "{}" }
+    ToolCall { name: c.field("name")?.as_str()?, arguments }
+}
+
+fn content(text: str, is_error: bool) -> str {
+    "{\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(text.clone())}}],\"isError\":$is_error}"
+}
+
+fn run_tool(c: ToolCall, call_id: str, session: Session, request_id: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let dir = session.dir.clone()
+    let request = std.json.encode(vein.protocol.ToolRequest { name: c.name.clone(), arguments: c.arguments.clone(), cwd: session.cwd.clone(), id: call_id.clone(), session: session.id.clone() })
+    let give_up = std.sys.Clock.now() + BUSY_GIVE_UP_NS
+    loop {
+        let outcome: Option<str> = .None
+        let problem = ""
+        try {
+            outcome = .Some(call(dir, vein.protocol.METHOD_TOOLS_CALL, request.clone(), vein.protocol.TOOL_CALL_MAX_MS * 1000000)?)
+        } catch {
+            NoAnswer.NotRunning | NoAnswer.Unreachable => problem = DOWN.clone(),
+            NoAnswer.TimedOut => problem = "Vein's service did not answer in time",
+            NoAnswer.Garbled => problem = "Vein's service sent an unreadable answer",
+            NoAnswer.Refused { why } => problem = "Vein's service refused the call ($why). Restart it with `vein service stop` and `vein service start`.",
+        }
+        let .Some(text) = outcome else { break content(problem, true) }
+        let decoded: Option<vein.protocol.ToolReply> = try std.json.decode(text)
+        let .Some(reply) = decoded else { break content("Vein's service sent an unreadable answer", true) }
+        if reply.busy && std.sys.Clock.now() < give_up && !was_cancelled(session, request_id) {
+            std.sys.Clock.sleep(std.time.millis(BUSY_WAIT_MS))
+            continue
+        }
+        break content(reply.text, reply.is_error)
+    }
+}
+
+/// Codex's `mcp_tool` hook handler: the arguments are the hook message's fields, the answer is the
+/// hook reply. `{}` means "carry on", and every failure answers that.
+fn run_hook(arguments: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let text = hook_message(.Codex, arguments)
+    if text.is_empty() { "{}" } else { text }
+}

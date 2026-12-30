@@ -1,0 +1,14 @@
+{
+  "session_id": "<session_id>",
+  "turn_id": "<turn_id>",
+  "transcript_path": "C:\\fixture\\home\\sessions\\2026\\12\\29\\rollout-<time>-<id>.jsonl",
+  "cwd": "C:\\fixture\\repo",
+  "hook_event_name": "PreToolUse",
+  "model": "gpt-6-luna",
+  "permission_mode": "bypassPermissions",
+  "tool_name": "Bash",
+  "tool_input": {
+    "command": "cat notes.txt"
+  },
+  "tool_use_id": "<tool_use_id>"
+}

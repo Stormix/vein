@@ -1,0 +1,59 @@
+namespace vein.store
+
+pub const SCHEMA_VERSION: u64 = 1
+
+/// The database was written by a newer Vein, whose tables this one may not understand.
+@derive(Eq, Show, Copy)
+pub struct TooNew {
+    pub found: u64
+    pub known: u64
+}
+
+/// One entry per version, oldest first. A released step is never edited; add a new one.
+fn migration(version: u64) -> Vec<str> {
+    let steps: Vec<str> = [
+        "create table note (id integer primary key, project text not null, kind text not null, body text not null, pinned integer not null, created_ms integer not null, used_ms integer not null, used_count integer not null, shown_count integer not null, agent text not null, embedding text not null)",
+        "create index note_project on note (project)",
+        "create table note_file (note_id integer not null, path text not null)",
+        "create index note_file_note on note_file (note_id)",
+        "create table note_word (word text not null, note_id integer not null, hits integer not null)",
+        "create index note_word_word on note_word (word)",
+        "create table note_gram (gram text not null, note_id integer not null)",
+        "create index note_gram_gram on note_gram (gram)",
+        "create table trail (project text not null, session text not null, kind text not null, a text not null, b text not null, at_ms integer not null)",
+        "create index trail_a on trail (project, a)",
+        "create index trail_b on trail (project, b)",
+        "create index trail_session on trail (session)",
+        "create table mined (path text primary key, size integer not null)",
+        "create table log_entry (id integer primary key, session text not null, kind text not null, key text not null, body text not null, at_ms integer not null)",
+        "create index log_entry_session on log_entry (session, kind, key)",
+        "create table log_session (session text primary key, project text not null, agent text not null, last_ms integer not null, dropped integer not null)",
+        "create index log_session_project on log_session (project)",
+        "create table session_state (session text not null, key text not null, value text not null, at_ms integer not null)",
+        "create index session_state_session on session_state (session)",
+        "create table undo (id integer primary key, project text not null, session text not null, label text not null, at_ms integer not null)",
+        "create table undo_file (undo_id integer not null, path text not null, content blob)",
+        "create index undo_file_undo on undo_file (undo_id)",
+        "create table saved_output (id integer primary key, session text not null, tool text not null, bytes integer not null, at_ms integer not null)",
+    ]
+    if version == 1 { steps } else { [] }
+}
+
+/// The version the database is at; 0 for a new one.
+pub fn version(mut s: Store) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = s.db.exec("create table if not exists schema_version (version integer not null)")?
+    let rows = s.db.query("select max(version) from schema_version")?
+    cell_int(rows, 0, 0)
+}
+
+fn migrate(mut s: Store) needs { std.sys.Fs } fails { bsqlite.Error, TooNew } {
+    let current = version(mut s)?
+    if current > SCHEMA_VERSION { fail TooNew { found: current, known: SCHEMA_VERSION } }
+    for v in current + 1..=SCHEMA_VERSION {
+        s.db.transaction { mut db =>
+            for sql in migration(v) { let _ = db.exec(sql)? }
+            let params: Vec<bsqlite.OwnedVal> = [int(v)]
+            let _ = db.exec_params("insert into schema_version (version) values (?)", params.view_of())?
+        }?
+    }
+}

@@ -1,0 +1,254 @@
+namespace vein.graph
+
+pub const MAX_FILES: u64 = 10000
+
+@derive(std.Json, Eq, Show, Copy)
+pub enum SymbolKind { Function, Method, Class, Type, Constant, Variable, Module }
+
+@derive(std.Json, Eq, Show)
+pub struct Symbol {
+    pub name: str
+    pub kind: SymbolKind
+    pub file: str
+    pub line: u64
+    pub exported: bool
+    pub end_line: u64 = 0
+    pub signature: str = ""
+}
+
+/// A language server confirmed it, or it was matched by name only.
+@derive(std.Json, Eq, Show, Copy)
+pub enum Certainty { Confirmed, Guess }
+
+@derive(std.Json, Eq, Show)
+pub struct Reference {
+    pub file: str
+    pub line: u64
+    pub certainty: Certainty
+}
+
+@derive(std.Json, Eq, Show)
+pub struct RankedFile {
+    pub path: str
+    pub score: f64
+}
+
+/// How one file uses one name.
+@derive(std.Json, Eq, Show)
+pub struct NameUse {
+    pub name: str
+    /// Lines that call it.
+    pub calls: Vec<u64>
+    /// Mentions that are not calls.
+    pub others: u64
+}
+
+/// Everything the graph keeps about one file. This is what gets saved, so a restart does not parse
+/// files that did not change.
+@derive(std.Json, Eq, Show)
+pub struct FileRecord {
+    /// Relative to the project root, with `/`.
+    pub path: str
+    pub language: vein.grammars.Language
+    pub modified: i64
+    pub size: u64
+    pub lines: u64
+    pub definitions: Vec<vein.grammars.Definition>
+    pub imports: Vec<vein.grammars.Import>
+    pub uses: Vec<NameUse>
+    pub exported_names: Vec<str>
+    pub default_name: str
+    /// Why the file was not read, or empty.
+    pub skipped: str
+}
+
+/// A file that could not be read, recorded so that answers can say they may be incomplete.
+pub fn skipped_record(path: str, language: vein.grammars.Language, modified: i64, size: u64, reason: str) -> FileRecord {
+    FileRecord {
+        path: path.clone(), language, modified, size, lines: 0, definitions: [], imports: [], uses: [], exported_names: [],
+        default_name: "", skipped: reason.clone(),
+    }
+}
+
+/// A `package.json`, `tsconfig.json`, `Cargo.toml`, `go.mod` or `composer.json`, read only to
+/// resolve imports.
+@derive(std.Json, Eq, Show)
+pub struct Manifest {
+    pub path: str
+    pub text: str
+}
+
+pub fn record(path: str, language: vein.grammars.Language, modified: i64, source: str, size: u64, facts: vein.grammars.Facts) -> FileRecord {
+    let uses: Vec<NameUse> = []
+    let at: Map<str, u64> = Map.new()
+    for m in facts.mentions {
+        let i = match at.lookup(m.name) {
+            .Some(i) => i,
+            .None => {
+                at.insert(m.name.clone(), uses.len())
+                uses.push(NameUse { name: m.name.clone(), calls: [], others: 0 })
+                uses.len() - 1
+            }
+        }
+        if m.kind == .Call { uses[i].calls.push(m.line) } else { uses[i].others += 1 }
+    }
+    let definitions: Vec<vein.grammars.Definition> = []
+    for d in facts.definitions { definitions.push(d.clone()) }
+    let default_name: str = facts.default_name.clone()
+    // A component is what its file exports, under the file's name.
+    if language == .Vue || language == .Svelte {
+        let leaf = leaf_of(path)
+        let stem: str = leaf.split(".").get_cloned(0) ?? leaf
+        definitions.push(vein.grammars.Definition {
+            name: stem.clone(), kind: "component", first_line: 1, last_line: std.num.max(source.lines().len(), 1), exported: true,
+            signature: "", entry: true,
+        })
+        default_name = stem
+    }
+    let imports: Vec<vein.grammars.Import> = []
+    for i in facts.imports { imports.push(i.clone()) }
+    let exported_names: Vec<str> = []
+    for n in facts.exported_names { exported_names.push(n.clone()) }
+    FileRecord {
+        path: path.clone(), language, modified, size, lines: source.lines().len(), definitions, imports, uses, exported_names,
+        default_name, skipped: facts.skipped.clone(),
+    }
+}
+
+/// One definition: a file and a place in its definitions.
+@derive(Copy)
+struct DefAt {
+    file: u64
+    def: u64
+}
+
+@derive(Copy)
+struct CallAt {
+    file: u64
+    line: u64
+}
+
+/// The linked and ranked graph of one project. Built whole from the file records.
+pub struct Graph {
+    priv files: Vec<FileRecord>
+    priv by_path: Map<str, u64>
+    priv name_ids: Map<str, u64>
+    priv names: Vec<str>
+    priv defined: Vec<Vec<DefAt>>
+    /// Weighted links, from a file to the files it depends on.
+    priv links: Vec<Map<u64, f64>>
+    priv importers_of: Vec<Vec<u64>>
+    priv edges: Edges
+    priv rank: Vec<f64>
+    /// What each file's history adds to its score.
+    priv churn_scores: Vec<f64>
+    priv barrel: Vec<bool>
+    /// Each file's path and definition names in lowercase, for matching prompt words.
+    priv searchable: Vec<str>
+    /// `GRAM_WORDS` numbers for each file: a bit for every three letters its `searchable` text has.
+    priv grams: Vec<u64>
+    priv big_folders: Vec<str>
+    priv callers_of: Map<u64, Vec<CallAt>>
+    priv symbol_scores: Map<u64, f64>
+    priv history: vein.history.History
+}
+
+fn def_key(file: u64, def: u64) -> u64 { file * 4294967296 + def }
+
+const GRAM_WORDS: u64 = 64
+
+pub const BIG_FOLDER_FILES: u64 = 10
+
+fn folders_over(files: Vec<FileRecord>, least: u64) -> Vec<str> {
+    let sizes: Map<str, u64> = Map.new()
+    for f in files {
+        let folder = vein.protocol.folder_of(f.path)
+        if folder.is_empty() { continue }
+        let count = (sizes.lookup(folder) ?? 0) + 1
+        sizes.insert(folder, count)
+    }
+    let out: Vec<str> = []
+    for folder in sizes.keys_view() {
+        if (sizes.lookup(folder) ?? 0) >= least { out.push(folder.clone()) }
+    }
+    out
+}
+
+/// Which bit stands for the three bytes at `at`.
+fn gram_bit(text: str, at: u64) -> u64 {
+    let three = text.byte(at).to_u64() * 65536 + text.byte(at + 1).to_u64() * 256 + text.byte(at + 2).to_u64()
+    three.wrapping_mul(11400714819323198485) >> 52
+}
+
+/// Links the files and ranks them.
+pub fn build(move files: Vec<FileRecord>, manifests: Vec<Manifest>, move history: vein.history.History) -> Graph {
+    let graph = Graph {
+        files, by_path: Map.new(), name_ids: Map.new(), names: [], defined: [], links: [], importers_of: [], edges: Edges { from: [], to: [], share: [], dangling: [] }, rank: [], churn_scores: [],
+        barrel: [], searchable: [], grams: [], big_folders: [], callers_of: Map.new(), symbol_scores: Map.new(), history,
+    }
+    index(mut graph)
+    link(mut graph, resolver(manifests, graph.by_path))
+    let none: Map<u64, f64> = Map.new()
+    graph.edges = edges_of(graph.links)
+    graph.rank = page_rank(graph.edges, restarts(graph.files, none))
+    graph.big_folders = folders_over(graph.files, BIG_FOLDER_FILES)
+    for f in graph.files {
+        graph.churn_scores.push(if graph.history.max_churn > 0.0 { CHURN_WEIGHT * vein.history.churn(graph.history, f.path) / graph.history.max_churn } else { 0.0 })
+    }
+    graph
+}
+
+fn index(mut g: Graph) {
+    for f in 0..g.files.len() {
+        g.by_path.insert(g.files[f].path.clone(), f)
+        g.links.push(Map.new())
+        g.importers_of.push([])
+        let barrel = is_barrel(g.files[f])
+        g.barrel.push(barrel)
+        let text = lowercase(g.files[f].path)
+        for d in g.files[f].definitions {
+            text.push(" ")
+            text.push(lowercase(d.name))
+        }
+        let bits: Vec<u64> = []
+        for _ in 0..GRAM_WORDS { bits.push(0) }
+        for i in 2..text.len() {
+            let bit = gram_bit(text, i - 2)
+            bits[bit / 64] = bits[bit / 64] | (1 << (bit % 64))
+        }
+        for b in bits { g.grams.push(b) }
+        g.searchable.push(text)
+        for d in 0..g.files[f].definitions.len() {
+            if g.files[f].definitions[d].kind == "impl" { continue }
+            let name = g.files[f].definitions[d].name.clone()
+            let id = match g.name_ids.lookup(name) {
+                .Some(id) => id,
+                .None => {
+                    let id = g.names.len()
+                    g.name_ids.insert(name.clone(), id)
+                    g.names.push(name)
+                    g.defined.push([])
+                    id
+                }
+            }
+            g.defined[id].push(DefAt { file: f, def: d })
+        }
+    }
+}
+
+/// A file that only passes on what other files define.
+fn is_barrel(file: FileRecord) -> bool {
+    if !file.definitions.is_empty() { return false }
+    for i in file.imports {
+        if i.reexport { return true }
+    }
+    false
+}
+
+pub fn file_count(g: Graph) -> u64 { g.files.len() }
+
+pub fn symbol_count(g: Graph) -> u64 {
+    let n: u64 = 0
+    for list in g.defined { n += list.len() }
+    n
+}

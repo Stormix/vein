@@ -1,0 +1,273 @@
+namespace vein.cli
+
+// What Vein adds to each agent's files, as pure text in and text out. Vein's own entries are
+// recognised by what they run, so another tool that only mentions "vein" is never touched.
+
+/// Whose hooks a `hooks` object holds.
+@derive(Eq, Show, Copy)
+pub enum HookFlavour { Claude, Codex }
+
+/// One hook group to add under one event, as compact JSON.
+pub struct HookGroup { event: str, group: str }
+
+/// The new text, and the containers that did not exist before. Uninstall drops those when empty.
+pub struct Edited { text: str, created: Vec<str> }
+
+/// A file Vein cannot edit without risking what is in it.
+@derive(Eq, Show)
+pub struct Unsafe { why: str }
+
+fn lower_ascii(s: str) -> str { std.text.ascii_lower_str(s) }
+
+/// Whether a command is Vein's own program, at any folder.
+pub fn is_vein_program(command: str) -> bool {
+    let low = lower_ascii(command)
+    let from: u64 = 0
+    for i in 0..low.len() {
+        if low.byte(i) == '/' || low.byte(i) == '\\' { from = i + 1 }
+    }
+    let name = low[from..low.len()].clone()
+    name == "vein.exe" || name == "vein"
+}
+
+// Which events Vein hooks, and how, is the adapters' business: both lists come from them.
+
+pub fn claude_groups(exe: str) -> Vec<HookGroup> fails { BadJson } {
+    groups_in("{\"hooks\":${vein.harness.claude.hook_settings(exe)}}")?
+}
+
+pub fn codex_hook_groups() -> Vec<HookGroup> fails { BadJson } {
+    groups_in(vein.harness.codex.hook_settings())?
+}
+
+/// The groups of a `{"hooks": ...}` object.
+fn groups_in(settings: str) -> Vec<HookGroup> fails { BadJson } {
+    let doc = JsonDoc.parse(settings)?
+    let .Some(hooks) = JsonDoc.member(doc, 0, "hooks") else { fail BadJson {} }
+    let out: Vec<HookGroup> = []
+    for id in JsonDoc.kids(doc, hooks) {
+        let .Some(node) = doc.nodes.get_view(id) else { continue }
+        let event = node.key.clone()
+        for group in JsonDoc.kids(doc, id) {
+            out.push(HookGroup { event: event.clone(), group: compact(JsonDoc.raw(doc, settings, group)) })
+        }
+    }
+    out
+}
+
+/// JSON without the white space between its tokens, so that two layouts of one value compare equal.
+fn compact(raw: str) -> str {
+    let out: Vec<u8> = []
+    let inside = false
+    let escaped = false
+    for i in 0..raw.len() {
+        let c = raw.byte(i)
+        if inside {
+            out.push(c)
+            if escaped { escaped = false } else if c == '\\' { escaped = true } else if c == '"' { inside = false }
+        } else if c != ' ' && c != '\t' && c != '\r' && c != '\n' {
+            if c == '"' { inside = true }
+            out.push(c)
+        }
+    }
+    std.text.from_utf8(out) ?? raw.clone()
+}
+
+fn is_ours(doc: JsonDoc, text: str, handler: u64, flavour: HookFlavour) -> bool {
+    if flavour == .Claude {
+        let args = JsonDoc.texts_of(doc, text, handler, "args")
+        is_vein_program(JsonDoc.text_of(doc, text, handler, "command"))
+            && args.len() == 2 && (args.get_cloned(0) ?? "") == "hook" && (args.get_cloned(1) ?? "") == "claude"
+    } else {
+        JsonDoc.text_of(doc, text, handler, "type") == "mcp_tool"
+            && JsonDoc.text_of(doc, text, handler, "server") == "vein"
+            && JsonDoc.text_of(doc, text, handler, "tool") == "vein_hook"
+    }
+}
+
+/// Where Vein's handlers sit under one event.
+@derive(Copy)
+struct Ours { array: u64, group: u64, handlers: u64, handler: u64 }
+
+fn find_ours(doc: JsonDoc, text: str, event: str, flavour: HookFlavour) -> Vec<Ours> {
+    let out: Vec<Ours> = []
+    let .Some(hooks) = JsonDoc.member(doc, 0, "hooks") else { return out }
+    let .Some(array) = JsonDoc.member(doc, hooks, event) else { return out }
+    for group in JsonDoc.kids(doc, array) {
+        let .Some(handlers) = JsonDoc.member(doc, group, "hooks") else { continue }
+        for handler in JsonDoc.kids(doc, handlers) {
+            if is_ours(doc, text, handler, flavour) { out.push(Ours { array, group, handlers, handler }) }
+        }
+    }
+    out
+}
+
+fn parse_file(text: str) -> JsonDoc fails { Unsafe } {
+    let doc = try { JsonDoc.parse(text)? } catch {
+        BadJson { .. } => fail Unsafe { why: "it is not plain JSON (a comment or a trailing comma makes the agent ignore it too); fix it and run this again" }
+    }
+    if JsonDoc.kind(doc, 0) != .Object { fail Unsafe { why: "it does not hold a JSON object" } }
+    doc
+}
+
+fn inserted(text: str, doc: JsonDoc, id: u64, key: str, value: str) -> str fails { Unsafe } {
+    try { json_insert(text, doc, id, key, value)? } catch { BadJson { .. } => fail Unsafe { why: "it has a shape Vein does not know" } }
+}
+
+fn removed(text: str, doc: JsonDoc, id: u64, child: u64) -> str fails { Unsafe } {
+    try { json_remove(text, doc, id, child)? } catch { BadJson { .. } => fail Unsafe { why: "it has a shape Vein does not know" } }
+}
+
+fn remove_handlers(move text: str, event: str, flavour: HookFlavour) -> str fails { Unsafe } {
+    let out = text
+    loop {
+        let doc = parse_file(out)?
+        let found = find_ours(doc, out, event, flavour)
+        if found.is_empty() { break }
+        let .Some(first) = found.get_view(0) else { break }
+        out = if JsonDoc.kids(doc, first.handlers).len() == 1 {
+            removed(out, doc, first.array, first.group)?
+        } else {
+            removed(out, doc, first.handlers, first.handler)?
+        }
+    }
+    out
+}
+
+/// Whether the event holds exactly the group wanted, and no other handler of Vein's.
+fn already_there(doc: JsonDoc, text: str, wanted: HookGroup, flavour: HookFlavour) -> bool fails { Unsafe } {
+    let found = find_ours(doc, text, wanted.event, flavour)
+    if found.len() != 1 { return false }
+    let .Some(one) = found.get_view(0) else { return false }
+    let other = parse_file(wanted.group)?
+    let .Some(handlers) = JsonDoc.member(other, 0, "hooks") else { return false }
+    let first = JsonDoc.kids(other, handlers).get_cloned(0) ?? 0
+    compact(JsonDoc.raw(doc, text, one.handler)) == compact(JsonDoc.raw(other, wanted.group, first))
+}
+
+/// Appends Vein's groups after whatever each event already has, so that no other hook moves.
+pub fn add_hooks(text: str, groups: Vec<HookGroup>, flavour: HookFlavour) -> Edited fails { Unsafe } {
+    let out = if text.trim().is_empty() { "{}\n" } else { text.clone() }
+    let created: Vec<str> = []
+    let doc = parse_file(out)?
+    if JsonDoc.member(doc, 0, "hooks").is_none() {
+        out = inserted(out, doc, 0, "hooks", "{}")?
+        created.push("hooks")
+    }
+    for i in 0..groups.len() {
+        let .Some(wanted) = groups.get_view(i) else { continue }
+        let doc = parse_file(out)?
+        let .Some(hooks) = JsonDoc.member(doc, 0, "hooks") else { fail Unsafe { why: "its hooks could not be read" } }
+        if JsonDoc.kind(doc, hooks) != .Object { fail Unsafe { why: "its \"hooks\" is not an object" } }
+        if JsonDoc.member(doc, hooks, wanted.event) is .Some(array) {
+            if JsonDoc.kind(doc, array) != .Array { fail Unsafe { why: "its hooks for ${wanted.event} are not a list" } }
+            if already_there(doc, out, wanted, flavour)? { continue }
+            out = remove_handlers(move out, wanted.event, flavour)?
+        } else {
+            out = inserted(out, doc, hooks, wanted.event, "[]")?
+            created.push("hooks.${wanted.event}")
+        }
+        let doc = parse_file(out)?
+        let .Some(hooks) = JsonDoc.member(doc, 0, "hooks") else { fail Unsafe { why: "its hooks could not be read" } }
+        let .Some(array) = JsonDoc.member(doc, hooks, wanted.event) else { fail Unsafe { why: "its hooks could not be read" } }
+        out = inserted(out, doc, array, "", wanted.group)?
+    }
+    // An earlier version may have added events that are no longer listed.
+    let listed: Vec<str> = []
+    for i in 0..groups.len() {
+        if groups.get_view(i) is .Some(wanted) { listed.push(wanted.event.clone()) }
+    }
+    let events = event_names(parse_file(out)?)
+    for event in events {
+        if listed.contains(event) { continue }
+        let doc = parse_file(out)?
+        if find_ours(doc, out, event, flavour).is_empty() { continue }
+        out = remove_handlers(move out, event, flavour)?
+        let doc = parse_file(out)?
+        let .Some(hooks) = JsonDoc.member(doc, 0, "hooks") else { continue }
+        let .Some(array) = JsonDoc.member(doc, hooks, event) else { continue }
+        if JsonDoc.kids(doc, array).is_empty() { out = removed(out, doc, hooks, array)? }
+    }
+    Edited { text: out, created }
+}
+
+fn event_names(doc: JsonDoc) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(hooks) = JsonDoc.member(doc, 0, "hooks") else { return out }
+    for id in JsonDoc.kids(doc, hooks) {
+        if doc.nodes.get_view(id) is .Some(node) { out.push(node.key.clone()) }
+    }
+    out
+}
+
+pub fn remove_hooks(text: str, created: Vec<str>, flavour: HookFlavour) -> str fails { Unsafe } {
+    if text.trim().is_empty() { return text.clone() }
+    let out = text.clone()
+    let events = event_names(parse_file(out)?)
+    for i in 0..events.len() {
+        let event = events.get_cloned(i) ?? ""
+        out = remove_handlers(move out, event, flavour)?
+        if !created.contains("hooks.$event") { continue }
+        let doc = parse_file(out)?
+        let .Some(hooks) = JsonDoc.member(doc, 0, "hooks") else { continue }
+        let .Some(array) = JsonDoc.member(doc, hooks, event) else { continue }
+        if JsonDoc.kids(doc, array).is_empty() { out = removed(out, doc, hooks, array)? }
+    }
+    if created.contains("hooks") {
+        let doc = parse_file(out)?
+        if JsonDoc.member(doc, 0, "hooks") is .Some(hooks) {
+            if JsonDoc.kids(doc, hooks).is_empty() { out = removed(out, doc, 0, hooks)? }
+        }
+    }
+    out
+}
+
+fn is_our_server(doc: JsonDoc, text: str, id: u64) -> bool {
+    let args = JsonDoc.texts_of(doc, text, id, "args")
+    is_vein_program(JsonDoc.text_of(doc, text, id, "command")) && args.len() == 1 && (args.get_cloned(0) ?? "") == "mcp"
+}
+
+pub fn claude_server(exe: str, home: Option<str>) -> str {
+    let env = if home is .Some(dir) { "{\"VEIN_HOME\":${std.json.encode(dir)}}" } else { "{}" }
+    "{\"type\":\"stdio\",\"command\":${std.json.encode(exe)},\"args\":[\"mcp\"],\"env\":$env}"
+}
+
+/// Adds `mcpServers.vein`, or updates Vein's older entry. A server someone else named "vein" stays.
+pub fn add_claude_server(text: str, server: str) -> Edited fails { Unsafe } {
+    let out = if text.trim().is_empty() { "{}\n" } else { text.clone() }
+    let created: Vec<str> = []
+    let doc = parse_file(out)?
+    if JsonDoc.member(doc, 0, "mcpServers").is_none() {
+        out = inserted(out, doc, 0, "mcpServers", "{}")?
+        created.push("mcpServers")
+    }
+    let doc = parse_file(out)?
+    let .Some(servers) = JsonDoc.member(doc, 0, "mcpServers") else { fail Unsafe { why: "its servers could not be read" } }
+    if JsonDoc.kind(doc, servers) != .Object { fail Unsafe { why: "its \"mcpServers\" is not an object" } }
+    if JsonDoc.member(doc, servers, "vein") is .Some(old) {
+        if !is_our_server(doc, out, old) { fail Unsafe { why: "it already has another MCP server named \"vein\"" } }
+        if compact(JsonDoc.raw(doc, out, old)) == compact(server) { return Edited { text: out, created } }
+        out = removed(out, doc, servers, old)?
+    }
+    let doc = parse_file(out)?
+    let .Some(servers) = JsonDoc.member(doc, 0, "mcpServers") else { fail Unsafe { why: "its servers could not be read" } }
+    out = inserted(out, doc, servers, "vein", server)?
+    Edited { text: out, created }
+}
+
+pub fn remove_claude_server(text: str, created: Vec<str>) -> str fails { Unsafe } {
+    if text.trim().is_empty() { return text.clone() }
+    let out = text.clone()
+    let doc = parse_file(out)?
+    let .Some(servers) = JsonDoc.member(doc, 0, "mcpServers") else { return out }
+    if JsonDoc.member(doc, servers, "vein") is .Some(old) {
+        if is_our_server(doc, out, old) { out = removed(out, doc, servers, old)? }
+    }
+    if created.contains("mcpServers") {
+        let doc = parse_file(out)?
+        if JsonDoc.member(doc, 0, "mcpServers") is .Some(servers) {
+            if JsonDoc.kids(doc, servers).is_empty() { out = removed(out, doc, 0, servers)? }
+        }
+    }
+    out
+}

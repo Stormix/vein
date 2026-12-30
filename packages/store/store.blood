@@ -1,0 +1,77 @@
+namespace vein.store
+
+/// The open database. Only the service holds one: on Windows a writer keeps the file locked until it closes.
+pub linear struct Store {
+    pub db: bsqlite.Database
+    pub dir: str
+}
+
+pub const LOG_KEEP_DAYS: u64 = 30
+pub const DAY_MS: u64 = 86400000
+
+pub fn data_dir() -> str needs { std.sys.Env } { vein.protocol.data_dir() }
+
+pub fn database_file(dir: str) -> str { std.path.join(dir, "vein.sqlite") }
+
+/// Full tool output that was trimmed for the agent, kept for 7 days.
+pub fn outputs_dir(dir: str) -> str { std.path.join(dir, "outputs") }
+
+pub fn logs_dir(dir: str) -> str { std.path.join(dir, "logs") }
+
+pub fn ensure(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.Fs.make_dir_all(outputs_dir(dir))?
+    std.sys.Fs.make_dir_all(logs_dir(dir))?
+}
+
+/// Opens the database under `dir` and brings its schema up to date.
+pub fn open(dir: str) -> Store needs { std.sys.Fs } fails { bsqlite.Error, std.sys.IoError, TooNew } {
+    ensure(dir)?
+    // Vein's own file: skip the full integrity pass, which grows with the database.
+    let db = bsqlite.Database.open_rw_trusted(database_file(dir))?
+    let s = Store { db, dir: dir.clone() }
+    errdefer Store.close(move s)
+    migrate(mut s)?
+    s
+}
+
+pub fn Store.close(move s: Store) needs { std.sys.Fs } {
+    let Store { db, dir: _ } = s
+    bsqlite.Database.close(move db)
+}
+
+/// Groups the writes that follow into one commit. Functions that open their own transaction
+/// (notes, undo, state, trails) cannot run in between; the log writers can.
+pub fn begin(mut s: Store) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = s.db.exec("BEGIN")?
+}
+
+pub fn commit(mut s: Store) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = s.db.exec("COMMIT")?
+}
+
+/// Undoes an unfinished group. It runs while another error is on its way out, which matters more.
+pub fn rollback(mut s: Store) needs { std.sys.Fs } {
+    if !s.db.is_in_transaction() { return }
+    let r = try s.db.exec("ROLLBACK")
+    // The connection drops an unfinished transaction when it closes.
+    if r.is_err() { return }
+}
+
+pub fn text(s: str) -> bsqlite.OwnedVal { bsqlite.OwnedVal.text(s) }
+
+pub fn int(n: u64) -> bsqlite.OwnedVal { bsqlite.OwnedVal.Int(n.to_i64()) }
+
+pub fn flag(b: bool) -> bsqlite.OwnedVal { bsqlite.OwnedVal.Int(if b { 1 } else { 0 }) }
+
+/// A text cell, empty when the cell is missing or not text.
+pub fn cell_text(rows: bsqlite.RowSet, row: u64, column: u64) -> str {
+    let .Some(v) = rows.cell(row, column) else { return "" }
+    v.as_str() ?? ""
+}
+
+pub fn cell_int(rows: bsqlite.RowSet, row: u64, column: u64) -> u64 {
+    let .Some(v) = rows.cell(row, column) else { return 0 }
+    let n = v.as_i64() ?? 0
+    if n < 0 { 0 } else { n.to_u64() }
+}

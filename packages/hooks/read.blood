@@ -1,0 +1,296 @@
+namespace vein.hooks
+
+pub const OUTLINE_MIN_LINES: u64 = 400
+pub const OUTLINE_START_LINES: u64 = 100
+/// Definitions longer than this do not pull a range open.
+pub const GROW_MAX_LINES: u64 = 400
+/// Fewer unchanged lines than this are cheaper to send again than to talk about.
+pub const UNCHANGED_MIN_LINES: u64 = 20
+pub const OUTLINE_ENTRIES_MAX: u64 = 200
+/// Room left under the read cap for the notes Vein adds.
+const NOTE_ROOM: u64 = 1000
+/// The most the outline note may take of the cap.
+const OUTLINE_NOTE_CHARS: u64 = 6000
+const CHANGED_RANGES_MAX: u64 = 5
+
+/// Lines `from` to `to`, counted from 1.
+@derive(Eq, Show, Copy)
+struct Range {
+    from: u64
+    to: u64
+}
+
+fn take_lines(lines: Vec<str>, from: u64, to: u64) -> str {
+    let out = ""
+    for i in from..to + 1 {
+        if i > from { out.push("\n") }
+        out.push(lines[i - 1])
+    }
+    out
+}
+
+/// Widens a range until it cuts no definition in half.
+fn grown(range: Range, outline: Vec<Span>, total: u64) -> Range {
+    let from = range.from
+    let to = range.to
+    for s in outline {
+        if s.start == 0 || s.end < s.start || s.end - s.start + 1 > GROW_MAX_LINES { continue }
+        if s.start < range.from && range.from <= s.end && s.start < from { from = s.start }
+        if s.start <= range.to && range.to < s.end && s.end > to { to = std.num.min(s.end, total) }
+    }
+    Range { from, to }
+}
+
+fn chars_in(lines: Vec<str>, range: Range) -> u64 {
+    let total: u64 = 0
+    for i in range.from..range.to + 1 { total += vein.output.char_count(lines[i - 1]) + 1 }
+    total
+}
+
+/// The widest range between the one asked for and the grown one that still fits in the cap,
+/// finishing the definition after the request first. Every requested line stays.
+fn fitted(asked: Range, wider: Range, lines: Vec<str>, budget: u64) -> Range {
+    let used = chars_in(lines, asked)
+    let out = asked
+    while out.to < wider.to {
+        let size = vein.output.char_count(lines[out.to]) + 1
+        if used + size > budget { break }
+        used += size
+        out.to += 1
+    }
+    while out.from > wider.from {
+        let size = vein.output.char_count(lines[out.from - 2]) + 1
+        if used + size > budget { break }
+        used += size
+        out.from -= 1
+    }
+    out
+}
+
+/// Which lines past the ones shown were read before and are different now.
+fn later_note(seen: Vec<u64>, lines: Vec<str>, start: u64, shown: u64) -> Option<str> {
+    let compared = false
+    let ranges: Vec<Range> = []
+    for i in shown..lines.len() {
+        let number = start + i
+        if number > seen.len() || seen[number - 1] == 0 { continue }
+        compared = true
+        if seen[number - 1] == fingerprint(lines[i]) { continue }
+        if ranges.len() > 0 && ranges[ranges.len() - 1].to + 1 == number {
+            let last = ranges[ranges.len() - 1]
+            last.to = number
+            ranges[ranges.len() - 1] = last
+        } else {
+            ranges.push(Range { from: number, to: number })
+        }
+    }
+    if !compared {
+        // Nothing past the lines shown was ever sent, so say that none of it was checked.
+        if seen.is_empty() { return .None }
+        return .Some("[vein: lines ${start + shown}-${start + lines.len() - 1} were not compared with anything you read.]")
+    }
+    let listed: Vec<str> = []
+    for r in ranges {
+        if listed.len() == CHANGED_RANGES_MAX {
+            listed.push("and more")
+            break
+        }
+        listed.push("${r.from}-${r.to}")
+    }
+    let found = if listed.is_empty() { "no line you read before has changed" } else { "these lines you read before have changed: ${std.text.join(listed, ", ")}" }
+    .Some("[vein: in lines ${start + shown}-${start + lines.len() - 1}, $found. Lines you have not read were not compared.]")
+}
+
+fn outline_note(outline: Vec<Span>, shown: u64, total: u64) -> str {
+    let note = "[vein: lines ${shown + 1}-$total not shown. Read a range with offset and limit. Definitions:"
+    let listed: u64 = 0
+    for s in outline {
+        if listed == OUTLINE_ENTRIES_MAX || note.len() > OUTLINE_NOTE_CHARS {
+            note.push("\n  and ${outline.len() - listed} more")
+            break
+        }
+        note.push("\n  ${s.name} ${s.start}-${s.end}")
+        listed += 1
+    }
+    note.push("]")
+    note
+}
+
+fn fingerprint(line: str) -> u64 {
+    let hash = std.hash.Xxh64.new(1)
+    std.hash.Xxh64.update(mut hash, std.bytes.of_str(line))
+    // 0 marks a line that was never sent.
+    std.num.max(std.hash.Xxh64.finish(hash), 1)
+}
+
+fn unchanged(seen: Vec<u64>, line_number: u64, line: str) -> bool {
+    line_number <= seen.len() && seen[line_number - 1] == fingerprint(line)
+}
+
+/// What a read sends back instead of its own result.
+pub struct ReadResult {
+    pub text: Option<str>
+    pub first_line: Option<u64>
+    /// The full text to keep, when lines were cut away for good.
+    pub save: Option<Save>
+}
+
+/// The rules for a file read: grow a range to whole definitions, show a long file as its
+/// start and an outline, leave out lines the conversation already has, and cap the rest.
+pub fn read_rules(tool: vein.protocol.ToolCall, facts: Facts, switches: vein.protocol.Settings, store: Store, mut session: Session) -> ReadResult {
+    let nothing = ReadResult { text: .None, first_line: .None, save: .None }
+    let .Some(text) = tool.text else { return nothing }
+    let .Some(path) = tool.files.get_cloned(0) else { return nothing }
+    // Line numbers come from the hook message and size what is stored, so absurd ones are left alone.
+    if tool.start_line > MAX_READ_LINE || (tool.total_lines > 0 && tool.start_line > tool.total_lines) { return nothing }
+    let sent = text.lines()
+    if sent.is_empty() || sent.len() > MAX_READ_LINE { return nothing }
+    let start = std.num.max(tool.start_line, 1)
+    let whole = tool.offset.is_none() && tool.limit.is_none()
+    let range = Range { from: start, to: start + sent.len() - 1 }
+    let lines = sent
+    let grew = false
+    let budget = vein.output.READ_CAP - NOTE_ROOM
+    if switches.ranges && !whole && !facts.outline.is_empty() {
+        if facts.file_text is .Some(file) {
+            let all = file.lines()
+            if range.to <= all.len() {
+                let wider = fitted(range, grown(range, facts.outline, all.len()), all, budget)
+                if wider != range {
+                    lines = []
+                    for i in wider.from..wider.to + 1 { lines.push(all[i - 1].clone()) }
+                    range = wider
+                    grew = true
+                }
+            }
+        }
+    }
+    let notes: Vec<str> = []
+    let count = lines.len()
+    let first: u64 = 0
+    let last = count
+    let outlined = switches.outline && whole && tool.total_lines > OUTLINE_MIN_LINES && !facts.outline.is_empty() && count > OUTLINE_START_LINES
+    if outlined {
+        last = 0
+        let used: u64 = 0
+        while last < OUTLINE_START_LINES {
+            used += vein.output.char_count(lines[last]) + 1
+            if used > budget - OUTLINE_NOTE_CHARS { break }
+            last += 1
+        }
+        last = std.num.max(last, 1)
+        notes.push(outline_note(facts.outline, range.from + last - 1, tool.total_lines))
+    }
+    let shown = last
+    let key = "$path:${range.from}-${range.from + last - 1}"
+    let repeated = session.take_refused(key)
+    if switches.dedupe && !repeated {
+        let seen = session.seen_lines(path)
+        let later: Option<str> = if outlined { later_note(seen, lines, range.from, shown) } else { .None }
+        let head: u64 = 0
+        while head < last && unchanged(seen, range.from + head, lines[head]) { head += 1 }
+        if head == last && last >= UNCHANGED_MIN_LINES {
+            let out = "[vein: lines ${range.from}-${range.from + last - 1} of this file are unchanged since you read them. Read them again to get the text.]"
+            for note in notes {
+                out.push("\n")
+                out.push(note)
+            }
+            if later is .Some(note) {
+                out.push("\n")
+                out.push(note)
+            }
+            // A note longer than the lines it stands for saves nothing.
+            if out.len() >= text.len() { return nothing }
+            remember(mut session.refused, key, REFUSED_MAX)
+            return ReadResult { text: .Some(out), first_line: .Some(range.from), save: .None }
+        }
+        let tail: u64 = 0
+        while head + tail < last && unchanged(seen, range.from + last - 1 - tail, lines[last - 1 - tail]) { tail += 1 }
+        if head >= UNCHANGED_MIN_LINES && head < last {
+            first = head
+            notes.push("[vein: lines ${range.from}-${range.from + head - 1} are unchanged since you read them, so they are left out.]")
+        }
+        if tail >= UNCHANGED_MIN_LINES && head < last {
+            notes.push("[vein: lines ${range.from + last - tail}-${range.from + last - 1} are unchanged since you read them, so they are left out.]")
+            last -= tail
+        }
+        if first > 0 || tail >= UNCHANGED_MIN_LINES { remember(mut session.refused, key, REFUSED_MAX) }
+        if later is .Some(note) { notes.push(note) }
+    }
+    let changed = grew || outlined || !notes.is_empty()
+    let out = take_lines(lines, first + 1, last)
+    let save: Option<Save> = .None
+    let delivered = last - first
+    if switches.trim {
+        let full = take_lines(lines, 1, count)
+        let saved = vein.output.saved_path(store.dir, full, store.now_ms)
+        let options = vein.output.Options { noise: false, max_bytes: .None, as_received: false }
+        if vein.output.trim(out, .Read, "", options, saved) is .Some(cut) {
+            delivered = std.num.min(delivered, kept_lines(out, vein.output.limit_for(.Read).head))
+            out = cut
+            changed = true
+            save = .Some(Save { path: saved, text: full })
+        }
+    }
+    for note in notes {
+        out.push("\n")
+        out.push(note)
+    }
+    // Notes longer than what they stand for save nothing.
+    if !grew && out.len() >= text.len() {
+        first = 0
+        delivered = count
+        changed = false
+    }
+    session.saw(path, range.from + first, lines, first, delivered)
+    if !changed { return nothing }
+    ReadResult { text: .Some(out), first_line: .Some(range.from + first), save }
+}
+
+/// How many whole lines of `text` fit in its first `head` characters.
+fn kept_lines(text: str, head: u64) -> u64 {
+    let chars: u64 = 0
+    let lines: u64 = 0
+    for c in text.chars() {
+        if chars == head { break }
+        chars += 1
+        if c == 10 { lines += 1 }
+    }
+    lines
+}
+
+pub const SHELL_READS_MAX: u64 = 10
+
+/// The files a call read: a Read tool's own, or those a shell command printed. Codex has no
+/// Read tool, so there every read is a command.
+pub fn read_paths(cwd: str, tool: vein.protocol.ToolCall) -> Vec<str> {
+    if tool.failed { return [] }
+    if tool.kind == .Read { return tool.files.clone() }
+    let out: Vec<str> = []
+    if tool.kind != .Shell { return out }
+    let .Some(command) = tool.command else { return out }
+    for step in vein.history.sessions.shell_steps(cwd, vein.output.unwrap_shell(command)) {
+        if step.kind != .Read || out.len() == SHELL_READS_MAX { continue }
+        // Spelled as the agent spells its folder, so it compares equal to the graph's paths.
+        let path = if cwd.contains("\\") { step.value.replace("/", "\\") } else { step.value.clone() }
+        if !out.contains(path) { out.push(path) }
+    }
+    out
+}
+
+/// A shell read cannot be replaced by an outline, so the outline is added beside it, once.
+fn outline_beside(path: str, facts: Facts, mut session: Session) -> Option<str> {
+    if facts.outline.is_empty() { return .None }
+    let total = facts.file_lines
+    let key = "outline:$path"
+    if total <= OUTLINE_MIN_LINES || session.refused.contains(key) { return .None }
+    remember(mut session.refused, key, REFUSED_MAX)
+    let note = "[vein] $path has $total lines. Read only the lines you need. Definitions:"
+    let listed: u64 = 0
+    for s in facts.outline {
+        if listed == OUTLINE_ENTRIES_MAX || note.len() > OUTLINE_NOTE_CHARS { break }
+        note.push("\n  ${s.name} ${s.start}-${s.end}")
+        listed += 1
+    }
+    .Some(note)
+}

@@ -1,0 +1,87 @@
+namespace vein.script
+
+// A script runs in its own process, so that the parent can kill it whatever the engine is doing.
+// The two talk in one JSON line per message over the child's stdin and stdout.
+
+/// The parent's first line.
+@derive(std.Json, Eq, Show)
+pub struct ChildStart {
+    pub names: Vec<str>
+    pub source: str
+}
+
+/// The parent's answer to a tool call.
+@derive(std.Json, Eq, Show)
+pub struct ChildAnswer {
+    pub text: str
+    pub failed: bool
+}
+
+/// The child's lines: `kind` is `call`, `done`, `failed`, `timeout` or `calls`.
+@derive(std.Json, Eq, Show)
+pub struct ChildMessage {
+    pub kind: str
+    pub name: str
+    pub text: str
+}
+
+fn message(kind: str, name: str, move text: str) -> ChildMessage {
+    ChildMessage { kind: kind.clone(), name: name.clone(), text }
+}
+
+struct Input {
+    held: std.bytes.Bytes
+    taken: u64
+}
+
+/// The next line of stdin, or nothing once the parent has gone.
+fn read_line(mut input: Input) -> Option<str> needs { std.sys.Stdio } {
+    let at = input.taken
+    loop {
+        while at < input.held.len() {
+            if input.held.view_of()[at] == '\n' {
+                let line = std.text.from_utf8_lossy(input.held.view_of()[input.taken..at])
+                input.taken = at + 1
+                return .Some(line)
+            }
+            at += 1
+        }
+        if (std.sys.Stdio.read_in(mut input.held) ?? 0) == 0 { return .None }
+    }
+}
+
+fn send(move line: ChildMessage) -> bool needs { std.sys.Stdio } {
+    let text = std.json.encode(line)
+    text.push("\n")
+    (try std.sys.Stdio.write_out(text)).is_ok()
+}
+
+/// The child's whole life: one script, then exit. It has no way to reach a file or a socket.
+pub fn child() -> u8 needs { Engine, std.sys.Stdio } {
+    let input = Input { held: std.bytes.Bytes.new(), taken: 0 }
+    let .Some(first) = read_line(mut input) else { return 1 }
+    let parsed: Option<ChildStart> = try std.json.decode(first)
+    let .Some(request) = parsed else { return 1 }
+    let (running, step) = start(request.names, request.source, Limits.default())
+    let last = converse(running, move step, mut input)
+    close(move running)
+    if send(last) { 0 } else { 1 }
+}
+
+fn converse(running: Script, move first: Step, mut input: Input) -> ChildMessage needs { Engine, std.sys.Stdio } {
+    loop (step: Step = first) {
+        match step {
+            .Call { name, arguments } => {
+                if !send(message("call", name, arguments.clone())) { break message("failed", "", "the caller went away") }
+                let .Some(line) = read_line(mut input) else { break message("failed", "", "the caller went away") }
+                let parsed: Option<ChildAnswer> = try std.json.decode(line)
+                let .Some(answer) = parsed else { break message("failed", "", "the caller sent an unreadable answer") }
+                continue(resume(running, answer.text, answer.failed))
+            }
+            .Done { output } => break message("done", "", output.clone()),
+            .Failed { message: why } => break message("failed", "", why.clone()),
+            .TimedOut { printed } => break message("timeout", "", printed.clone()),
+            .TooManyCalls { printed } => break message("calls", "", printed.clone()),
+        }
+    }
+}

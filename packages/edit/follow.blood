@@ -1,0 +1,44 @@
+namespace vein.edit
+
+pub const MAX_LEFTOVER_FILES: u64 = 30
+
+/// What a rename left to look for, and where.
+pub struct Renamed {
+    pub root: str
+    pub old: str
+    pub new: str
+    /// A file the rename changed, which sets the folder and file type to search.
+    pub file: str
+}
+
+fn extension_of(path: str) -> str {
+    let parts = path.split(".")
+    if parts.len() < 2 { "" } else { parts[parts.len() - 1].clone() }
+}
+
+/// Lines still using the old name, in up to 30 files of the same type as `renamed.file` in its
+/// folder. `listing` is that folder's file paths.
+pub fn leftovers(renamed: Renamed, listing: Vec<str>) -> Vec<vein.lsp.Location> needs { std.sys.Fs } {
+    let out: Vec<vein.lsp.Location> = []
+    if renamed.old == renamed.new { return out }
+    let ext = extension_of(renamed.file)
+    let checked: u64 = 0
+    for entry in listing {
+        if checked >= MAX_LEFTOVER_FILES { break }
+        if extension_of(entry) != ext { continue }
+        checked += 1
+        let path = vein.lsp.full_path(renamed.root, entry)
+        let content = std.sys.Fs.read_text(path) catch {
+            std.sys.IoError { .. } => continue,
+            std.Malformed { .. } => continue,
+        }
+        let lines = lines_of(content)
+        for i in 0..lines.len() {
+            if words(lines[i].clone()).contains(renamed.old) {
+                let column: u64 = try { lines[i].find(renamed.old)? + 1 } catch { std.NotFound { .. } => 1 }
+                out.push(vein.lsp.Location { file: vein.lsp.short_path(renamed.root, path), line: i + 1, column })
+            }
+        }
+    }
+    out
+}

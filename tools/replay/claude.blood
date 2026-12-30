@@ -1,0 +1,229 @@
+namespace vein.replay
+
+struct Asked {
+    name: str
+    input: str
+}
+
+/// What Claude Code's transcript records, in order.
+pub struct ClaudeReader {
+    pub items: Vec<Item>
+    asked: Map<str, Asked>
+    /// Where each request's cost sits, since one reply spans several lines.
+    requests: Map<str, u64>
+    pub bad_lines: u64
+}
+
+pub fn ClaudeReader.new() -> ClaudeReader {
+    ClaudeReader { items: [], asked: Map.new(), requests: Map.new(), bad_lines: 0 }
+}
+
+pub fn read_claude(text: str) -> ClaudeReader {
+    let reader = ClaudeReader.new()
+    for line in text.lines() {
+        if line.trim().is_empty() { continue }
+        let r = try claude_line(line, mut reader)
+        if r.is_err() { reader.bad_lines += 1 }
+    }
+    reader
+}
+
+pub fn family(model: str) -> str {
+    for name in ["opus", "sonnet", "haiku", "fable"] {
+        if model.contains(name) { return name.clone() }
+    }
+    "other"
+}
+
+fn claude_line(line: str, mut reader: ClaudeReader) fails { std.json.Bad } {
+    let c = std.json.Cursor.new(line)
+    let kind = c.str_or("type", "")?
+    if kind == "system" {
+        if c.str_or("subtype", "")? == "compact_boundary" { reader.items.push(.Compact) }
+        return
+    }
+    if kind != "assistant" && kind != "user" { return }
+    let .Some(message) = c.opt_field("message")? else { return }
+    if kind == "assistant" { request(message, mut reader)? }
+    let .Some(content) = message.opt_field("content")? else { return }
+    let typed = kind == "user" && !c.bool_or("isMeta", false)? && !c.bool_or("isSidechain", false)? && !c.bool_or("isCompactSummary", false)?
+    if content.kind()? is .Str {
+        if typed { add_prompt(c, content.as_str()?, mut reader)? }
+        return
+    }
+    let text = ""
+    let calls: Vec<Call> = []
+    let items = content
+    while items.next_elem()? is .Some(item) {
+        let what = item.str_or("type", "")?
+        if kind == "assistant" && what == "text" {
+            text.push(item.str_or("text", "")?)
+            text.push("\n")
+        } else if kind == "assistant" && what == "tool_use" {
+            let input = if item.opt_field("input")? is .Some(v) { vein.harness.raw_text(v)? } else { "{}" }
+            let name = item.str_or("name", "")?
+            typed_lines(input, mut text)?
+            let file = if name == "Read" { vein.harness.string_at(input, "file_path") ?? "" } else { "" }
+            calls.push(Call { input: input.clone(), file })
+            reader.asked.insert(item.str_or("id", "")?, Asked { name, input })
+        } else if typed && what == "text" {
+            add_prompt(c, item.str_or("text", "")?, mut reader)?
+        } else if kind == "user" && what == "tool_result" {
+            tool_result(c, item, mut reader)?
+        }
+    }
+    if kind == "assistant" && (!text.is_empty() || !calls.is_empty()) {
+        reader.items.push(.Reply(Reply { text, calls }))
+    }
+}
+
+/// Text in angle brackets is added by the agent or its app, not typed.
+fn add_prompt(line: std.json.Cursor, text: str, mut reader: ClaudeReader) fails { std.json.Bad } {
+    let t = text.trim()
+    if t.is_empty() || t.starts_with("<") || t.starts_with("[Request interrupted") { return }
+    reader.items.push(.Prompt(Prompt { cwd: line.str_or("cwd", "")?, text: vein.history.sessions.strip_images(t) }))
+}
+
+/// The string values of a tool input, such as the text an edit expects to find.
+fn typed_lines(input: str, mut text: str) fails { std.json.Bad } {
+    let fields = std.json.Cursor.new(input)
+    if fields.kind()? is .Object {} else { return }
+    while fields.next_field()? is .Some(f) {
+        if f.value.kind()? is .Str {
+            text.push(f.value.as_str()?)
+            text.push("\n")
+        }
+    }
+}
+
+fn request(message: std.json.Cursor, mut reader: ClaudeReader) fails { std.json.Bad } {
+    let model = message.str_or("model", "")?
+    if model == "<synthetic>" { return }
+    let .Some(usage) = message.opt_field("usage")? else { return }
+    let units = vein.planuse.claude_units(
+        usage.u64_or("input_tokens", 0)?,
+        usage.u64_or("cache_creation_input_tokens", 0)?,
+        usage.u64_or("cache_read_input_tokens", 0)?,
+        usage.u64_or("output_tokens", 0)?,
+    )
+    let id = message.str_or("id", "")?
+    if reader.requests.lookup(id) is .Some(at) {
+        // Later lines of one reply repeat its usage, with the output grown.
+        if reader.items.get_view(at) is .Some(item) {
+            if item is .Request(q) {
+                if units > q.units { reader.items[at] = .Request(Request { group: family(model), units }) }
+            }
+        }
+        return
+    }
+    reader.requests.insert(id, reader.items.len())
+    reader.items.push(.Request(Request { group: family(model), units }))
+}
+
+/// The text of a result without its images.
+fn shown_text(item: std.json.Cursor) -> str fails { std.json.Bad } {
+    let .Some(content) = item.opt_field("content")? else { return "" }
+    let text = if content.kind()? is .Str {
+        content.as_str()?
+    } else {
+        vein.harness.blocks(vein.harness.raw_text(content)?)?.text
+    }
+    vein.history.sessions.strip_images(text)
+}
+
+fn tool_result(line: std.json.Cursor, item: std.json.Cursor, mut reader: ClaudeReader) fails { std.json.Bad } {
+    let id = item.str_or("tool_use_id", "")?
+    let asked = reader.asked.remove(id)
+    let .Some(call) = asked else { return }
+    let shown = shown_text(item)?
+    let failed = item.bool_or("is_error", false)?
+    let kind = vein.harness.claude.tool_kind(call.name)
+    let response = if failed { "" } else { response_of(line, item, kind, call.input, shown)? }
+    let hook = "{"
+    vein.harness.push_field(mut hook, "hook_event_name", if failed { "PostToolUseFailure" } else { "PostToolUse" })
+    vein.harness.push_field(mut hook, "session_id", line.str_or("sessionId", "replay")?)
+    vein.harness.push_field(mut hook, "cwd", line.str_or("cwd", "")?)
+    vein.harness.push_field(mut hook, "tool_name", call.name)
+    vein.harness.push_field(mut hook, "tool_use_id", id)
+    vein.harness.push_raw(mut hook, "tool_input", call.input)
+    if failed {
+        vein.harness.push_field(mut hook, "error", shown)
+    } else if !response.is_empty() {
+        vein.harness.push_raw(mut hook, "tool_response", response)
+    }
+    hook.push("}")
+    reader.items.push(.Result(Result { id, mode: .Direct, bucket: Bucket.of(kind), visible: vein.output.char_count(shown), hook }))
+}
+
+/// The hook's `tool_response`: the structured result the transcript kept, or one rebuilt from
+/// what the model was shown, because subagent transcripts keep only that.
+fn response_of(line: std.json.Cursor, item: std.json.Cursor, kind: vein.protocol.ToolKind, input: str, shown: str) -> str fails { std.json.Bad } {
+    if kind == .Mcp {
+        return if item.opt_field("content")? is .Some(v) { vein.harness.raw_text(v)? } else { "" }
+    }
+    if line.opt_field("toolUseResult")? is .Some(v) {
+        if v.kind()? is .Object { return vein.harness.raw_text(v)? }
+    }
+    if kind == .Shell {
+        let out = "{"
+        vein.harness.push_field(mut out, "stdout", shown)
+        vein.harness.push_field(mut out, "stderr", "")
+        out.push("}")
+        out
+    } else if kind == .Read {
+        unnumbered(shown)
+    } else if kind == .Search {
+        let mode = vein.harness.string_at(input, "output_mode") ?? "files_with_matches"
+        let out = "{"
+        vein.harness.push_field(mut out, "mode", mode)
+        if mode == "files_with_matches" {
+            vein.harness.push_raw(mut out, "filenames", std.json.encode(found_files(shown)))
+        } else {
+            vein.harness.push_field(mut out, "content", shown)
+        }
+        out.push("}")
+        out
+    } else if kind == .List {
+        let out = "{"
+        vein.harness.push_raw(mut out, "filenames", std.json.encode(found_files(shown)))
+        out.push("}")
+        out
+    } else {
+        ""
+    }
+}
+
+fn found_files(shown: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in shown.lines() {
+        if line.is_empty() || line.starts_with("Found ") { continue }
+        out.push(line.clone())
+    }
+    out
+}
+
+/// A `Read` result rebuilt from its numbered lines, or empty when it is not numbered text.
+fn unnumbered(shown: str) -> str {
+    let content = ""
+    let first: u64 = 0
+    let last: u64 = 0
+    for line in shown.lines() {
+        let found: Option<u64> = try line.find("\t")
+        let .Some(tab) = found else { break }
+        let number: Option<u64> = try std.num.parse_u64(line[0..tab].trim())
+        let .Some(n) = number else { break }
+        if first == 0 { first = n } else { content.push("\n") }
+        content.push(line[tab + 1..line.len()])
+        last = n
+    }
+    if first == 0 { return "" }
+    let file = "{"
+    vein.harness.push_field(mut file, "content", content)
+    vein.harness.push_raw(mut file, "startLine", "$first")
+    vein.harness.push_raw(mut file, "totalLines", "$last")
+    file.push("}")
+    let out = "{\"type\":\"text\",\"file\":"
+    out.push(file)
+    out.push("}")
+    out
+}

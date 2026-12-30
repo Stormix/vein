@@ -1,0 +1,114 @@
+namespace vein.memory
+
+// Lessons from past sessions, in three steps so that the database is only held for short moments:
+// find what is new, read a transcript with nothing held, and keep what it showed.
+
+/// Older sessions have faded out of every lesson, so they are neither read nor kept.
+pub const TRAIL_KEEP_DAYS: u64 = 90
+/// Files one prompt word or search is remembered to lead to.
+const WORD_FILES: u64 = 3
+
+fn oldest_kept(now_ms: u64) -> u64 {
+    let keep = TRAIL_KEEP_DAYS * vein.store.DAY_MS
+    if now_ms > keep { now_ms - keep } else { 0 }
+}
+
+/// The transcripts that are new or have grown since they were read. Also forgets what faded.
+pub fn unread(mut s: vein.store.Store, files: Vec<vein.history.sessions.SessionFile>, now_ms: u64) -> Vec<vein.history.sessions.SessionFile> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let oldest = oldest_kept(now_ms)
+    vein.store.forget_trails(mut s, oldest)?
+    let mined = vein.store.mined(mut s)?
+    files.filter { f => f.modified_ms >= oldest && mined.lookup(f.path) != .Some(f.size) }
+}
+
+/// What one transcript showed. `project` is empty when it belongs to none.
+pub struct Trail {
+    pub project: str
+    pub session: str
+    pub rows: Vec<vein.store.TrailRow>
+}
+
+/// Where a session worked: the folder its paths are under, and the project they count for. The two
+/// differ in a Git worktree.
+pub struct Checkout {
+    pub folder: str
+    pub project: str
+}
+
+pub fn trail_of(session: vein.history.sessions.Session, place: Checkout, at_ms: u64) -> Trail {
+    let rows: Vec<vein.store.TrailRow> = []
+    for o in vein.history.sessions.observe(session, place.folder) {
+        rows.push(vein.store.TrailRow { kind: o.kind.name(), a: o.a.clone(), b: o.b.clone(), session: session.id.clone(), at_ms })
+    }
+    Trail { project: project_key(place.project), session: session.id.clone(), rows }
+}
+
+/// Keeps a trail and marks its transcript as read.
+pub fn keep_trail(mut s: vein.store.Store, trail: Trail, file: vein.history.sessions.SessionFile) needs { std.sys.Fs } fails { bsqlite.Error } {
+    vein.store.save_trails(mut s, trail.project, trail.session, trail.rows, file.path, file.size)?
+}
+
+/// A file past sessions point at, and how many of them.
+@derive(Eq, Show)
+pub struct Pointer {
+    pub file: str
+    pub sessions: u64
+}
+
+@derive(Eq, Show)
+pub struct FileLessons {
+    /// Read before this file was edited, or read together with it.
+    pub before: Option<Pointer>
+    pub together: Option<Pointer>
+    /// Had to be edited too, after this file was.
+    pub skipped: Option<Pointer>
+}
+
+/// Everything past sessions taught about one project, ready to look up.
+pub struct Lessons {
+    pub files: Map<str, FileLessons>
+    /// Files a prompt word or a search led to, by word.
+    pub words: Map<str, Vec<str>>
+}
+
+/// Everything kept about a project.
+pub fn seen_in(mut s: vein.store.Store, project: str) -> Vec<vein.history.sessions.Seen> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let seen: Vec<vein.history.sessions.Seen> = []
+    for row in vein.store.trails(mut s, project_key(project))? {
+        if vein.history.sessions.LessonKind.parse(row.kind) is .Some(kind) {
+            seen.push(vein.history.sessions.Seen { kind, a: row.a.clone(), b: row.b.clone(), session: row.session.clone(), at_ms: row.at_ms })
+        }
+    }
+    seen
+}
+
+/// The strongest lesson of each kind for every file. `pairs` are the files Git says change together.
+pub fn lessons_from(seen: Vec<vein.history.sessions.Seen>, pairs: Vec<vein.history.Pair>, now_ms: u64) -> Lessons {
+    let out = Lessons { files: Map.new(), words: Map.new() }
+    for l in vein.history.sessions.lessons(seen, pairs, now_ms) {
+        match l.kind {
+            .ReadBeforeEdit | .SkippedPartner => point(mut out.files, l.a, l.kind, l.b, l.sessions),
+            .ReadTogether => {
+                point(mut out.files, l.a, l.kind, l.b, l.sessions)
+                point(mut out.files, l.b, l.kind, l.a, l.sessions)
+            }
+            .SearchLed | .PromptWord => {
+                let led: Vec<str> = out.words.remove(l.a) ?? []
+                if led.len() < WORD_FILES && !led.contains(l.b) { led.push(l.b.clone()) }
+                out.words.insert(l.a.clone(), led)
+            }
+            .EditedTogether => {}
+        }
+    }
+    out
+}
+
+/// Lessons come strongest first, so the first one stays.
+fn point(mut files: Map<str, FileLessons>, file: str, kind: vein.history.sessions.LessonKind, other: str, sessions: u64) {
+    let known = files.remove(file) ?? FileLessons { before: .None, together: .None, skipped: .None }
+    let pointer: Option<Pointer> = .Some(Pointer { file: other.clone(), sessions })
+    if kind == .ReadBeforeEdit && known.before.is_none() { known.before = pointer }
+    else if kind == .ReadTogether && known.together.is_none() { known.together = pointer }
+    else if kind == .SkippedPartner && known.skipped.is_none() { known.skipped = pointer }
+    files.insert(file.clone(), known)
+}

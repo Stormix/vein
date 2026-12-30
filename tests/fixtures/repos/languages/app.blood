@@ -1,0 +1,22 @@
+namespace shop
+
+pub const LIMIT: u64 = 3
+
+pub struct Cart {
+    pub items: Vec<str>
+}
+
+/// Adds an item. A `{` in text does not count.
+pub fn Cart.add(mut c: Cart, item: str) {
+    c.items.push(clean("{ ${item}"))
+}
+
+fn clean(
+    text: str,
+) -> str {
+    text.trim().clone()
+}
+
+test "an item is added" {
+    let c = Cart { items: [] }
+}

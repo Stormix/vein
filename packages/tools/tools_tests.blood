@@ -1,0 +1,28 @@
+namespace vein.tools
+
+fn init(root: str) needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    for a in ["-C", root.clone(), "init", "-q"] { std.sys.arg(mut cmd, a) }
+    let ran: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    assert ran.is_some()
+}
+
+test "a path outside the project, into .git or by another name is refused" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein paths")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path().clone()
+        init(root)
+        std.sys.Fs.make_dir_all(std.path.join(root, "in side"))?
+        let cmd = std.sys.command("cmd")
+        for a in ["/c", "mklink", "/J", std.path.join(root, "link").replace("/", "\\"), tmp.path().replace("/", "\\")] { std.sys.arg(mut cmd, a) }
+        cmd.stdout = .Capture
+        let made: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+        assert made.is_some()
+        for path in ["../x", "a/../../x", "C:/other/a", "/etc/passwd", ":(top)a", "GIT~1/config", ".git", ".GIT/config", "link", "link/x", ".. "] {
+            assert (try project_path(root, path)).is_err()
+        }
+        assert project_path(root, "./in side")? == "in side"
+        std.sys.Fs.remove(std.path.join(root, "link"))?
+    }
+}

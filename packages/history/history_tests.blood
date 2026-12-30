@@ -1,0 +1,102 @@
+namespace vein.history
+
+fn commit(subject: str, move files: Vec<str>) -> Commit { Commit { subject: subject.clone(), files } }
+
+fn near(a: f64, b: f64) -> bool { a - b < 0.000001 && b - a < 0.000001 }
+
+test "pair factor follows the score" {
+    assert factor(1.0) == 1.0 && factor(2.5) == 1.0 && factor(0.3) == 0.6 && factor(0.0) == 0.25 && factor(-1.0) == 0.25
+}
+
+test "older commits count less, by exp of the distance over 115" {
+    assert DECAY == 115.0
+    let h = build([commit("one", ["a.ts"]), commit("two", ["b.ts"]), commit("three", ["a.ts"])])
+    assert near(churn(h, "a.ts"), 1.0 + (0.0 - 2.0 / 115.0f64).exp())
+    assert near(churn(h, "b.ts"), (0.0 - 1.0 / 115.0f64).exp())
+    assert h.max_churn == churn(h, "a.ts")
+}
+
+test "only the last 2500 commits are read" {
+    assert MAX_COMMITS == 2500
+    let commits: Vec<Commit> = []
+    for _ in 0..2600 { commits.push(commit("work", ["a.ts"])) }
+    assert build(commits).total == 2500
+}
+
+test "bulk commits, releases and bumps are skipped" {
+    let many: Vec<str> = []
+    for i in 0..21 { many.push("f$i.ts") }
+    assert skipped(commit("big change", move many))
+    assert skipped(commit("release 1.2.0", ["a.ts"]))
+    assert skipped(commit("v2.0.1", ["a.ts"]))
+    assert skipped(commit("chore(deps): update tokio", ["a.ts"]))
+    assert skipped(commit("Bump serde from 1.0 to 1.1", ["a.ts"]))
+    assert !skipped(commit("verify input", ["a.ts"]))
+}
+
+test "a commit that is 80 percent lockfiles and manifests is skipped from 4 files" {
+    assert skipped(commit("update", ["package.json", "bun.lock", "app/package.json", "Cargo.lock", "a.ts"]))
+    assert !skipped(commit("update", ["package.json", "bun.lock", "Cargo.lock", "a.ts"]))
+    assert !skipped(commit("update", ["package.json", "bun.lock", "Cargo.lock"]))
+}
+
+test "the pair score is the log of pair times total over the two counts" {
+    let h = build([
+        commit("a", ["a.ts", "b.ts"]), commit("b", ["a.ts", "b.ts"]), commit("c", ["a.ts", "c.ts"]),
+        commit("d", ["d.ts"]),
+    ])
+    let pairs = pairs_for(h, "a.ts")
+    assert pairs.len() == 1 && MIN_PAIR_COUNT == 2
+    assert pairs[0].b == "b.ts" && pairs[0].count == 2
+    assert near(pairs[0].score, (8.0f64 / 6.0).ln())
+    assert near(pairs[0].weighted, 1.0 + (0.0 - 1.0 / 115.0f64).exp())
+}
+
+test "bug-fix history counts only repairs, with a slower decay" {
+    assert BUGFIX_DECAY == 1000.0
+    let h = build([commit("add feature", ["a.ts"]), commit("Fix crash on start", ["a.ts"]), commit("prefix names", ["a.ts"])])
+    assert near(bugfix_churn(h, "a.ts"), (0.0 - 1.0 / 1000.0f64).exp())
+    assert is_fix("a regression in parsing") && !is_fix("debug output")
+}
+
+test "a rename seen as it happens keeps the history" {
+    let h = build([commit("a", ["old.ts", "b.ts"]), commit("b", ["old.ts", "b.ts"])])
+    rename(mut h, "old.ts", "new.ts")
+    assert churn(h, "old.ts") == 0.0 && churn(h, "new.ts") > 1.9
+    assert pairs_for(h, "b.ts")[0].b == "new.ts"
+}
+
+test "vendored folders are recognised anywhere in a path" {
+    assert is_vendored(".repos/x/a.ts") && is_vendored("web/node_modules/y/i.js")
+    assert !is_vendored("src/vendor.ts") && !is_vendored("vendor.ts")
+}
+
+test "subjects in other alphabets or with broken bytes are read without failing" {
+    assert is_fix("café: fix crème") && !is_fix("café — prefix") && is_fix("ÉFIX fix")
+    let broken = std.text.from_utf8_slice([99, 97, 102]) ?? ""
+    broken.push("é")
+    assert !is_fix(broken) && !skipped(commit(broken, ["a.ts"]))
+}
+
+test "release and bump subjects are matched whole, and fix words by their stem" {
+    for subject in ["1.2.3", "v2.0.0-rc.1", "chore(main): release 1.2.3", "Update dependency react to v19", "release: v3.1", "Release 2.0.0 (#41)", "chore(deps): update serde"] {
+        assert skipped(commit(subject, ["a.ts"]))
+    }
+    for subject in ["release lock on drop", "v8 isolate cleanup", "bump allocator rewrite", "version the wire format"] {
+        assert !skipped(commit(subject, ["a.ts"]))
+    }
+    assert is_fix("parser crashed on empty input") && is_fix("two bugs in resolve") && is_fix("fixing the lock")
+    assert !is_fix("add test fixtures") && !is_fix("debugging output")
+}
+
+test "vendored folders are recognised whatever their case" {
+    assert is_vendored("Vendor/x.ts") && is_vendored("ios/Third_Party/y.m") && is_vendored("NODE_MODULES/z.js")
+}
+
+test "a rename onto a name already in the log merges the two histories" {
+    let h = build([commit("after the rename", ["new.ts", "b.ts"]), commit("before", ["old.ts", "b.ts"]), commit("before", ["old.ts", "b.ts"])])
+    rename(mut h, "old.ts", "new.ts")
+    let pairs = pairs_for(h, "b.ts")
+    assert pairs.len() == 1 && pairs[0].b == "new.ts" && pairs[0].count == 3
+    assert churn(h, "old.ts") == 0.0 && churn(h, "new.ts") > 2.9
+}

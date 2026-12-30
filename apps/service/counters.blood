@@ -1,0 +1,54 @@
+namespace vein.service
+
+// What `vein stats` shows. Kept in `stats.json` in the data folder, so it outlives the service.
+
+fn stats_file(dir: str) -> str { std.path.join(dir, "stats.json") }
+
+fn load_stats(dir: str) -> vein.protocol.Stats needs { std.sys.Fs, std.sys.Clock } {
+    let text = std.sys.Fs.read_text(stats_file(dir)) ?? ""
+    let decoded: Option<vein.protocol.Stats> = try std.json.decode(text)
+    let since = std.time.format_rfc3339(std.time.Timestamp { ns: std.time.wall_ns() })
+    decoded ?? vein.protocol.Stats { since, trimmed: [], searches_answered: 0, hints_given: 0, hints_followed: 0, notes_recalled: 0 }
+}
+
+/// Adds what one hook's answer saved or gave, and says whether there was anything to add.
+fn count(counted: std.sync.Mutex<vein.protocol.Stats>, event: vein.protocol.HookEvent, decision: vein.protocol.HookDecision, notes: u64) -> bool {
+    let context: str = decision.add_context.clone() ?? ""
+    let answered = context.contains("[vein] Answered from")
+    let recalled: u64 = if context.contains("[vein] Notes from earlier work") { notes } else { 0 }
+    let trimmed = decision.replace_output.is_some()
+    if !answered && !trimmed && recalled == 0 { return false }
+    counted.with { mut s =>
+        if answered { s.searches_answered += 1 }
+        s.notes_recalled += recalled
+        if trimmed {
+            if event.tool is .Some(tool) {
+                if decision.replace_output is .Some(after) {
+                    let before: str = tool.text.clone() ?? tool.output.clone() ?? ""
+                    add_trim(mut s, tool.name, before.len(), after.len())
+                }
+            }
+        }
+    }
+    true
+}
+
+fn add_trim(mut s: vein.protocol.Stats, tool: str, before: u64, after: u64) {
+    for i in 0..s.trimmed.len() {
+        if s.trimmed[i].tool != tool { continue }
+        s.trimmed[i].results += 1
+        s.trimmed[i].chars_before += before
+        s.trimmed[i].chars_after += after
+        return
+    }
+    s.trimmed.push(vein.protocol.Trimmed { tool: tool.clone(), results: 1, chars_before: before, chars_after: after })
+}
+
+/// The counts, with the hint numbers the hook rules keep.
+fn stats_json(counted: std.sync.Mutex<vein.protocol.Stats>, hints: vein.hooks.Follow) -> str {
+    counted.with { mut s =>
+        s.hints_given = hints.shown
+        s.hints_followed = hints.followed
+        std.json.encode(s)
+    }
+}

@@ -1,0 +1,194 @@
+namespace vein.tools
+
+/// The longest one git command may run.
+const CALL_TIMEOUT_NS: u64 = 20000000000
+const CANCEL_POLL_NS: u64 = 50000000
+const MATCHES_PER_FILE: u64 = 50
+const LINE_BYTES: u64 = 300
+
+/// The matching lines of one file.
+@derive(Eq, Show)
+pub struct FileHits {
+    pub file: str
+    pub lines: Vec<str>
+}
+
+/// Reads the output of `git grep -n -z`: `file NUL line NUL text`, one match per line.
+pub fn parse_hits(output: str) -> Vec<FileHits> {
+    let out: Vec<FileHits> = []
+    for row in output.lines() {
+        let parts = row.split("\0")
+        if parts.len() < 3 { continue }
+        let text = parts[2].trim()
+        let short = text[0..text.floor_char_boundary(std.num.min(text.len(), LINE_BYTES))].clone()
+        let hit = "${parts[0]}:${parts[1]}: $short"
+        let n = out.len()
+        if n > 0 && out[n - 1].file == parts[0] {
+            out[n - 1].lines.push(hit)
+        } else {
+            out.push(FileHits { file: parts[0].clone(), lines: [hit] })
+        }
+    }
+    out
+}
+
+/// Files the graph ranks higher come first; among equals, more matches, then the path.
+pub fn order_hits(move hits: Vec<FileHits>, ranked: Vec<vein.graph.RankedFile>) -> Vec<FileHits> {
+    let scores: Map<str, f64> = Map.new()
+    for r in ranked { scores.insert(r.path.clone(), r.score) }
+    hits.sort_by({ a, b =>
+        let left = scores.lookup(a.file) ?? 0.0
+        let right = scores.lookup(b.file) ?? 0.0
+        if left > right { .Less }
+        else if left < right { .Greater }
+        else if a.lines.len() > b.lines.len() { .Less }
+        else if a.lines.len() < b.lines.len() { .Greater }
+        else { a.file.cmp(b.file) }
+    })
+    hits
+}
+
+fn render_hits(hits: Vec<FileHits>) -> str {
+    let out: Vec<str> = []
+    for h in hits {
+        for l in h.lines { out.push(l.clone()) }
+    }
+    if out.is_empty() { "no matches" } else { std.text.join(out, "\n") }
+}
+
+/// Settings of the user's or the repository's that would change what git prints.
+const GIT_PINNED: str = "core.fsmonitor=false core.quotepath=false core.pager=cat color.ui=false color.grep=false grep.column=false grep.lineNumber=false grep.fullName=false grep.patternType=default grep.extendedRegexp=false submodule.recurse=false"
+
+/// Runs git in `root`, killing it at the deadline or on a cancel. Exit 1 with nothing on stderr is
+/// git's "no match". Git's own commands cannot be replaced by the user's aliases.
+fn git(gate: Gate, root: str, args: Vec<str>, until: Until) -> str needs { std.sys.Process, std.sys.Clock } fails { Failure } {
+    let cmd = std.sys.command("git")
+    for a in ["-C", root.clone(), "--no-pager", "--literal-pathspecs"] { std.sys.arg(mut cmd, a) }
+    for setting in GIT_PINNED.split(" ") {
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, setting)
+    }
+    for a in args { std.sys.arg(mut cmd, a) }
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true }
+    let child = try { std.sys.spawn_io(cmd, options)? } catch {
+        std.sys.IoError { .. } => fail Failure { why: "git could not be run" }
+    }
+    let out = std.bytes.Bytes.new()
+    let problem = ""
+    loop {
+        if halted(gate, until.call) {
+            problem = "the call was cancelled"
+            break
+        }
+        if std.sys.Clock.now() >= until.deadline {
+            problem = "the search took too long; narrow it with `path` or use a simpler pattern"
+            break
+        }
+        let read: Result<u64, std.sys.IoError> = try child.read_stdout_within(mut out, CANCEL_POLL_NS)
+        match read {
+            .Ok(n) => { if n == 0 { break } }
+            .Err(e) => {
+                if !(e.kind is .TimedOut) {
+                    problem = "git's output could not be read"
+                    break
+                }
+            }
+        }
+    }
+    if !problem.is_empty() {
+        std.sys.IoChild.abort(move child)
+        fail Failure { why: problem }
+    }
+    let ended = try { std.sys.IoChild.close(move child)? } catch {
+        std.sys.IoError { .. } => fail Failure { why: "git did not finish" }
+    }
+    let clean = match ended.status {
+        .Code { code } => code == 0,
+        .Signal { .. } | .Unknown => false,
+    }
+    if !clean && !ended.stderr.trim().is_empty() { fail Failure { why: "git: ${ended.stderr.trim()}" } }
+    let text = std.text.from_utf8_lossy(out.view_of())
+    "$text${ended.stdout}"
+}
+
+struct Query {
+    pattern: str
+    path: str
+    regex: bool
+    ignore_case: bool
+}
+
+fn search(host: Host, root: str, query: Query, ranked: Vec<vein.graph.RankedFile>, wanted: u64, until: Until) -> str needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Failure } {
+    if query.pattern.contains("\0") { fail Failure { why: "the pattern cannot hold a NUL byte" } }
+    let args: Vec<str> = ["grep", "-n", "-z", "-I", "--untracked", "--no-color", "--max-count=${MATCHES_PER_FILE}"]
+    args.push(if query.regex { "-E" } else { "-F" })
+    if query.ignore_case { args.push("-i") }
+    args.push("-e")
+    args.push(query.pattern.clone())
+    args.push("--")
+    args.push(query.path.clone())
+    let output = git(host.gate, root, args, until)?
+    let hits = checked_hits(root, order_hits(parse_hits(output), ranked), wanted)
+    render_hits(hits_by_use(small_model(host), query.pattern, hits))
+}
+
+/// Drops files that a junction or link took out of the project, which git follows. Only as many
+/// files are looked at as the caller can be shown: the rest lies past the cut.
+fn checked_hits(root: str, hits: Vec<FileHits>, wanted: u64) -> Vec<FileHits> needs { std.sys.Fs } {
+    let folders: Map<str, bool> = Map.new()
+    let kept: Vec<FileHits> = []
+    let shown: u64 = 0
+    for hit in hits {
+        if shown <= wanted {
+            if !folder_stays(root, mut folders, vein.protocol.folder_of(hit.file)) { continue }
+            let entry: Option<std.sys.Stat> = try std.sys.Fs.lstat(std.path.join(root, hit.file))
+            if entry is .Some(st) {
+                if st.kind is .Symlink { continue }
+            }
+            for l in hit.lines { shown += characters(l) + 1 }
+        }
+        kept.push(hit.clone())
+    }
+    kept
+}
+
+fn characters(text: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b < 128 || b >= 192 { n += 1 }
+    }
+    n
+}
+
+fn folder_stays(root: str, mut known: Map<str, bool>, folder: str) -> bool needs { std.sys.Fs } {
+    if folder.is_empty() { return true }
+    if known.lookup(folder) is .Some(stays) { return stays }
+    let stays = (try project_path(root, folder)).is_ok()
+    known.insert(folder.clone(), stays)
+    stays
+}
+
+fn list_folder(gate: Gate, root: str, path: str, until: Until) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Failure } {
+    let output = git(gate, root, ["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", path.clone()], until)?
+    let prefix = if path == "." { "" } else { "$path/" }
+    let folders: Set<str> = Set.new()
+    let files: Vec<str> = []
+    let known: Map<str, bool> = Map.new()
+    for full in output.split("\0") {
+        if full.is_empty() || !folder_stays(root, mut known, vein.protocol.folder_of(full)) { continue }
+        let name = if full.starts_with(prefix) { full[prefix.len()..full.len()].clone() } else { full.clone() }
+        let slash: Option<u64> = try name.find("/")
+        if slash is .Some(at) {
+            let folder = "${name[0..at]}/"
+            let _ = folders.insert(folder)
+        } else {
+            files.push(name)
+        }
+    }
+    files.sort()
+    let out: Vec<str> = []
+    for f in folders.items_view() { out.push(f.clone()) }
+    for f in files { out.push(f.clone()) }
+    if out.is_empty() { "nothing there" } else { std.text.join(out, "\n") }
+}

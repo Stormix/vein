@@ -1,0 +1,185 @@
+namespace vein.checks
+
+@derive(std.Json, Eq, Show, Copy)
+pub enum CheckKind { Test, Lint, Build }
+
+/// A command and the folder, relative to the project root, to run it in (`""` for the root).
+@derive(std.Json, Eq, Show)
+pub struct Check {
+    pub kind: CheckKind
+    pub command: Vec<str>
+    pub dir: str
+}
+
+fn slashed(path: str) -> str {
+    let p = path.replace("\\", "/")
+    if p.len() > 1 && p.ends_with("/") { p[0..p.len() - 1].clone() } else { p }
+}
+
+fn join(dir: str, name: str) -> str {
+    if dir.is_empty() { name.clone() } else { "$dir/$name" }
+}
+
+fn parent_of(dir: str) -> str {
+    slashed(vein.protocol.folder_of(dir))
+}
+
+fn leaf(path: str) -> str {
+    let cut = parent_of(path).len()
+    if cut == 0 { path.clone() } else { path[cut + 1..path.len()].clone() }
+}
+
+fn has(root: str, dir: str, name: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists("$root/${join(dir, name)}") catch { std.sys.IoError { .. } => false }
+}
+
+fn read(root: str, dir: str, name: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text("$root/${join(dir, name)}") ?? ""
+}
+
+/// The nearest folder from `from` up to the root that holds `name`.
+fn up_to(root: str, from: str, name: str) -> Option<str> needs { std.sys.Fs } {
+    loop (dir: str = from.clone()) {
+        if has(root, dir, name) { break .Some(dir.clone()) }
+        if dir.is_empty() { break .None }
+        continue(parent_of(dir))
+    }
+}
+
+struct Node {
+    manager: str
+    scripts: Map<str, str>
+    packages: Set<str>
+}
+
+fn add_keys(object: std.json.Cursor, mut out: Map<str, str>) fails { std.json.Bad } {
+    let fields = object
+    loop {
+        let .Some(field) = fields.next_field()? else { break }
+        let key = std.text.from_utf8_slice(field.key_raw) catch { std.Malformed { .. } => "?" }
+        let value = field.value
+        let text: str = if value.kind()? is .Str { value.as_str()? } else { "" }
+        out.insert(key, text)
+    }
+}
+
+fn manager_of(root: str, dir: str) -> str needs { std.sys.Fs } {
+    if up_to(root, dir, "bun.lock").is_some() || up_to(root, dir, "bun.lockb").is_some() { "bun" }
+    else if up_to(root, dir, "pnpm-lock.yaml").is_some() { "pnpm" }
+    else if up_to(root, dir, "yarn.lock").is_some() { "yarn" }
+    else { "npm" }
+}
+
+fn node_project(root: str, dir: str) -> Node needs { std.sys.Fs } {
+    let scripts: Map<str, str> = Map.new()
+    let deps: Map<str, str> = Map.new()
+    let bytes = std.bytes.of_str(read(root, dir, "package.json"))
+    try {
+        let json = std.json.Cursor.new(bytes.view_of())
+        if json.opt_field("scripts")? is .Some(found) { add_keys(found, mut scripts)? }
+        for section in ["dependencies", "devDependencies"] {
+            if json.opt_field(section)? is .Some(found) { add_keys(found, mut deps)? }
+        }
+    } catch {
+        // A broken package.json leaves only what the lock file and tsconfig say.
+        std.json.Bad { .. } => scripts.insert("", ""),
+    }
+    let packages: Set<str> = Set.new()
+    for name in deps.keys_view() {
+        let _ = packages.insert(name.clone())
+    }
+    Node { manager: manager_of(root, dir), scripts, packages }
+}
+
+/// Runs a tool installed in the project, without downloading it.
+fn exec(manager: str, tool: Vec<str>) -> Vec<str> {
+    let command: Vec<str> = if manager == "bun" { ["bun", "x"] }
+        else if manager == "pnpm" { ["pnpm", "exec"] }
+        else if manager == "yarn" { ["yarn"] }
+        else { ["npx", "--no-install"] }
+    for part in tool {
+        command.push(part.clone())
+    }
+    command
+}
+
+fn script(node: Node, name: str) -> str {
+    node.scripts.lookup(name) ?? ""
+}
+
+fn check_of(kind: CheckKind, move command: Vec<str>, dir: str) -> Check {
+    Check { kind, command, dir: dir.clone() }
+}
+
+fn detect_node(root: str, dir: str, mut out: Vec<Check>) needs { std.sys.Fs } {
+    if !has(root, dir, "package.json") { return }
+    let node = node_project(root, dir)
+    let manager = node.manager.clone()
+    if !script(node, "test").is_empty() {
+        out.push(check_of(.Test, [manager.clone(), "run", "test"], dir))
+    } else if node.packages.contains("vitest") {
+        out.push(check_of(.Test, exec(manager, ["vitest", "run"]), dir))
+    } else if node.packages.contains("jest") {
+        out.push(check_of(.Test, exec(manager, ["jest"]), dir))
+    }
+    if !script(node, "lint").is_empty() {
+        out.push(check_of(.Lint, [manager.clone(), "run", "lint"], dir))
+    } else if node.packages.contains("@biomejs/biome") {
+        out.push(check_of(.Lint, exec(manager, ["biome", "check", "."]), dir))
+    } else if node.packages.contains("eslint") {
+        out.push(check_of(.Lint, exec(manager, ["eslint", "."]), dir))
+    }
+    if !script(node, "build").is_empty() {
+        out.push(check_of(.Build, [manager.clone(), "run", "build"], dir))
+    } else if !script(node, "typecheck").is_empty() {
+        out.push(check_of(.Build, [manager.clone(), "run", "typecheck"], dir))
+    } else if has(root, dir, "tsconfig.json") {
+        out.push(check_of(.Build, exec(manager, ["tsc", "--noEmit"]), dir))
+    }
+}
+
+fn python_runner(root: str, dir: str) -> Vec<str> needs { std.sys.Fs } {
+    if up_to(root, dir, "uv.lock").is_some() { ["uv", "run", "pytest"] } else { ["python", "-m", "pytest"] }
+}
+
+fn is_python(root: str, dir: str) -> bool needs { std.sys.Fs } {
+    for name in ["pyproject.toml", "setup.py", "setup.cfg", "requirements.txt", "pytest.ini"] {
+        if has(root, dir, name) { return true }
+    }
+    false
+}
+
+fn detect_others(root: str, dir: str, mut out: Vec<Check>) needs { std.sys.Fs } {
+    if has(root, dir, "Cargo.toml") {
+        out.push(check_of(.Test, ["cargo", "test"], dir))
+        out.push(check_of(.Lint, ["cargo", "clippy"], dir))
+        out.push(check_of(.Build, ["cargo", "build"], dir))
+    }
+    if has(root, dir, "go.mod") {
+        out.push(check_of(.Test, ["go", "test", "./..."], dir))
+        out.push(check_of(.Lint, ["go", "vet", "./..."], dir))
+        out.push(check_of(.Build, ["go", "build", "./..."], dir))
+    }
+    if is_python(root, dir) {
+        out.push(check_of(.Test, python_runner(root, dir), dir))
+        let project = read(root, dir, "pyproject.toml")
+        if project.contains("[tool.ruff") || has(root, dir, "ruff.toml") {
+            out.push(check_of(.Lint, ["ruff", "check", "."], dir))
+        }
+        if project.contains("[build-system]") { out.push(check_of(.Build, ["uv", "build"], dir)) }
+    }
+    if has(root, dir, "workspace.blood") || has(root, dir, "package.blood") {
+        out.push(check_of(.Test, ["blood", "test"], dir))
+        out.push(check_of(.Lint, ["blood", "lint"], dir))
+        out.push(check_of(.Build, ["blood", "check"], dir))
+    }
+}
+
+/// How the project at `root` tests, lints and builds.
+pub fn detect(root: str) -> Vec<Check> needs { std.sys.Fs } {
+    let out: Vec<Check> = []
+    let top = slashed(root)
+    detect_node(top, "", mut out)
+    detect_others(top, "", mut out)
+    out
+}

@@ -1,0 +1,65 @@
+namespace vein.harness
+
+/// The new tokens an agent has used so far: input that was not read from the prompt cache, plus
+/// output. `.None` when its transcript cannot be read or records no usage. `agent_id` names a Claude
+/// Code subagent, whose transcript lies in a folder beside its parent's; a Codex subagent has its own
+/// `transcript_path`.
+pub fn tokens_used(agent: vein.protocol.Agent, transcript_path: str, agent_id: Option<str>) -> Option<u64> needs { std.sys.Fs } {
+    let path = transcript_path.clone()
+    if agent == .Claude {
+        if agent_id is .Some(id) {
+            if !path.ends_with(".jsonl") { return .None }
+            path = "${path[0..path.len() - 6]}/subagents/agent-$id.jsonl"
+        }
+    }
+    let read: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(text) = read else { return .None }
+    match agent {
+        .Claude => claude_tokens(text),
+        .Codex => codex_tokens(text),
+    }
+}
+
+/// Claude Code writes a line per content block, each repeating its message's usage so far.
+fn claude_tokens(text: str) -> Option<u64> {
+    let by_message: Map<str, u64> = Map.new()
+    for line in text.lines() {
+        if !line.contains("\"usage\"") { continue }
+        let found: Option<(str, u64)> = try claude_line(line)
+        if found is .Some(one) {
+            if !one.0.is_empty() { by_message.insert(one.0.clone(), one.1) }
+        }
+    }
+    if by_message.len() == 0 { return .None }
+    let total: u64 = 0
+    for id in by_message.keys_view() { total = std.u64.saturating_add(total, by_message.lookup(id) ?? 0) }
+    .Some(total)
+}
+
+fn claude_line(line: str) -> (str, u64) fails { std.json.Bad } {
+    let none: (str, u64) = ("", 0)
+    let .Some(message) = std.json.Cursor.new(line).opt_field("message")? else { return none }
+    let .Some(usage) = message.opt_field("usage")? else { return none }
+    let used = usage.u64_or("input_tokens", 0)? + usage.u64_or("cache_creation_input_tokens", 0)? + usage.u64_or("output_tokens", 0)?
+    (message.str_or("id", "")?, used)
+}
+
+/// Codex writes running totals, so the last one holds the answer.
+fn codex_tokens(text: str) -> Option<u64> {
+    let last: Option<u64> = .None
+    for line in text.lines() {
+        if !line.contains("\"total_token_usage\"") { continue }
+        let found: Option<Option<u64>> = try codex_line(line)
+        if (found ?? .None) is .Some(n) { last = .Some(n) }
+    }
+    last
+}
+
+fn codex_line(line: str) -> Option<u64> fails { std.json.Bad } {
+    let .Some(payload) = std.json.Cursor.new(line).opt_field("payload")? else { return .None }
+    let .Some(info) = payload.opt_field("info")? else { return .None }
+    let .Some(total) = info.opt_field("total_token_usage")? else { return .None }
+    let input = total.u64_or("input_tokens", 0)?
+    let cached = total.u64_or("cached_input_tokens", 0)?
+    .Some(input.saturating_sub(cached) + total.u64_or("output_tokens", 0)?)
+}

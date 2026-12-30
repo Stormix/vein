@@ -1,0 +1,239 @@
+namespace vein.review
+
+// Reading a reviewer's reply. Every doubt is a fail: a failed review must never read as a pass.
+
+pub const MAX_ANSWER_CHARS: u64 = 100000
+pub const MAX_JSON_DEPTH: u64 = 16
+pub const MAX_SUMMARY_CHARS: u64 = 1000
+pub const MAX_FINDINGS: u64 = 20
+pub const MAX_CONSEQUENCE_CHARS: u64 = 500
+pub const MAX_PATH_CHARS: u64 = 300
+pub const MAX_REVIEW_ID_CHARS: u64 = 100
+pub const NO_VERDICT: str = "no verdict"
+
+@derive(std.Json, Eq, Show)
+pub struct Finding {
+    pub file: str
+    pub line: u64
+    pub consequence: str
+}
+
+/// `review` is the id the brief asked the reviewer to repeat. `missing` marks a reply that held no
+/// single clear verdict.
+@derive(std.Json, Eq, Show)
+pub struct Verdict {
+    pub pass: bool
+    pub summary: str
+    pub progress: str
+    pub changed: str
+    pub findings: Vec<Finding>
+    pub review: str
+    pub missing: bool
+}
+
+pub fn no_verdict(why: str) -> Verdict {
+    Verdict { pass: false, summary: why.clone(), progress: "", changed: "", findings: [], review: "", missing: true }
+}
+
+/// The verdict in a reply. Only top-level JSON objects count, with or without prose around them.
+/// The reply is a fail when verdicts disagree, a key repeats, a verdict does not parse, or `"pass":`
+/// appears anywhere outside the verdicts that were read. A finding with a consequence is a fail.
+pub fn verdict(text: str) -> Verdict {
+    if text.len() > MAX_ANSWER_CHARS { return no_verdict(NO_VERDICT) }
+    let found: Vec<Verdict> = []
+    loop (i: u64 = 0) {
+        if i >= text.len() { break }
+        // Braces in prose or code are not JSON: an object opens with a quoted key.
+        if text.byte(i) != '{' || !quote_follows(text, i + 1) { continue(i + 1) }
+        let .Some(end) = closing_brace(text, i) else { break }
+        if read_verdict(text[i..end + 1].clone()) is .Some(v) { found.push(v) }
+        continue(end + 1)
+    }
+    // Each verdict holds exactly one `"pass":`, so any other one is something left unread.
+    if found.is_empty() || pass_keys(text) != found.len() { return no_verdict(NO_VERDICT) }
+    let last = found[found.len() - 1].clone()
+    let blocking = false
+    for v in found {
+        if v.pass != last.pass { return no_verdict(NO_VERDICT) }
+        for f in v.findings {
+            if !f.consequence.trim().is_empty() {
+                blocking = true
+                if !contains_finding(last.findings, f) && last.findings.len() < MAX_FINDINGS { last.findings.push(f.clone()) }
+            }
+        }
+    }
+    if blocking { last.pass = false }
+    last
+}
+
+fn contains_finding(all: Vec<Finding>, one: Finding) -> bool {
+    for f in all {
+        if f == one { return true }
+    }
+    false
+}
+
+fn is_space(b: u8) -> bool { b == ' ' || b == '\n' || b == '\r' || b == '\t' }
+
+fn skip_space(text: str, from: u64) -> u64 {
+    let i = from
+    while i < text.len() && is_space(text.byte(i)) { i += 1 }
+    i
+}
+
+fn quote_follows(text: str, from: u64) -> bool {
+    let i = skip_space(text, from)
+    i < text.len() && text.byte(i) == '"'
+}
+
+fn pass_keys(text: str) -> u64 {
+    let count: u64 = 0
+    loop (from: u64 = 0) {
+        let at: Option<u64> = try text.find_from("\"pass\"", from)
+        let .Some(i) = at else { break }
+        let after = skip_space(text, i + 6)
+        if after < text.len() && text.byte(after) == ':' { count += 1 }
+        continue(i + 6)
+    }
+    count
+}
+
+/// The `}` that closes the `{` at `open`, skipping braces inside JSON strings.
+fn closing_brace(text: str, open: u64) -> Option<u64> {
+    let depth: u64 = 0
+    let quoted = false
+    loop (i: u64 = open) {
+        if i >= text.len() { break .None }
+        let b = text.byte(i)
+        if quoted {
+            if b == '\\' { continue(i + 2) }
+            if b == '"' { quoted = false }
+        } else if b == '"' {
+            quoted = true
+        } else if b == '{' {
+            depth += 1
+        } else if b == '}' {
+            depth -= 1
+            if depth == 0 { break .Some(i) }
+        }
+        continue(i + 1)
+    }
+}
+
+/// No object in `value` repeats a key, and nothing nests deeper than `MAX_JSON_DEPTH`. Escaped keys
+/// could hide a repeat, so they are refused too. The cursor reads lazily, so visiting every value is also
+/// what refuses bad syntax.
+fn unambiguous(value: std.json.Cursor, depth: u64) -> bool fails { std.json.Bad } {
+    if depth > MAX_JSON_DEPTH { return false }
+    match value.kind()? {
+        .Object => {
+            let members = value
+            let keys: Vec<str> = []
+            loop {
+                let .Some(member) = members.next_field()? else { break }
+                let key = std.text.from_utf8_slice(member.key_raw) ?? "\\"
+                if key.contains("\\") || keys.contains(key) { return false }
+                keys.push(key)
+                if !unambiguous(member.value, depth + 1)? { return false }
+            }
+            true
+        }
+        .Array => {
+            let items = value
+            loop {
+                let .Some(item) = items.next_elem()? else { break }
+                if !unambiguous(item, depth + 1)? { return false }
+            }
+            true
+        }
+        _ => true,
+    }
+}
+
+/// Only `pass` is required: a reviewer that leaves out an empty field still gave a verdict.
+fn read_verdict(object: str) -> Option<Verdict> {
+    try {
+        let c = std.json.Cursor.new(object)
+        if !unambiguous(c, 0)? { return .None }
+        let pass = c.field("pass")?.as_bool()?
+        let v: Option<Verdict> = .Some(Verdict {
+            pass,
+            summary: capped(loose_text(c, "summary")?, MAX_SUMMARY_CHARS),
+            progress: capped(loose_text(c, "progress")?, MAX_SUMMARY_CHARS),
+            changed: capped(loose_text(c, "changed")?, MAX_SUMMARY_CHARS),
+            findings: read_findings(c)?,
+            review: capped(loose_text(c, "review")?, MAX_REVIEW_ID_CHARS),
+            missing: false,
+        })
+        v
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+/// A list of objects is the asked shape. A list of strings, or a string, is read as consequences.
+fn read_findings(c: std.json.Cursor) -> Vec<Finding> fails { std.json.Bad } {
+    let out: Vec<Finding> = []
+    let .Some(value) = c.opt_field("findings")? else { return out }
+    let kind = value.kind()?
+    if kind is .Null { return out }
+    if !(kind is .Array) {
+        let said = loose_text(c, "findings")?
+        if !means_none(said) { out.push(Finding { file: "", line: 0, consequence: capped(said, MAX_CONSEQUENCE_CHARS) }) }
+        return out
+    }
+    let items = value
+    loop {
+        if out.len() >= MAX_FINDINGS { break }
+        let .Some(item) = items.next_elem()? else { break }
+        if item.kind()? is .Object {
+            out.push(Finding {
+                file: capped(loose_text(item, "file")?, MAX_PATH_CHARS),
+                line: loose_line(item)?,
+                consequence: capped(loose_text(item, "consequence")?, MAX_CONSEQUENCE_CHARS),
+            })
+        } else {
+            let said = if item.kind()? is .Str { item.as_str()? } else { raw_text(item)? }
+            if !means_none(said) { out.push(Finding { file: "", line: 0, consequence: capped(said, MAX_CONSEQUENCE_CHARS) }) }
+        }
+    }
+    out
+}
+
+fn means_none(said: str) -> bool {
+    let word = lower(said.trim().clone())
+    word.is_empty() || word == "none" || word == "none." || word == "n/a" || word == "no findings"
+}
+
+fn capped(text: str, max: u64) -> str {
+    if text.len() <= max { return text.clone() }
+    text[0..text.floor_char_boundary(max)].clone()
+}
+
+/// Reviewers don't keep to strings: a list is joined, and anything else is kept as written.
+fn loose_text(c: std.json.Cursor, key: str) -> str fails { std.json.Bad } {
+    let .Some(value) = c.opt_field(key)? else { return "" }
+    match value.kind()? {
+        .Str => value.as_str()?,
+        .Null => "",
+        .Array => {
+            let items = value
+            let parts: Vec<str> = []
+            loop {
+                let .Some(item) = items.next_elem()? else { break }
+                if item.kind()? is .Str { parts.push(item.as_str()?) } else { parts.push(raw_text(item)?) }
+            }
+            std.text.join(parts, "; ")
+        }
+        _ => raw_text(value)?,
+    }
+}
+
+fn raw_text(value: std.json.Cursor) -> str fails { std.json.Bad } {
+    std.text.from_utf8_slice(value.raw()?) ?? ""
+}
+
+/// A line may come as a number or as text such as "12". 0 when it is neither.
+fn loose_line(item: std.json.Cursor) -> u64 fails { std.json.Bad } {
+    std.num.parse_u64(loose_text(item, "line")?) ?? 0
+}

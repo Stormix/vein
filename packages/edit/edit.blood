@@ -1,0 +1,116 @@
+namespace vein.edit
+
+/// One file as it was and as it is now. `before` is empty for a new file and `after` for a removed
+/// one.
+@derive(std.Json, Eq, Show)
+pub struct Change {
+    pub file: str
+    pub before: str
+    pub after: str
+    pub created: bool
+    pub deleted: bool
+    /// Where the file was before the edit moved it, empty when it stayed put.
+    pub moved_from: str = ""
+}
+
+/// A definition, named the way the agent names it.
+@derive(std.Json, Eq, Show)
+pub struct Target {
+    pub root: str
+    pub file: str
+    pub name: str
+}
+
+/// Why an edit was not made. Nothing was written unless the message says so.
+@derive(Eq, Show)
+pub struct Refused { pub what: str }
+
+fn refused(u: vein.lsp.Unavailable) -> Refused {
+    Refused { what: u.reason() }
+}
+
+/// Refuses a file that writing would damage: a link, which would be replaced, or a read-only file.
+fn writable(path: str) needs { std.sys.Fs } fails { Refused } {
+    let found: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(path)
+    if found is .Ok(stat) {
+        if stat.kind is .Symlink { fail Refused { what: "$path is a link, so it was not written" } }
+        // Virtual file systems report no mode at all.
+        if stat.mode != 0 && (stat.mode & 128) == 0 { fail Refused { what: "$path is read-only" } }
+    }
+}
+
+fn there(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+}
+
+fn move_file_on_disk(from: str, to: str) needs { std.sys.Fs } fails { Refused } {
+    try {
+        std.sys.Fs.make_dir_all(vein.protocol.folder_of(to))?
+        std.sys.Fs.rename(from, to)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail Refused { what: "cannot move $from to $to: ${std.sys.IoKind.message(kind)}" },
+    }
+}
+
+/// Carries one change out.
+fn make(c: Change) needs { std.sys.Fs } fails { Refused } {
+    if c.moved_from.is_empty() {
+        write_state(c.file, c.new_content())?
+    } else {
+        move_file_on_disk(c.moved_from, c.file)?
+        if c.before != c.after { write_state(c.file, .Some(c.after.clone()))? }
+    }
+}
+
+/// Puts one change back, whether it was carried out fully, partly or not at all.
+fn unmake(c: Change) needs { std.sys.Fs } fails { Refused } {
+    if c.moved_from.is_empty() {
+        if read_file(c.file)? != c.old() { write_state(c.file, c.old())? }
+        return
+    }
+    if !there(c.file) { return }
+    if c.before != c.after { write_state(c.file, .Some(c.before.clone()))? }
+    move_file_on_disk(c.file, c.moved_from)?
+}
+
+fn read_file(path: str) -> Option<str> needs { std.sys.Fs } fails { Refused } {
+    let there = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+    if !there { return .None }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => fail Refused { what: "cannot read $path: ${std.sys.IoKind.message(kind)}" },
+        std.Malformed { .. } => fail Refused { what: "$path is not UTF-8 text" },
+    }
+    .Some(text)
+}
+
+fn write_state(path: str, content: Option<str>) needs { std.sys.Fs } fails { Refused } {
+    try {
+        match content {
+            .Some(text) => {
+                std.sys.Fs.make_dir_all(vein.protocol.folder_of(path))?
+                std.sys.write_text(path, text)?
+            }
+            .None => if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? },
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => fail Refused { what: "cannot write $path: ${std.sys.IoKind.message(kind)}" },
+    }
+}
+
+fn change_of(file: str, before: Option<str>, after: Option<str>) -> Change {
+    Change {
+        file: file.clone(),
+        created: before.is_none(),
+        deleted: after.is_none(),
+        before: before.clone() ?? "",
+        after: after.clone() ?? "",
+    }
+}
+
+fn Change.old(c: Change) -> Option<str> {
+    if c.created { .None } else { .Some(c.before.clone()) }
+}
+
+fn Change.new_content(c: Change) -> Option<str> {
+    if c.deleted { .None } else { .Some(c.after.clone()) }
+}

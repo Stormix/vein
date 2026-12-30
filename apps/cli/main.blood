@@ -1,0 +1,191 @@
+namespace vein.cli
+
+const STDIN_MAX_BYTES: u64 = 67108864
+const START_WAIT_NS: u64 = 5000000000
+const STOP_WAIT_NS: u64 = 3000000000
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.sys.FsSys, std.tasks.PoolTasks } { command_line(std.os.args()) }
+}
+
+/// Runs one command line. Claude Code and Codex read exit 2 from a hook as "stop the tool",
+/// so nothing here may return it, however the program was called.
+fn command_line(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
+    let command = args.get_cloned(0) ?? ""
+    if command == "hook" {
+        hook(args.get_cloned(1) ?? "")
+        0
+    } else if command == "service" {
+        service(args.get_cloned(1) ?? "")
+    } else if command == "install" {
+        install(args)
+    } else if command == "uninstall" {
+        uninstall(args)
+    } else if command == "stats" {
+        stats()
+    } else if command == "mcp" {
+        mcp()
+    } else if command == "version" {
+        say("vein ${vein.protocol.version()}")
+        0
+    } else {
+        std.sys.Stdio.eprintln("usage: vein hook <claude|codex> | vein service <start|stop|status> | vein mcp | vein install | vein uninstall | vein stats | vein version")
+        1
+    }
+}
+
+fn say(line: str) needs { std.sys.Stdio, std.sys.Env } {
+    let text = line.clone()
+    text.push("\n")
+    print(text)
+}
+
+fn print(text: str) needs { std.sys.Stdio, std.sys.Env } {
+    try { std.sys.Stdio.write_out(text)? } catch { std.sys.IoError { .. } => note("stdout is closed") }
+}
+
+fn service(action: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Process } {
+    let dir = vein.protocol.data_dir()
+    if action == "status" {
+        status(dir)
+    } else if action == "start" {
+        start(dir)
+    } else if action == "stop" {
+        stop(dir)
+    } else if action == "host" {
+        host()
+    } else {
+        std.sys.Stdio.eprintln("usage: vein service <start|stop|status>")
+        1
+    }
+}
+
+fn ping(dir: str) -> Option<vein.protocol.Pong> needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let result: Option<str> = try call(dir, vein.protocol.METHOD_PING, "{}", HOOK_BUDGET_NS)
+    let Option.Some(text) = result else { return .None }
+    try std.json.decode(text)
+}
+
+fn status(dir: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    if ping(dir) is .Some(pong) {
+        say("running: version ${pong.version}, pid ${pong.pid}, up ${pong.uptime_ms / 1000} s, ${pong.hooks_seen} hooks seen")
+        0
+    } else {
+        say("stopped")
+        1
+    }
+}
+
+fn start(dir: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Process } {
+    if ping(dir).is_some() { return status(dir) }
+    if start_through_task(dir) is .Some(code) { return code }
+    let program = std.sys.Env.var_non_empty("VEIN_SERVICE") ?? service_program()
+    let cmd = std.sys.command(program)
+    let log = std.path.join(dir, "logs/service.log")
+    try { std.sys.Fs.make_dir_all(std.path.join(dir, "logs"))? } catch { std.sys.IoError { path, .. } => note("could not create $path") }
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .File { path: log, append: true }, own_group: false, reset_sigpipe: false, detached: true }
+    let child = try { std.sys.spawn_io(cmd, options)? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("vein: could not start $program")
+            return 1
+        }
+    }
+    match std.sys.IoChild.detach(move child) {
+        .Ok(_) => {}
+        .Err(std.sys.IoDetachError { child: stuck, .. }) => {
+            std.sys.IoChild.abort(move stuck)
+            std.sys.Stdio.eprintln("vein: could not detach $program")
+            return 1
+        }
+    }
+    let deadline = std.sys.Clock.now() + START_WAIT_NS
+    while std.sys.Clock.now() < deadline {
+        if ping(dir).is_some() { return status(dir) }
+        std.sys.Clock.sleep(std.time.millis(25))
+    }
+    std.sys.Stdio.eprintln("vein: the service did not come up")
+    1
+}
+
+/// The service program sits beside this one. Started by bare name, both are on PATH together.
+fn service_program() -> str needs { std.sys.Env } {
+    let own = (std.os.argv0_bytes() ?? std.bytes.Bytes.new()).to_str() ?? "vein"
+    let folder = vein.protocol.folder_of(own)
+    if folder.is_empty() { "vein-service" } else { std.path.join(folder, "vein-service.exe") }
+}
+
+fn stop(dir: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Process } {
+    let running: Option<vein.protocol.ServiceInfo> = try read_info(dir)
+    let worker: u64 = if running is .Some(info) { info.pid } else { 0 }
+    let asked: Option<str> = try call(dir, vein.protocol.METHOD_SHUTDOWN, "{}", HOOK_BUDGET_NS)
+    if asked.is_none() { note("the service did not take the stop request") }
+    let deadline = std.sys.Clock.now() + STOP_WAIT_NS
+    while std.sys.Clock.now() < deadline {
+        if !(std.sys.Fs.exists(vein.protocol.service_file(dir)) ?? false) { break }
+        std.sys.Clock.sleep(std.time.millis(25))
+    }
+    let ended = end_leftovers(dir, worker)
+    let file = vein.protocol.service_file(dir)
+    if ended.own || ended.others > 0 {
+        // What was just ended could not remove its own file.
+        if std.sys.Fs.exists(file) ?? false {
+            try { std.sys.Fs.remove(file)? } catch { std.sys.IoError { path, .. } => note("could not remove $path") }
+        }
+        let how = if ended.own { "stopped by force, because it did not close in time" } else { "stopped" }
+        say(if ended.others > 0 { "$how, and ended ${ended.others} older service process${if ended.others == 1 { "" } else { "es" }} left over" } else { how })
+        return 0
+    }
+    if !(std.sys.Fs.exists(file) ?? false) {
+        say("stopped")
+        return 0
+    }
+    std.sys.Stdio.eprintln("vein: the service did not stop")
+    1
+}
+
+/// What had to be ended by force.
+@derive(Copy)
+struct Ended {
+    /// The service that was just asked to stop, or the process that watches over it.
+    own: bool
+    others: u64
+}
+
+/// How long processes get to close by themselves, in tenths of a second.
+const CLOSE_TENTHS: u64 = 40
+
+/// Ends every service process of this data folder that is still there after a while: those that noted
+/// themselves under `pids/`, and those running the copy of the program installed in the folder.
+/// `worker` is the process that was asked to stop.
+fn end_leftovers(dir: str, worker: u64) -> Ended needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    let pids = std.path.join(dir, "pids")
+    let entries = try { std.sys.Fs.list(pids)? } catch { std.sys.IoError { .. } => [] }
+    let noted: Vec<str> = []
+    for entry in entries {
+        let number: Option<u64> = try std.num.parse_u64(entry.name)
+        if number is .Some(n) { noted.push("$n") }
+    }
+    let installed = "${dir.replace("/", "\\")}\\bin\\".replace("'", "''")
+    // The parent is looked up first: it is known only while the worker is there. The rest close by themselves.
+    let found = "Get-CimInstance Win32_Process -Filter \"Name='vein-service.exe'\" | Where-Object { $$ids -contains $$_.ProcessId -or ($$_.ExecutablePath -and $$_.ExecutablePath.StartsWith('$installed', 'OrdinalIgnoreCase')) }"
+    let script = "$$ids = @(${std.text.join(noted, ",")}); $$all = @($found); $$own = @($worker) + @($$all | Where-Object { $$_.ProcessId -eq $worker } | ForEach-Object { $$_.ParentProcessId }); for ($$i = 0; $$i -lt $CLOSE_TENTHS -and @(Get-Process -Id $$all.ProcessId -ErrorAction SilentlyContinue).Count; $$i++) { Start-Sleep -Milliseconds 100 }; $found | ForEach-Object { Stop-Process -Id $$_.ProcessId -Force -ErrorAction SilentlyContinue; if ($$own -contains $$_.ProcessId) { 'own' } else { 'other' } }"
+    let cmd = std.sys.command("powershell")
+    for a in ["-NoProfile", "-NonInteractive", "-Command"] { std.sys.arg(mut cmd, a) }
+    std.sys.arg(mut cmd, script)
+    cmd.stdout = .Capture
+    let output = try { std.sys.Process.run(cmd)? } catch {
+        std.sys.IoError { .. } | std.sys.Nonzero { .. } => {
+            note("could not look for leftover service processes")
+            return Ended { own: false, others: 0 }
+        }
+    }
+    for entry in entries {
+        try { std.sys.Fs.remove(std.path.join(pids, entry.name))? } catch { std.sys.IoError { path, .. } => note("could not remove $path") }
+    }
+    let ended = Ended { own: false, others: 0 }
+    for line in output.stdout.lines() {
+        if line.trim() == "own" { ended.own = true }
+        if line.trim() == "other" { ended.others += 1 }
+    }
+    ended
+}

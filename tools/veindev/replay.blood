@@ -1,0 +1,9 @@
+namespace veindev
+
+/// The replay is its own program, `tools/replay`, because it links the grammars, and this
+/// one has to build before they are downloaded.
+pub fn replay(args: Vec<str>) -> bool needs { std.sys.Process, std.sys.Stdio } {
+    let argv: Vec<str> = ["blood", "run", "--release", "vein.replay.main", "--"]
+    for i in 1..args.len() { argv.push(args[i].clone()) }
+    passes(argv)
+}

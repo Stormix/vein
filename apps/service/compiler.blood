@@ -1,0 +1,140 @@
+namespace vein.service
+
+// Blood files are read through the Blood compiler: it says what a file really defines, and what
+// other files can see. Its store lives in the data folder, never in the project.
+
+const BLOOD_LOAD_NS: u64 = 180000000000
+const BLOOD_MAP_NS: u64 = 60000000000
+const MAX_MAP_FILES: u64 = 100
+
+@derive(std.Json)
+struct Signature {
+    name: str
+    file: str
+    kind: str
+    sig: str
+}
+
+/// Offline, so that opening a project never downloads a toolchain or a package it names.
+fn offline_env() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    for pair in std.sys.Env.vars() {
+        if pair.0 != "BLOOD_OFFLINE" { out.push("${pair.0}=${pair.1}") }
+    }
+    out.push("BLOOD_OFFLINE=1")
+    out
+}
+
+/// How often a running compiler is checked against the service being told to stop.
+const BLOOD_CHECK_NS: u64 = 50000000
+
+/// Runs the compiler and returns what it printed. It is ended when the service stops, because its
+/// first look at a project takes seconds.
+fn blood(index: std.sync.Mutex<Index>, store: str, root: str, args: Vec<str>, timeout_ns: u64) -> Option<str> needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let cmd = std.sys.command("blood")
+    std.sys.arg(mut cmd, "--db")
+    std.sys.arg(mut cmd, store)
+    for a in args { std.sys.arg(mut cmd, a) }
+    cmd.cwd = root.clone()
+    cmd.env = .Some(offline_env())
+    let printed = "$store.out"
+    // Its own group, so that ending it also ends what it started.
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .File { path: printed.clone(), append: false }, stderr: .Null, own_group: true, reset_sigpipe: true }
+    let out: Option<str> = try {
+        std.sys.Fs.make_dir_all(vein.protocol.folder_of(store.replace("\\", "/")))?
+        let child = std.sys.spawn_io(cmd, options)?
+        let deadline = std.sys.Clock.now() + timeout_ns
+        let exit: Option<std.sys.Exit> = loop {
+            let done: Option<std.sys.Exit> = child.wait_within(BLOOD_CHECK_NS) ?? .None
+            if done.is_some() { break done }
+            let stopping = index.with { mut s => s.stopping }
+            if stopping || std.sys.Clock.now() >= deadline { break .None }
+        }
+        if exit != .Some(.Code { code: 0 }) {
+            std.sys.IoChild.abort(move child)
+            return .None
+        }
+        let _ = std.sys.IoChild.close_exit(move child)?
+        std.sys.Fs.read_text(printed)?
+    }
+    out
+}
+
+fn signatures(text: str) -> Option<Vec<Signature>> fails { std.json.Bad } {
+    let top = std.json.Cursor.new(text)
+    let .Some(list) = top.opt_field("sigs")? else { return .None }
+    let out: Vec<Signature> = []
+    let elements = list
+    while elements.next_elem()? is .Some(item) {
+        out.push(Signature {
+            name: item.str_or("name", "")?, file: item.str_or("file", "")?, kind: item.str_or("kind", "")?,
+            sig: item.str_or("sig", "")?,
+        })
+    }
+    .Some(out)
+}
+
+fn leaf_name(name: str) -> str {
+    let cut = loop (i: u64 = name.len()) {
+        if i == 0 || name.byte(i - 1) == '.' { break i }
+        continue(i - 1)
+    }
+    name[cut..name.len()].clone()
+}
+
+/// Keeps the definitions the compiler knows, with its visibility. Tests have names the
+/// compiler spells differently, so they stay as found.
+fn refine(mut record: vein.graph.FileRecord, known: Vec<Signature>) {
+    let kept: Vec<vein.grammars.Definition> = []
+    for d in record.definitions {
+        let found: Option<u64> = loop (i: u64 = 0) {
+            if i >= known.len() { break .None }
+            if known[i].file == record.path && leaf_name(known[i].name) == d.name { break .Some(i) }
+            continue(i + 1)
+        }
+        let out = d.clone()
+        if found is .Some(i) {
+            // `visibility` says `pub` for private items too; the signature does not.
+            out.exported = known[i].sig.starts_with("pub ")
+            kept.push(out)
+        } else if d.kind == "impl" || d.name.contains(" ") {
+            kept.push(out)
+        }
+    }
+    record.definitions = kept
+}
+
+/// Asks the compiler about the changed Blood files. Says whether any record changed. A project that
+/// does not load keeps what was found in the source.
+fn ask_compiler(index: std.sync.Mutex<Index>, data_dir: str, root: str, mut records: Map<str, vein.graph.FileRecord>, changed: Vec<str>) -> bool
+    needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if changed.is_empty() { return false }
+    // Loading a project writes `.blood/` into it, so only one that has it already is asked.
+    let prepared = try std.sys.Fs.stat("$root/.blood")
+    if prepared.is_err() { return false }
+    let store = std.path.join(std.path.join(data_dir, "blood"), root_hash(root))
+    let loaded = try std.sys.Fs.stat(store)
+    if loaded.is_err() {
+        if blood(index, store, root, ["load", "."], BLOOD_LOAD_NS).is_none() { return false }
+    }
+    let args: Vec<str> = ["--format=json", "map", "--sig", "--limit", "100000"]
+    if changed.len() <= MAX_MAP_FILES {
+        for path in changed { args.push(path.clone()) }
+    }
+    let .Some(text) = blood(index, store, root, args, BLOOD_MAP_NS) else { return false }
+    let decoded: Option<Option<Vec<Signature>>> = try signatures(text)
+    let .Some(inner) = decoded else { return false }
+    let .Some(known) = inner else { return false }
+    let answered: Set<str> = Set.new()
+    for s in known { let _ = answered.insert(s.file.clone()) }
+    let any = false
+    for path in changed {
+        if !answered.contains(path) { continue }
+        let .Some(record) = records.remove(path) else { continue }
+        let updated = record
+        refine(mut updated, known)
+        records.insert(path.clone(), move updated)
+        any = true
+    }
+    any
+}

@@ -1,0 +1,402 @@
+namespace vein.service
+
+// What the hook rules need to know, gathered from the graph, the files and the store. The graph
+// and the lessons are in memory; only notes, on a message, touch the database.
+
+const SIMILAR_MAX: u64 = 20
+const MAP_FILES: u64 = 40
+const MAP_CALLERS: u64 = 2
+const RECENT_MS: u64 = 172800000
+/// Outlines kept for files the graph has not caught up with.
+const OUTLINES_KEPT: u64 = 64
+
+/// One version of a file, as it was outlined.
+struct KeptOutline {
+    modified: i64
+    size: u64
+    lines: u64
+    parts: Vec<vein.hooks.Span>
+}
+
+/// Files of a conversation that are checked for changes made since its last message.
+const CHECKED_MAX: u64 = 200
+
+/// What the hooks learned from outside the graph about the project at hand.
+struct Around {
+    root: str
+    cwd: str
+    session: vein.hooks.Session
+    settings: vein.protocol.Settings
+    now_ms: u64
+}
+
+/// Fills `vein.hooks.Facts` for one event. The graph is read in place, under its lock, so nothing
+/// that opens a large file or waits for the database happens there. While the project is still being
+/// read, everything that needs the graph stays empty.
+fn facts_for(server: Server, brain: Brain, event: vein.protocol.HookEvent, at: Around) -> vein.hooks.Facts needs { std.sys.Fs, std.sys.Clock, vein.grammars.TreeSitter } {
+    let facts = vein.hooks.Facts.none()
+    let prompted = event.kind == .Prompt
+    let prompt = event.prompt.clone() ?? ""
+    let changed: Vec<str> = []
+    if prompted {
+        let seen = changed_since(at)
+        server.index.with { mut projects =>
+            for v in projects.views {
+                if v.root == at.root { add_others_changes(v.changed, at, mut seen) }
+            }
+        }
+        let sorted = edited_only(brain, at.root, seen, at.session.news_from())
+        facts.git_busy = sorted.is_none()
+        changed = sorted ?? []
+    }
+    let led: Vec<str> = if prompted && at.session.map_due { led_by_words(brain.learned, at.root, prompt) } else { [] }
+    let outlined: Option<str> = if at.settings.outline || at.settings.ranges { vein.hooks.outline_wanted(event) } else { .None }
+    let pairs: Vec<vein.history.Pair> = []
+    server.index.with { mut projects =>
+        for i in 0..projects.views.len() {
+            if projects.views[i].root != at.root { continue }
+            if projects.views[i].graph is .Some(g) {
+                if outlined is .Some(path) { known_outline(g, at, path, mut facts) }
+                graph_facts(g, event, at, prompt, changed, led, mut facts)
+                if prompted && at.settings.recall { pairs = opened_pairs(g, at) }
+            }
+            break
+        }
+    }
+    if outlined is .Some(path) {
+        if facts.outline.is_empty() { fresh_outline(brain.outlines, path, mut facts) }
+        if event.tool is .Some(tool) {
+            if facts.file_text.is_none() && vein.hooks.cuts_definition(tool, facts.outline) { facts.file_text = content(path) }
+        }
+    }
+    if event.kind == .AfterTool && at.settings.hints { lesson_facts(brain.learned, event, at, mut facts) }
+    if prompted {
+        for file in changed {
+            let shown = (facts.map_delta.filter { m => m.path == file }).len() > 0
+            if !shown { facts.changed.push(vein.context.Changed { path: file.clone(), by_other: !edited_here(at, file) }) }
+        }
+        if at.settings.recall { brain.store.with { mut store => recall_facts(event, at, pairs, mut store, mut facts) } }
+        facts.scout = vein.review.scout_note(at.settings.auto_scout, vein.review.Place {
+            in_subagent: event.agent_id.is_some(), earlier_prompts: if at.session.prompt_ms == 0 { 0 } else { 1 },
+        })
+    }
+    facts
+}
+
+/// Everything that needs the graph.
+fn graph_facts(g: vein.graph.Graph, event: vein.protocol.HookEvent, at: Around, prompt: str, changed: Vec<str>, led: Vec<str>, mut facts: vein.hooks.Facts) {
+    if vein.hooks.searched_name(event) is .Some(name) { search_facts(g, at.root, event.cwd, name, mut facts) }
+    if event.kind == .AfterTool && at.settings.hints {
+        if touched_file(event, at) is .Some(t) {
+            facts.partners = partners_of(vein.graph.pairs(g, t.file), at.root, at.cwd)
+            if !t.edited {
+                for path in vein.graph.importers(g, t.file) { facts.importers.push(full(at.root, at.cwd, path)) }
+            }
+        }
+    }
+    let prompted = event.kind == .Prompt
+    let wants_map = (prompted && at.session.map_due) || event.kind == .SubagentStart
+        || (event.kind == .SessionStart && event.source == .Some(.Compact))
+    if prompted && at.settings.lookup { lookup_facts(g, at.root, at.cwd, prompt, mut facts) }
+    if !at.settings.map { return }
+    if wants_map { map_facts(g, at, prompt, led, mut facts) }
+    if prompted && !wants_map {
+        // A file someone else changed comes with its symbols when the graph knows it.
+        for file in changed {
+            if facts.map_delta.len() == vein.context.DELTA_FILES { break }
+            if edited_here(at, file) { continue }
+            let entry = map_file(g, file, true)
+            if !entry.symbols.is_empty() { facts.map_delta.push(entry.clone()) }
+        }
+    }
+}
+
+/// The first file a finished call read or changed.
+struct Touched {
+    file: str
+    edited: bool
+}
+
+fn touched_file(event: vein.protocol.HookEvent, at: Around) -> Option<Touched> {
+    let .Some(tool) = event.tool else { return .None }
+    let edited = tool.kind == .Edit || tool.kind == .Write || tool.kind == .Patch
+    let paths: Vec<str> = if edited { tool.files.clone() } else { vein.hooks.read_paths(event.cwd, tool) }
+    let .Some(path) = paths.get_cloned(0) else { return .None }
+    let .Some(file) = relative(at.root, at.cwd, path) else { return .None }
+    .Some(Touched { file, edited })
+}
+
+fn stat_file(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    let found: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+    found
+}
+
+/// The graph's outline of a file that did not change since it was read.
+fn known_outline(g: vein.graph.Graph, at: Around, path: str, mut facts: vein.hooks.Facts) needs { std.sys.Fs } {
+    let .Some(file) = relative(at.root, at.cwd, path) else { return }
+    let .Some(st) = stat_file(vein.history.sessions.full_path(at.cwd, path)) else { return }
+    let .Some(found) = vein.graph.outline_of(g, file, st.modified.ns, st.len) else { return }
+    facts.outline = spans(found.parts)
+    facts.file_lines = found.lines
+}
+
+fn spans(parts: Vec<vein.grammars.Outline>) -> Vec<vein.hooks.Span> {
+    let out: Vec<vein.hooks.Span> = []
+    for p in parts { out.push(vein.hooks.Span { name: p.name.clone(), start: p.first_line, end: p.last_line }) }
+    out
+}
+
+/// The outline of a file the graph does not have in this version, read once for each version.
+fn fresh_outline(cache: std.sync.Mutex<Map<str, KeptOutline>>, path: str, mut facts: vein.hooks.Facts) needs { std.sys.Fs, vein.grammars.TreeSitter } {
+    let .Some(st) = stat_file(path) else { return }
+    let kept: Option<KeptOutline> = cache.with { mut all =>
+        match all.get_view(path) {
+            .Some(k) => if k.modified == st.modified.ns && k.size == st.len { .Some(k.to_owned()) } else { .None },
+            .None => .None,
+        }
+    }
+    if kept is .Some(k) {
+        facts.outline = k.parts.clone()
+        facts.file_lines = k.lines
+        return
+    }
+    let .Some(language) = vein.grammars.language_for(path) else { return }
+    let .Some(text) = content(path) else { return }
+    let outline: Option<Vec<vein.grammars.Outline>> = try vein.grammars.outline(language, text)
+    let .Some(parts) = outline else { return }
+    facts.outline = spans(parts)
+    facts.file_lines = text.lines().len()
+    let entry = KeptOutline { modified: st.modified.ns, size: st.len, lines: facts.file_lines, parts: facts.outline.clone() }
+    cache.with { mut all =>
+        if all.len() >= OUTLINES_KEPT { all.clear() }
+        all.insert(path.clone(), entry.clone())
+    }
+    facts.file_text = .Some(text)
+}
+
+/// `path` as the graph names it: relative to the root, with `/`.
+fn relative(root: str, cwd: str, path: str) -> Option<str> {
+    vein.history.sessions.relative_to(root, vein.history.sessions.full_path(cwd, path))
+}
+
+/// A graph path as the agent's tools spell paths, so the two compare equal.
+fn full(root: str, cwd: str, file: str) -> str {
+    let out = "$root/$file"
+    if cwd.contains("\\") { out.replace("/", "\\") } else { out }
+}
+
+fn kind_name(kind: vein.graph.SymbolKind) -> str {
+    match kind {
+        .Function => "function",
+        .Method => "method",
+        .Class => "class",
+        .Type => "type",
+        .Constant => "constant",
+        .Variable => "variable",
+        .Module => "module",
+    }
+}
+
+fn found_list(symbols: Vec<vein.graph.Symbol>, root: str, cwd: str) -> Vec<vein.hooks.Found> {
+    let out: Vec<vein.hooks.Found> = []
+    for s in symbols {
+        let end_line: Option<u64> = if s.end_line >= s.line { .Some(s.end_line) } else { .None }
+        out.push(vein.hooks.Found { name: s.name.clone(), kind: kind_name(s.kind), file: full(root, cwd, s.file), line: s.line, end_line })
+    }
+    out
+}
+
+/// A search is answered only when the graph is sure it has every definition of the name.
+fn search_facts(g: vein.graph.Graph, root: str, cwd: str, name: str, mut facts: vein.hooks.Facts) {
+    let exact = vein.graph.find(g, name)
+    facts.index_ready = exact.complete
+    facts.exact = found_list(exact.symbols, root, cwd)
+    if facts.exact.is_empty() {
+        facts.similar = found_list(vein.graph.find_containing(g, name, SIMILAR_MAX).symbols, root, cwd)
+    }
+}
+
+fn partners_of(pairs: Vec<vein.history.Pair>, root: str, cwd: str) -> Vec<vein.hooks.Partner> {
+    let out: Vec<vein.hooks.Partner> = []
+    for p in pairs {
+        out.push(vein.hooks.Partner { file: full(root, cwd, p.b), score: p.score, count: p.count, weighted: p.weighted })
+    }
+    out
+}
+
+/// What past sessions showed about the file a call read or changed.
+fn lesson_facts(learned: std.sync.Mutex<Map<str, vein.memory.Lessons>>, event: vein.protocol.HookEvent, at: Around, mut facts: vein.hooks.Facts) {
+    let .Some(t) = touched_file(event, at) else { return }
+    let found: Option<vein.memory.FileLessons> = learned.with { mut all =>
+        match all.get_view(at.root) {
+            .Some(l) => l.files.get_cloned(t.file),
+            .None => .None,
+        }
+    }
+    let .Some(l) = found else { return }
+    if t.edited {
+        if l.skipped is .Some(p) { facts.edit_note = .Some("${p.sessions} past sessions that edited this file also had to edit ${full(at.root, at.cwd, p.file)}") }
+    } else if l.before is .Some(p) {
+        facts.trail = .Some("Before editing this file, ${p.sessions} past sessions read ${full(at.root, at.cwd, p.file)}")
+    } else if l.together is .Some(p) {
+        facts.trail = .Some("${p.sessions} past sessions read ${full(at.root, at.cwd, p.file)} together with this file")
+    }
+}
+
+/// The files that the words of this message led to in past sessions.
+fn led_by_words(learned: std.sync.Mutex<Map<str, vein.memory.Lessons>>, root: str, prompt: str) -> Vec<str> {
+    learned.with { mut all =>
+        let out: Vec<str> = []
+        if all.get_view(root) is .Some(l) {
+            for word in vein.history.sessions.words(prompt) {
+                for file in l.words.get_cloned(word) ?? [] {
+                    if !out.contains(file) { out.push(file.clone()) }
+                }
+            }
+        }
+        out
+    }
+}
+
+fn modified_ms(path: str) -> u64 needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => return 0 }
+    if st.modified.ns < 0 { 0 } else { st.modified.ns.to_u64() / 1000000 }
+}
+
+/// The conversation's own files that changed on disk since its last message.
+fn changed_since(at: Around) -> Vec<ChangedFile> needs { std.sys.Fs } {
+    let Around { root, cwd, session, .. } = at
+    let out: Vec<ChangedFile> = []
+    let from = session.news_from()
+    if from == 0 { return out }
+    let known: Vec<str> = []
+    for path in session.opened { known.push(path.clone()) }
+    for file in session.seen {
+        if !known.contains(file.path) { known.push(file.path.clone()) }
+    }
+    let checked: u64 = 0
+    for path in known {
+        if checked == CHECKED_MAX { break }
+        checked += 1
+        let written_ms = modified_ms(path)
+        if written_ms <= from { continue }
+        if relative(root, cwd, path) is .Some(file) {
+            if !has_path(out, file) { out.push(ChangedFile { path: file.clone(), at_ms: written_ms, written_ms }) }
+        }
+    }
+    out
+}
+
+fn has_path(list: Vec<ChangedFile>, path: str) -> bool { !(list.filter { c => c.path == path }).is_empty() }
+
+/// Adds the project files that changed since the last message without this conversation having opened
+/// them: another thread's work.
+fn add_others_changes(seen: Vec<ChangedFile>, at: Around, mut changed: Vec<ChangedFile>) {
+    let from = at.session.news_from()
+    if from == 0 { return }
+    // The service keeps each path once, so only the ones opened here can be there already.
+    let opened = changed.clone()
+    for c in seen {
+        if c.at_ms > from && !has_path(opened, c.path) { changed.push(c.clone()) }
+    }
+}
+
+fn edited_here(at: Around, file: str) -> bool { in_project(at, at.session.edited).contains(file) }
+
+/// The paths that are inside the project, as the graph names them.
+fn in_project(at: Around, paths: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for path in paths {
+        if relative(at.root, at.cwd, path) is .Some(file) { out.push(file.clone()) }
+    }
+    out
+}
+
+fn lookup_facts(g: vein.graph.Graph, root: str, cwd: str, prompt: str, mut facts: vein.hooks.Facts) {
+    let mentioned = vein.context.mentions(prompt)
+    if mentioned.is_empty() { return }
+    for m in mentioned {
+        if m.kind == .Path {
+            let said = relative(root, cwd, m.text) ?? m.text.clone()
+            let .Some(path) = vein.graph.files_named(g, said).get_cloned(0) else { continue }
+            let changes_with: Vec<str> = []
+            for p in vein.graph.pairs(g, path) { changes_with.push(p.b.clone()) }
+            facts.lookup_files.push(vein.context.FileFact { path: path.clone(), importers: vein.graph.importers(g, path), changes_with })
+        } else {
+            let answer = vein.graph.find(g, m.text)
+            let .Some(s) = answer.symbols.get_cloned(0) else { continue }
+            let examples: Vec<vein.context.CallSite> = []
+            for r in vein.graph.callers(g, s) {
+                if examples.len() == vein.context.LOOKUP_EXAMPLES { break }
+                examples.push(vein.context.CallSite { file: r.file.clone(), line: r.line, confirmed: r.certainty == .Confirmed })
+            }
+            facts.lookup_names.push(vein.context.NameFact {
+                name: s.name.clone(), kind: kind_name(s.kind), file: s.file.clone(), line: s.line,
+                other_definitions: answer.symbols.len() - 1, calls: vein.graph.call_count(g, s), examples,
+            })
+        }
+    }
+}
+
+/// One file of the map: its exported symbols, most used first, with who calls them.
+fn map_file(g: vein.graph.Graph, path: str, recent: bool) -> vein.context.MapFile {
+    let symbols: Vec<vein.context.MapSymbol> = []
+    for s in vein.graph.top_symbols(g, path, 200) {
+        if symbols.len() == vein.context.MAP_SYMBOLS_PER_FILE { break }
+        if !s.exported { continue }
+        let callers = vein.graph.calling_files(g, s, MAP_CALLERS)
+        let signature = if s.signature.is_empty() { s.name.clone() } else { s.signature.clone() }
+        symbols.push(vein.context.MapSymbol { name: s.name.clone(), signature, line: s.line, callers })
+    }
+    vein.context.MapFile { path: path.clone(), dependents: vein.graph.importers(g, path).len(), recent, symbols }
+}
+
+/// Files a common name may boost; a name defined in more says little.
+const MENTIONED_FILES: u64 = 3
+
+fn map_facts(g: vein.graph.Graph, at: Around, prompt: str, led: Vec<str>, mut facts: vein.hooks.Facts) {
+    let mentioned = led.clone()
+    for m in vein.context.mentions(prompt) {
+        let said: str = if m.kind == .Path { relative(at.root, at.cwd, m.text) ?? m.text.clone() } else { m.text.clone() }
+        let files = vein.graph.files_named(g, said)
+        if files.len() <= MENTIONED_FILES {
+            for file in files { mentioned.push(file.clone()) }
+        }
+    }
+    let boost = vein.graph.Boost {
+        edited: in_project(at, at.session.edited), mentioned, open: in_project(at, at.session.opened),
+        prompt_words: vein.history.sessions.words(prompt), bug_fix: at.settings.bugfix_ranking,
+    }
+    for f in vein.graph.ranked(g, boost, MAP_FILES) {
+        let changed = (std.num.max(vein.graph.modified_of(g, f.path), 0) / 1000000).to_u64()
+        facts.map.push(map_file(g, f.path, changed + RECENT_MS > at.now_ms))
+    }
+    for folder in vein.graph.big_folders(g) { facts.folders.push("$folder/") }
+}
+
+/// What Git says changes with the files this conversation opened.
+fn opened_pairs(g: vein.graph.Graph, at: Around) -> Vec<vein.history.Pair> {
+    let out: Vec<vein.history.Pair> = []
+    for file in in_project(at, at.session.opened) {
+        for p in vein.graph.pairs(g, file) { out.push(p.clone()) }
+    }
+    out
+}
+
+fn recall_facts(event: vein.protocol.HookEvent, at: Around, pairs: Vec<vein.history.Pair>, mut store: vein.store.Store, mut facts: vein.hooks.Facts) needs { std.sys.Fs } {
+    let query = vein.memory.Query { text: event.prompt.clone() ?? "", files: in_project(at, at.session.opened), pairs: pairs.clone() }
+    let found: Option<Vec<vein.memory.Note>> = try recall_plain(mut store, at.root, query, at.now_ms)
+    let .Some(notes) = found else { return }
+    for note in notes {
+        facts.notes.push("${note.kind.name()}: ${note.text}")
+        if note.files.is_empty() { continue }
+        let named: Vec<str> = []
+        for file in note.files { named.push(full(at.root, at.cwd, file)) }
+        facts.shown_notes.push(vein.hooks.ShownNote { id: note.id, files: named })
+    }
+}
+
+/// Embeddings are off, so recall works from words and files.
+fn recall_plain(mut store: vein.store.Store, root: str, query: vein.memory.Query, now_ms: u64) -> Vec<vein.memory.Note> needs { std.sys.Fs } fails { bsqlite.Error } {
+    provide { vein.memory.NoEmbeddings } { vein.memory.recall(mut store, root, query, now_ms)? }
+}

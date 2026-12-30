@@ -1,0 +1,6 @@
+Package {
+    name: "veindev"
+    version: "0.1.0"
+    entry: "veindev.main"
+    deps: [Dep { name: "vein.harness" }, Dep { name: "vein.protocol" }, Dep { name: "vein.planuse" }]
+}

@@ -1,0 +1,72 @@
+namespace vein.script
+
+fn finish(source: str, limits: Limits) -> Step needs { Engine } {
+    let (script, step) = start(["echo", "boom"], source, limits)
+    let step = drive(script, move step)
+    close(move script)
+    step
+}
+
+/// Answers `echo` with its own arguments and makes `boom` fail.
+fn drive(script: Script, move first: Step) -> Step needs { Engine } {
+    loop (step: Step = first) {
+        if step is .Call { name, arguments } {
+            let failed = name == "boom"
+            let answer = if failed { "it broke" } else { arguments }
+            continue(resume(script, answer, failed))
+        }
+        break step
+    }
+}
+
+fn output(source: str) -> str needs { Engine } {
+    let step = finish(source, Limits.default())
+    if step is .Done { output } { output.clone() } else { std.text.show(step) }
+}
+
+test "a script has no files, processes, modules or network" {
+    provide { Engine } {
+        let probe = "return [typeof require, typeof process, typeof std, typeof os, typeof fetch, typeof XMLHttpRequest, typeof WebSocket].join()"
+        assert output(probe) == "undefined,undefined,undefined,undefined,undefined,undefined,undefined"
+        assert output("try { await import('fs') } catch (e) { return 'refused' } return 'loaded'") == "refused"
+    }
+}
+
+test "an endless loop is stopped by the time limit" {
+    provide { Engine } {
+        let limits = Limits { time_ms: 200, ..Limits.default() }
+        assert finish("for (;;) {}", limits) is .TimedOut { .. }
+        assert finish("try { for (;;) {} } catch (e) {} return 1", limits) is .TimedOut { .. }
+        assert finish("async function f() { for (;;) {} } await f().catch(() => 0); return 1", limits) is .TimedOut { .. }
+    }
+}
+
+test "a script that eats memory is stopped by the memory limit" {
+    provide { Engine } {
+        let limits = Limits { memory_bytes: 8388608, ..Limits.default() }
+        let step = finish("const a = []; for (;;) a.push(new Array(10000).fill('x'))", limits)
+        assert step is .Failed { message } && message.contains("out of memory")
+    }
+}
+
+test "built-in loops over huge array-like objects are stopped by the time limit" {
+    provide { Engine, std.sys.Clock.Live } {
+        let limits = Limits { time_ms: 200, ..Limits.default() }
+        let sources: Vec<str> = [
+            "return Array.prototype.join.call({ length: 2 ** 31 }, '')",
+            "return Array.prototype.reverse.call({ length: 2 ** 40 })",
+            "return Array.prototype.fill.call({ length: 2 ** 40 }, 1, 0)",
+            "return Array.prototype.copyWithin.call({ length: 2 ** 40 }, 0, 1)",
+            "return Array.prototype.sort.call({ length: 2 ** 31 })",
+            "return JSON.stringify(new Array(2 ** 31))",
+            "function f() { Promise.resolve().then(f) } f(); await new Promise(() => {})",
+            "return /(a+)+$/.test('a'.repeat(40) + 'b')",
+        ]
+        for source in sources {
+            let started = std.sys.Clock.now()
+            let step = finish(source, limits)
+            assert step is .TimedOut { .. } || step is .Failed { .. }
+            assert std.sys.Clock.now() - started < 5000000000
+        }
+    }
+}

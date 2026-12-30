@@ -1,0 +1,225 @@
+namespace vein.replay
+
+/// What the replay needs besides the transcript.
+pub struct Setup {
+    pub agent: vein.protocol.Agent
+    /// Where the hooks would save full output. Nothing is written; only the link's length counts.
+    pub dir: str
+    pub switches: vein.protocol.Settings
+    pub rate: Rate
+}
+
+/// A change in size whose saving depends on how many requests come after it.
+@derive(Copy)
+struct Pending {
+    mode: Mode
+    bucket: Bucket
+    saved_chars: i64
+    at: u64
+}
+
+/// A trimmed result the agent's next message is still being checked against.
+struct Watch {
+    removed: Set<u64>
+    input: u64
+    file: u64
+    quoted: bool
+    asked: bool
+}
+
+struct State {
+    session: vein.hooks.Session
+    follow: vein.hooks.Follow
+    requests: u64
+    pending: Vec<Pending>
+    watches: Vec<Watch>
+    replied: bool
+    /// The group and rate of the latest request.
+    group: str
+}
+
+/// Runs one transcript's items through the hook rules and adds up what they would change.
+/// `seen` holds the ids of results already counted.
+pub fn replay_session(setup: Setup, items: Vec<Item>, mut seen: Set<u64>, mut tally: Tally) needs { vein.grammars.TreeSitter } {
+    let state = State {
+        session: vein.hooks.Session.new(), follow: vein.hooks.Follow.none(), requests: 0,
+        pending: [], watches: [], replied: false, group: "other",
+    }
+    tally.sessions += 1
+    for item in items {
+        match item {
+            .Result(r) => {
+                if !seen.insert(hash(r.id)) { continue }
+                // A call inside a script is not a message boundary: the model never saw it.
+                if r.mode != .Inner && state.replied { close_watches(mut state, mut tally) }
+                one_result(setup, r, mut state, mut tally)
+            }
+            .Reply(reply) => {
+                state.replied = true
+                for i in 0..state.watches.len() { check(mut state.watches, i, reply) }
+            }
+            .Request(q) => {
+                state.requests += 1
+                state.group = q.group.clone()
+                let at = group_at(mut tally, q.group)
+                tally.groups[at].used = tally.groups[at].used + q.units
+            }
+            .Prompt(_) => {}
+            .Compact => {
+                settle(setup, mut state, mut tally)
+                state.session.forget_reads()
+            }
+        }
+    }
+    close_watches(mut state, mut tally)
+    settle(setup, mut state, mut tally)
+}
+
+/// Prices the changes made so far: what was cut leaves the context at a compaction.
+fn settle(setup: Setup, mut state: State, mut tally: Tally) {
+    for p in state.pending {
+        let tokens = p.saved_chars.to_f64() / vein.context.CHARS_PER_TOKEN.to_f64()
+        let units = saved_units(setup.rate, tokens, state.requests - p.at)
+        add(mut tally, p.mode, p.bucket, Row { saved: units, ..Row.none() })
+        if p.mode != .Inner {
+            let at = group_at(mut tally, state.group)
+            tally.groups[at].saved = tally.groups[at].saved + units
+        }
+    }
+    state.pending = []
+}
+
+fn one_result(setup: Setup, r: Result, mut state: State, mut tally: Tally) needs { vein.grammars.TreeSitter } {
+    let row = Row { calls: 1, before: r.visible, after: r.visible, touched: 0, saved: 0.0 }
+    // A script's own output is out of every hook's reach.
+    let parsed: Option<vein.protocol.HookEvent> = if r.mode == .Script || r.hook.is_empty() {
+        .None
+    } else {
+        try vein.harness.parse(setup.agent, r.hook)
+    }
+    let .Some(event) = parsed else {
+        add(mut tally, r.mode, r.bucket, row)
+        return
+    }
+    let facts = vein.hooks.Facts.none()
+    if setup.switches.outline || setup.switches.ranges { outline_facts(event, mut facts) }
+    let store = vein.hooks.Store { dir: setup.dir.clone(), now_ms: 1800000000000 }
+    let outcome = vein.hooks.decide(event, facts, setup.switches, store, mut state.session, mut state.follow)
+    let decision = outcome.decision.clone()
+    let .Some(tool) = event.tool else {
+        add(mut tally, r.mode, r.bucket, row)
+        return
+    }
+    let original = tool.text ?? ""
+    let added: u64 = 0
+    if decision.add_context is .Some(text) { added = vein.output.char_count(text) }
+    if decision.replace_output is .Some(text) {
+        let sent = if setup.agent == .Codex { vein.harness.clip_bytes(text, vein.protocol.CODEX_TEXT_MAX_BYTES) } else { text.clone() }
+        if tool.kind == .Read {
+            // Claude numbers the lines it shows, before and after alike.
+            let start = std.num.max(tool.start_line, 1)
+            let was = numbered_chars(original, start)
+            let now = numbered_chars(sent, decision.first_line ?? start)
+            row.after = if row.before + now > was { row.before + now - was } else { 0 }
+        } else {
+            row.after = vein.output.char_count(sent)
+        }
+        if r.mode == .Direct { watch(tool, original, sent, mut state, mut tally) }
+    }
+    row.after += added
+    if decision.replace_output.is_some() || decision.add_context.is_some() {
+        row.touched = 1
+        let saved = row.before.to_i64() - row.after.to_i64()
+        state.pending.push(Pending { mode: r.mode, bucket: r.bucket, saved_chars: saved, at: state.requests })
+    }
+    add(mut tally, r.mode, r.bucket, row)
+}
+
+/// The characters of `text` shown with a line number and a tab before each line.
+pub fn numbered_chars(text: str, first: u64) -> u64 {
+    let total = vein.output.char_count(text)
+    let n = first
+    for _ in text.lines() {
+        total += "$n".len() + 1
+        n += 1
+    }
+    total
+}
+
+/// What the service gets from the file on disk, taken from a whole read's own
+/// text. A partial read cannot be grown here, because the file is not opened.
+fn outline_facts(event: vein.protocol.HookEvent, mut facts: vein.hooks.Facts) needs { vein.grammars.TreeSitter } {
+    let .Some(tool) = event.tool else { return }
+    if tool.kind != .Read || tool.failed || tool.offset.is_some() || tool.limit.is_some() { return }
+    if tool.total_lines <= vein.hooks.OUTLINE_MIN_LINES || tool.total_lines > vein.hooks.MAX_READ_LINE { return }
+    let .Some(path) = tool.files.get_view(0) else { return }
+    let .Some(language) = vein.grammars.language_for(path) else { return }
+    if !vein.grammars.supported(language) { return }
+    let .Some(text) = tool.text else { return }
+    let outline: Option<Vec<vein.grammars.Outline>> = try vein.grammars.outline(language, text)
+    let .Some(parts) = outline else { return }
+    for p in parts { facts.outline.push(vein.hooks.Span { name: p.name.clone(), start: p.first_line, end: p.last_line }) }
+    facts.file_lines = tool.total_lines
+}
+
+pub fn hash(text: str) -> u64 {
+    let h = std.hash.Xxh64.new(7)
+    std.hash.Xxh64.update(mut h, std.bytes.of_str(text))
+    std.hash.Xxh64.finish(h)
+}
+
+/// A line as it is compared: without space, quote marks or a line number around it.
+fn bare(line: str) -> str {
+    let t = line.trim()
+    let from: u64 = 0
+    while from < t.len() && t.byte(from) >= '0' && t.byte(from) <= '9' { from += 1 }
+    if from > 0 && from < t.len() && t.byte(from) == '\t' { t = t[from + 1..t.len()].trim() }
+    let start: u64 = 0
+    let end = t.len()
+    while start < end && is_quote(t.byte(start)) { start += 1 }
+    while end > start && is_quote(t.byte(end - 1)) { end -= 1 }
+    t[start..end].clone()
+}
+
+fn is_quote(b: u8) -> bool { b == '`' || b == '"' || b == '\'' || b == '>' || b == ' ' }
+
+fn line_hashes(text: str) -> Set<u64> {
+    let out: Set<u64> = Set.new()
+    for line in text.lines() {
+        let t = bare(line)
+        if t.len() >= HARM_MIN_LINE { let _ = out.insert(hash(t)) }
+    }
+    out
+}
+
+fn watch(tool: vein.protocol.ToolCall, original: str, sent: str, mut state: State, mut tally: Tally) {
+    let kept = line_hashes(sent)
+    let removed: Set<u64> = Set.new()
+    for h in line_hashes(original).items_view() {
+        if !kept.contains(h) { let _ = removed.insert(h) }
+    }
+    tally.harm.trimmed += 1
+    let file = if tool.files.get_view(0) is .Some(path) { hash(path) } else { 0 }
+    state.watches.push(Watch { removed, input: hash(tool.input), file, quoted: false, asked: false })
+}
+
+fn check(mut watches: Vec<Watch>, i: u64, reply: Reply) {
+    let lines: Vec<str> = reply.text.lines()
+    for line in lines {
+        let t = bare(line)
+        if t.len() >= HARM_MIN_LINE && watches[i].removed.contains(hash(t)) { watches[i].quoted = true }
+    }
+    for call in reply.calls {
+        if hash(call.input) == watches[i].input { watches[i].asked = true }
+        if !call.file.is_empty() && hash(call.file) == watches[i].file { watches[i].asked = true }
+    }
+}
+
+fn close_watches(mut state: State, mut tally: Tally) {
+    for i in 0..state.watches.len() {
+        if state.watches[i].quoted { tally.harm.quoted += 1 }
+        if state.watches[i].asked { tally.harm.asked_again += 1 }
+    }
+    state.watches = []
+    state.replied = false
+}

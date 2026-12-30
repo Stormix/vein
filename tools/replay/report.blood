@@ -1,0 +1,63 @@
+namespace vein.replay
+
+/// One decimal place, rounded, without any float formatting surprises.
+pub fn tenths(x: f64) -> str {
+    let sign = if x < 0.0 { "-" } else { "" }
+    let n = ((if x < 0.0 { 0.0 - x } else { x }) * 10.0 + 0.5).to_u64()
+    "$sign${n / 10}.${n % 10}"
+}
+
+fn share(part: u64, whole: u64) -> str {
+    if whole == 0 { return "0.0" }
+    tenths(part.to_f64() * 100.0 / whole.to_f64())
+}
+
+fn cut_percent(r: Row) -> str {
+    if r.before == 0 { return "0.0" }
+    tenths((r.before.to_f64() - r.after.to_f64()) * 100.0 / r.before.to_f64())
+}
+
+fn line(label: str, r: Row) -> str {
+    "  $label: ${r.calls} calls, ${r.before} chars -> ${r.after} (${cut_percent(r)}% cut), ${r.touched} touched, ${tenths(r.saved)} plan units saved\n"
+}
+
+fn table(title: str, t: Tally, mode: Mode) -> str {
+    let out = "$title\n"
+    let rows = t.rows(mode)
+    let buckets = Bucket.all()
+    for i in 0..buckets.len() {
+        if rows[i].calls > 0 { out.push(line(buckets[i].label(), rows[i])) }
+    }
+    out.push(line("total", t.total(mode)))
+    out
+}
+
+fn plan_used(t: Tally) -> f64 {
+    let used = 0.0
+    for g in t.groups { used = used + g.used }
+    used
+}
+
+/// Counts and percentages only. Nothing that came out of a transcript is printed: every
+/// label here is one of ours.
+pub fn render(agent: vein.protocol.Agent, t: Tally, unpriced: u64) -> str {
+    let name = if agent == .Claude { "Claude" } else { "Codex" }
+    let out = "$name: ${t.sessions} sessions, ${t.unreadable} unreadable files or lines\n"
+    out.push(table("results the model saw directly", t, .Direct))
+    if agent == .Codex {
+        out.push(table("script mode (left alone by decision)", t, .Script))
+        out.push(table("calls inside scripts, if direct mode were used (an upper bound)", t, .Inner))
+        let inner = t.total(.Inner).saved
+        let used = plan_used(t)
+        let percent = if used > 0.0 { tenths(inner * 100.0 / used) } else { "0.0" }
+        out.push("direct mode would save at most ${tenths(inner)} units, $percent% of the plan use above\n")
+    }
+    for g in t.groups {
+        let percent = if g.used > 0.0 { tenths(g.saved * 100.0 / g.used) } else { "0.0" }
+        out.push("plan use saved, ${g.name}: ${tenths(g.saved)} of ${tenths(g.used)} units ($percent%)\n")
+    }
+    if unpriced > 0 { out.push("requests on a model with no published rate, left out: $unpriced\n") }
+    let h = t.harm
+    out.push("harm: ${h.trimmed} results replaced; the next message quoted a removed line in ${h.quoted} (${share(h.quoted, h.trimmed)}%), asked again in ${h.asked_again} (${share(h.asked_again, h.trimmed)}%)\n")
+    out
+}

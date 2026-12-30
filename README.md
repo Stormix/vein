@@ -1,0 +1,143 @@
+<div align="center">
+  <img src="apps/web/public/favicon.svg" alt="" width="68" height="68">
+  <h1>Vein</h1>
+  <p>A code graph for Claude Code and Codex.<br>See what's attached before you pull.</p>
+
+[![Check](https://github.com/Stormix/vein/actions/workflows/check.yml/badge.svg)](https://github.com/Stormix/vein/actions/workflows/check.yml)
+[![License: AGPL v3](https://img.shields.io/badge/license-AGPL--3.0-df1f3a)](LICENSE)
+[![MCP server](https://img.shields.io/badge/MCP-33_tools-f4f0ee)](docs/tools.md)
+
+[Website](https://vein.stormix.dev) · [Install Vein](#install-vein) · [Try it](#try-it-with-an-agent) · [What works](tests/e2e/coverage.md) · [Documentation](#documentation)
+
+</div>
+
+<a href="docs/media/vein.mp4"><img src="docs/media/vein.gif" alt="A knitted swatch reading LGTM unravels when one thread is pulled. The text says: See what's attached before you pull." width="100%"></a>
+
+<p align="center"><a href="docs/media/vein.mp4">Watch the film with sound</a> (65 seconds)</p>
+
+## Install Vein
+
+Vein runs on **Windows x64**. There is no release yet, so [build it from source](#build-from-source) first. You also need the Microsoft Visual C++ Redistributable. Windows 11 24H2 or later is recommended, because older versions may flash a console window.
+
+Keep `vein.exe`, `vein-service.exe` and the `skills` folder together in a folder you won't move. From there, run
+
+```powershell
+.\vein.exe install          # lists what would change, and changes nothing
+.\vein.exe install --yes    # makes the changes
+```
+
+**Claude Code** asks before it uses Vein's tools, as it does for any MCP server. **Codex** needs two approvals, once each: the hooks, in `/hooks`, and the tools, when it first asks. [Setup](docs/agents.md#setup) covers other home folders and setting it up by hand.
+
+`.\vein.exe uninstall --yes` takes everything out again. A settings file that nothing else changed gets its old bytes back.
+
+## Try it with an agent
+
+Open a project in Claude Code or Codex and paste this prompt. Replace `applyDiscount` with one of your functions.
+
+```text
+Use Vein's callers tool to find everything that calls applyDiscount.
+Tell me which callers are confirmed and which are guesses.
+```
+
+Vein's reply looks like this.
+
+```text
+callers of applyDiscount at src/price.ts:1
+src/cart.ts:4 confirmed
+src/checkout.ts:4 confirmed
+test/price.test.mjs:5 guess (matched by name)
+```
+
+**Confirmed** means a language server checked it. **Guess** means only the name matches.
+
+Next, tell one agent “Remember in Vein that discounts are applied before tax.” Open the same project in the other agent and ask what Vein knows about discounts. Both read the same notes.
+
+## How it works
+
+- **Ask before you change.** Vein indexes your project in the background. Your agent can ask who calls a function, and your first message comes with a ranked map of the code.
+- **Hear about mistakes early.** New errors go back to the agent with the edit that caused them. `undo` takes the edit back.
+- **Read less.** Vein keeps the start and end of long output and saves the full text for 7 days. In a [replay](docs/measuring.md) of 14 days of one developer's Claude Code sessions, that cut tool output by 16.6%.
+- **Pick up where you left off.** Notes and a running log survive compaction and carry over between Claude Code and Codex.
+- **Get a second opinion.** The `vein-goal` skill has a fresh agent review the work before it counts as done.
+
+Vein also works when you run them in [T3 Code](https://t3.codes).
+
+Vein works on both agents, but not equally. Most Codex calls run from a script, and Vein can't shorten those results. See [what differs](docs/agents.md) and [what works in real use](tests/e2e/coverage.md).
+
+Vein can't block your agent. If the service is stopped or slow, the agent gets its normal result, after at most 1.5 seconds, or 1.9 after an edit. Vein never approves or rewrites a command. The service listens on `127.0.0.1` only and keeps its data in `%LOCALAPPDATA%\vein`. Saved output can contain secrets, as agent transcripts can. Set `VEIN=0` to turn the hooks and tools off.
+
+## Build from source
+
+You need [Blood](https://github.com/anomalyco/blood) 0.0.22, Clang 16 or newer with `lld-link`, and the Visual Studio Build Tools with the C++ workload and a Windows SDK. From the repository root, run
+
+```powershell
+blood run veindev.main -- build
+Copy-Item skills dist -Recurse -Force
+```
+
+The first build downloads pinned source for the grammars. Both programs and the skills are then in `dist`. Move that folder somewhere permanent before you [install](#install-vein).
+
+## Documentation
+
+| I want to… | Guides |
+| --- | --- |
+| Set up Claude Code or Codex | [Setup and differences](docs/agents.md) · [Settings](docs/settings.md) |
+| Use another MCP client | [Tools without the hooks](docs/tools.md#other-mcp-clients) · [Examples](examples) |
+| See what an agent can ask for | [Tools](docs/tools.md) |
+| Know what happens on each tool call | [Hooks](docs/hooks.md) |
+| Check what works | [Real use, on both agents](tests/e2e/coverage.md) · [Measuring](docs/measuring.md) |
+| Understand the code | [Architecture](docs/architecture.md) |
+
+## Development
+
+Run these from the repository root.
+
+| Command | What it does |
+| --- | --- |
+| `blood run veindev.main -- build` | Build both programs into `dist`. |
+| `blood run veindev.main -- check` | Run the tests, types and lint. |
+| `blood run veindev.main -- e2e` | Run both programs, install and uninstall against temporary folders. |
+| `blood run veindev.main -- release` | Write the archive and its hash to `dist/release`. |
+
+### Source map
+
+Vein is two programs and a set of libraries in one [Blood workspace](workspace.blood). The [website](apps/web/README.md) has its own packages and doesn't need Blood.
+
+<details>
+<summary>Explore the packages</summary>
+
+| Package | What it does |
+| --- | --- |
+| [cli](apps/cli) | `vein.exe`, the small program that runs on every hook |
+| [service](apps/service) | `vein-service.exe`, which runs in the background and holds everything heavy |
+| [protocol](packages/protocol) | Messages between the two programs |
+| [harness](packages/harness) | The only code that knows Claude's or Codex's JSON |
+| [hooks](packages/hooks) | What to do at each hook, the same for both agents |
+| [output](packages/output) | Caps on tool output, noise removal and saved full output |
+| [context](packages/context) | The project map, prompt lookup, hints and changed files |
+| [graph](packages/graph) | Symbols, links, ranking, duplicates and dead code |
+| [history](packages/history) | Git history and past sessions |
+| [grammars](packages/grammars) | Tree-sitter bindings and queries for each language |
+| [lsp](packages/lsp) | Language servers |
+| [edit](packages/edit) | Edits by name, patterns, rename, undo and new errors |
+| [checks](packages/checks) | Finding and running a project's tests, lint and build |
+| [script](packages/script) | The JavaScript sandbox |
+| [memory](packages/memory) | Notes, recall and the running log |
+| [review](packages/review) | Goal loop rules and verdicts |
+| [decide](packages/decide) | Optional small-model decisions, not connected yet |
+| [tools](packages/tools) | The MCP tools, built from the packages above |
+| [store](packages/store) | SQLite and the data folder's layout |
+
+</details>
+
+### Releases
+
+Add a [changeset](docs/releasing.md#write-a-changeset) with each change a user will notice. [Releasing](docs/releasing.md#prepare-a-release) explains how to prepare a version and publish it.
+
+## Contributing
+
+Read the [contribution guide](CONTRIBUTING.md) and [AI policy](AI_POLICY.md). Report vulnerabilities [privately](SECURITY.md).
+
+## License
+
+Copyright © 2026 [Stormix](https://github.com/Stormix) and Vein contributors. Vein is licensed under the [GNU Affero General Public License, version 3 only](LICENSE) (`AGPL-3.0-only`). See [third-party notices](THIRD-PARTY-NOTICES.md) for dependencies.

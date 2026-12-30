@@ -1,0 +1,324 @@
+namespace vein.service
+
+/// Requests that may take long (anything but hooks, pings and graph queries) get at most this many
+/// of the threads, so hooks always find one free.
+const SLOW_LIMIT: u64 = 4
+const INDEX_WAIT_MS: u64 = 500
+const SERVE_THREADS: u64 = 12
+/// A caller sends its request at once. A connection that stays silent this long is dropped, so that
+/// idle ones cannot keep every thread from the hooks.
+const FIRST_BYTE_NS: u64 = 300000000
+const REQUEST_WAIT_NS: u64 = 2000000000
+const REQUEST_MAX_BYTES: u64 = 67108864
+
+pub fn main() -> u8 {
+    // `vein-service script` is the process one script runs in; see `vein.script.child`.
+    let asked = provide { std.sys.Host } { std.os.args().get_cloned(0) ?? "" }
+    if asked == "script" {
+        return provide { std.sys.Host, vein.script.Engine } { vein.script.child() }
+    }
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, vein.grammars.TreeSitter, Window } {
+        no_windows()
+        let args = std.os.args()
+        if (args.get_cloned(0) ?? "") != WORKER_FLAG {
+            let program = (std.os.argv0_bytes() ?? std.bytes.Bytes.new()).to_str() ?? "vein-service"
+            return supervise(program)
+        }
+        try {
+            run()?
+            0
+        } catch {
+            std.sys.IoError { path, kind } => {
+                std.sys.Stdio.eprintln("vein-service: ${std.text.show(kind)} $path")
+                // Not a crash: starting again would fail the same way.
+                0
+            }
+        }
+    }
+}
+
+fn run() needs {
+    std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process,
+    std.os.Libc, vein.grammars.TreeSitter, std.tasks.Tasks,
+} fails { std.sys.IoError } {
+    let dir = vein.store.data_dir()
+    vein.store.ensure(dir)?
+    note_process(dir)
+    // Before anything else: whoever holds the database is the service of this folder.
+    let opened: Result<vein.store.Store, str> = try { .Ok(vein.store.open(dir)?) } catch {
+        std.sys.IoError { .. } => .Err("the database cannot be opened")
+        vein.store.TooNew { .. } => .Err("the database comes from a newer Vein")
+        _ => .Err("the database is in use; is another service running on this folder?")
+    }
+    let store = match move opened {
+        .Ok(s) => s,
+        .Err(why) => {
+            std.sys.Stdio.eprintln("vein-service: $why")
+            return
+        }
+    }
+    let brain = new_brain(move store, dir)
+    let served = try serve_folder(dir, brain)
+    close_brain(move brain)
+    served?
+}
+
+/// Listens and indexes until told to stop.
+fn serve_folder(dir: str, brain: Brain) needs {
+    std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process,
+    std.os.Libc, vein.grammars.TreeSitter, std.tasks.Tasks,
+} fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { reuse_addr: false, reuse_port: false, backlog: 128 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let token = new_token()
+    let port = std.sys.Net.local_port(listener)?
+    let pid = std.os.current_pid().to_u64()
+    let info = vein.protocol.ServiceInfo {
+        port: port.to_u64(),
+        pid,
+        version: vein.protocol.version(),
+        token: token.clone(),
+    }
+    let file = vein.protocol.service_file(dir)
+    std.sys.Fs.write_atomic(file, std.json.encode(info))?
+    let watcher = watch.Watch.open(watch_config())?
+    let host = vein.tools.Host.new(own_path(), dir)
+    let env: Vec<(str, str)> = []
+    for pair in std.sys.Env.vars() { env.push((pair.0.clone(), pair.1.clone())) }
+    let server = Server {
+        env,
+        dir: dir.clone(),
+        overrides: vein.protocol.Overrides.from_env(),
+        token,
+        pid,
+        started_ns: std.sys.Clock.now(),
+        stop: std.sync.Atomic.new(false),
+        hooks_seen: std.sync.Atomic.new(0),
+        slow_running: std.sync.Atomic.new(0),
+        index: new_index(),
+        port,
+        host: move host,
+        crash_allowed: (std.sys.Env.var("VEIN_TEST_CRASH") ?? "") == "1",
+        // Read once: worker threads cannot reach the environment.
+        home: std.sys.Env.var("USERPROFILE") ?? std.sys.Env.var("HOME") ?? "",
+    }
+    scope {
+        let s0 = fork { serve(listener, server, brain) }
+        let s1 = fork { serve(listener, server, brain) }
+        let s2 = fork { serve(listener, server, brain) }
+        let s3 = fork { serve(listener, server, brain) }
+        let s4 = fork { serve(listener, server, brain) }
+        let s5 = fork { serve(listener, server, brain) }
+        let s6 = fork { serve(listener, server, brain) }
+        let s7 = fork { serve(listener, server, brain) }
+        let s8 = fork { serve(listener, server, brain) }
+        let s9 = fork { serve(listener, server, brain) }
+        let s10 = fork { serve(listener, server, brain) }
+        let s11 = fork { serve(listener, server, brain) }
+        let keeper = fork { keep(server, brain) }
+        let learner = fork { learn(server, brain) }
+        let follower = fork { follow_git(server, brain) }
+        // This thread is the indexer.
+        let indexer = new_indexer(dir)
+        loop {
+            if server.stop.load(.SeqCst) { break }
+            step(mut indexer, server.index, mut watcher, INDEX_WAIT_MS)
+        }
+        save_all(mut indexer)
+        std.tasks.Task.join_ok(move s0)
+        std.tasks.Task.join_ok(move s1)
+        std.tasks.Task.join_ok(move s2)
+        std.tasks.Task.join_ok(move s3)
+        std.tasks.Task.join_ok(move s4)
+        std.tasks.Task.join_ok(move s5)
+        std.tasks.Task.join_ok(move s6)
+        std.tasks.Task.join_ok(move s7)
+        std.tasks.Task.join_ok(move s8)
+        std.tasks.Task.join_ok(move s9)
+        std.tasks.Task.join_ok(move s10)
+        std.tasks.Task.join_ok(move s11)
+        std.tasks.Task.join_ok(move learner)
+        std.tasks.Task.join_ok(move follower)
+        std.tasks.Task.join_ok(move keeper)
+    }
+    watch.Watch.close(move watcher)
+    remove_if_ours(file, server.token)
+    close(move server)
+}
+
+fn close(move server: Server) {
+    let Server {
+        dir: _, overrides: _, token: _, pid: _, started_ns: _, stop: _, hooks_seen: _, slow_running: _, index, port: _, home: _,
+        crash_allowed: _, host,
+    } = move server
+    vein.tools.Host.close(move host)
+    let _ = std.sync.Mutex.into_inner(move index)
+}
+
+struct Server {
+    dir: str
+    overrides: vein.protocol.Overrides
+    token: str
+    pid: u64
+    started_ns: u64
+    stop: std.sync.Atomic<bool>
+    hooks_seen: std.sync.Atomic<u64>
+    slow_running: std.sync.Atomic<u64>
+    index: std.sync.Mutex<Index>
+    port: u16
+    home: str
+    /// The environment, read once: worker threads cannot read it.
+    env: Vec<(str, str)>
+    /// Lets the end-to-end test make a request trap.
+    crash_allowed: bool
+    host: vein.tools.Host
+}
+
+fn new_token() -> str needs { std.sys.Random } {
+    let bytes = std.sys.Random.bytes(24) ?? []
+    let out = std.bytes.Bytes.new()
+    for b in bytes {
+        out.push_byte(std.enc.hex_digit_lower((b / 16).to_u64()))
+        out.push_byte(std.enc.hex_digit_lower((b % 16).to_u64()))
+    }
+    out.to_str() ?? ""
+}
+
+fn own_path() -> str needs { std.sys.Env } {
+    (std.os.argv0_bytes() ?? std.bytes.Bytes.new()).to_str() ?? "vein-service"
+}
+
+/// A newer service may have replaced the file; leave that one alone.
+fn remove_if_ours(file: str, token: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let text = std.sys.Fs.read_text(file) ?? ""
+    let info: Option<vein.protocol.ServiceInfo> = try std.json.decode(text)
+    if info is .Some(i) {
+        if i.token == token {
+            try { std.sys.Fs.remove(file)? } catch { std.sys.IoError { path, .. } => std.sys.Stdio.eprintln("vein-service: could not remove $path") }
+        }
+    }
+}
+
+/// Waits in `accept`, which costs nothing while idle. `wake` releases the threads at shutdown.
+fn serve(listener: view std.os.Fd, server: Server, brain: Brain) needs { vein.grammars.TreeSitter, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    loop {
+        if server.stop.load(.SeqCst) { break }
+        let conn = try { std.sys.Net.accept(listener)? } catch { std.sys.IoError { .. } => { continue } }
+        if server.stop.load(.SeqCst) {
+            std.sys.Net.close_quiet(move conn)
+            break
+        }
+        answer(conn, server, brain)
+        std.sys.Net.close_quiet(move conn)
+        if server.stop.load(.SeqCst) { wake(server.port) }
+    }
+}
+
+/// One empty connection for every thread still waiting in `accept`.
+fn wake(port: u16) needs { std.sys.Net, std.sys.Stdio } {
+    for _ in 1..SERVE_THREADS {
+        try {
+            let conn = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 1, nsec: 0 }))?
+            std.sys.Net.close_quiet(move conn)
+        } catch {
+            std.sys.IoError { .. } => std.sys.Stdio.eprintln("vein-service: could not wake a thread to stop it")
+        }
+    }
+}
+
+fn answer(conn: view std.os.Fd, server: Server, brain: Brain) needs { vein.grammars.TreeSitter, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
+    try { std.sys.Net.set_nonblocking(conn, false)? } catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("vein-service: could not make a connection blocking") }
+    let Option.Some(line) = read_line(conn) else { return }
+    let response = try {
+        let request: vein.protocol.Request = vein.protocol.decode_line(line)?
+        handle(request, server, brain)
+    } catch {
+        std.json.Bad { .. } => vein.protocol.Response.failure(0, "bad request")
+    }
+    try { std.sys.Net.send(conn, vein.protocol.encode_line(response))? } catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("vein-service: the caller left before the answer") }
+}
+
+fn read_line(conn: view std.os.Fd) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let .Some(buf) = vein.protocol.read_message(conn, now + FIRST_BYTE_NS, now + REQUEST_WAIT_NS, REQUEST_MAX_BYTES) else { return .None }
+    try { .Some(buf.to_str()?) } catch { std.Malformed { .. } => .None }
+}
+
+/// Runs one tool for the project its folder is in, with a copy of the graph, so that nothing is
+/// locked while the tool works.
+fn tool_call(server: Server, brain: Brain, params: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, vein.grammars.TreeSitter } {
+    let .Some(request) = vein.tools.request(params) else {
+        return std.json.encode(vein.protocol.ToolReply { text: "the tool request is not readable", is_error: true, busy: false })
+    }
+    let found = git_root(request.cwd)
+    let root: str = found ?? tidy_root(request.cwd)
+    if !too_broad(root, server.home) { want(server.index, root) }
+    let graph: Option<vein.graph.Graph> = if vein.tools.wants_graph(request.name) { graph_copy(server.index, root) } else { .None }
+    // Edits by tools and by the agent itself share one undo journal per project.
+    let session: str = if changes_files(request.name) { undo_session(root) } else { request.session.clone() }
+    let context = vein.tools.Context { root, graph, session }
+    vein.tools.serve_in(server.host, brain.store, brain.servers, context, request)
+}
+
+fn is_slow(method: str) -> bool {
+    method != vein.protocol.METHOD_PING && method != vein.protocol.METHOD_HOOK
+        && method != vein.protocol.METHOD_SHUTDOWN && method != vein.protocol.METHOD_TOOLS_LIST
+        && method != vein.protocol.METHOD_TOOLS_CANCEL && method != vein.protocol.METHOD_STATS && !method.starts_with("graph.")
+}
+
+/// Runs a request, refusing a slow one when `SLOW_LIMIT` are already running.
+fn handle(request: vein.protocol.Request, server: Server, brain: Brain) -> vein.protocol.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Process, vein.grammars.TreeSitter, std.tasks.Tasks, std.sys.Stdio } {
+    if !is_slow(request.method) { return dispatch(request, server, brain) }
+    if server.slow_running.fetch_add(1, .SeqCst) >= SLOW_LIMIT {
+        let _ = server.slow_running.fetch_sub(1, .SeqCst)
+        return vein.protocol.Response.failure(request.id, "busy")
+    }
+    let response = dispatch(request, server, brain)
+    let _ = server.slow_running.fetch_sub(1, .SeqCst)
+    response
+}
+
+fn dispatch(request: vein.protocol.Request, server: Server, brain: Brain) -> vein.protocol.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Process, vein.grammars.TreeSitter, std.tasks.Tasks, std.sys.Stdio } {
+    if request.token != server.token { return vein.protocol.Response.failure(request.id, "bad token") }
+    if request.method == vein.protocol.METHOD_PING {
+        let pong = vein.protocol.Pong {
+            version: vein.protocol.version(),
+            pid: server.pid,
+            uptime_ms: (std.sys.Clock.now() - server.started_ns) / 1000000,
+            hooks_seen: server.hooks_seen.load(.SeqCst),
+        }
+        vein.protocol.Response.success(request.id, std.json.encode(pong))
+    } else if request.method == vein.protocol.METHOD_HOOK {
+        try {
+            let event: vein.protocol.HookEvent = std.json.decode(request.params)?
+            let _ = server.hooks_seen.fetch_add(1, .SeqCst)
+            vein.protocol.Response.success(request.id, std.json.encode(hook(server, brain, event)))
+        } catch {
+            std.json.Bad { .. } => vein.protocol.Response.failure(request.id, "bad hook event")
+        }
+    } else if request.method == vein.protocol.METHOD_TOOLS_LIST {
+        vein.protocol.Response.success(request.id, vein.tools.list_json())
+    } else if request.method == vein.protocol.METHOD_TOOLS_CALL {
+        vein.protocol.Response.success(request.id, tool_call(server, brain, request.params))
+    } else if request.method == vein.protocol.METHOD_TOOLS_CANCEL {
+        vein.tools.cancel_in(server.host, request.params)
+        vein.protocol.Response.success(request.id, "{}")
+    } else if request.method == vein.protocol.METHOD_SHUTDOWN {
+        server.stop.store(true, .SeqCst)
+        server.index.with { mut s => s.stopping = true }
+        vein.tools.halt(server.host)
+        vein.protocol.Response.success(request.id, "{}")
+    } else if request.method == vein.protocol.METHOD_STATS {
+        vein.protocol.Response.success(request.id, stats_json(brain.counted, brain.live.with { mut live => live.follows() }))
+    } else if request.method.starts_with("graph.") {
+        match graph_call(server.index, request.method, request.params) {
+            .Ok(result) => vein.protocol.Response.success(request.id, result.clone()),
+            .Err(why) => vein.protocol.Response.failure(request.id, why.clone()),
+        }
+    } else if request.method == "debug.crash" && server.crash_allowed {
+        let none: Vec<vein.protocol.Response> = []
+        none[request.id].clone()
+    } else {
+        vein.protocol.Response.failure(request.id, "unknown method")
+    }
+}

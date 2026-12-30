@@ -1,0 +1,256 @@
+namespace vein.review
+
+// The tool operations. The agent sends only the JSON arguments. The service keeps one `Goals` per
+// project and passes in the facts an agent must not choose: ids, file lists, the working tree, who is
+// calling and what a review cost.
+
+/// How many goals a project keeps. The oldest goes first.
+pub const MAX_GOALS: u64 = 20
+
+/// Every goal of one project. Save it as JSON; never accept it from an agent.
+@derive(std.Json, Eq, Show)
+pub struct Goals { pub goals: Vec<Goal> }
+
+pub fn Goals.new() -> Goals { Goals { goals: [] } }
+
+@derive(Eq, Show)
+pub struct Refused { pub why: str }
+
+/// `tree` is a fingerprint of the working tree. `mark` is new on every call, so no id can be guessed.
+pub struct StartFacts {
+    pub mark: str
+    pub repo_files: Vec<str>
+}
+
+pub struct BriefFacts {
+    pub repo: str
+    pub tree: str
+    pub mark: str
+    pub caller: Caller
+}
+
+/// `tokens` is what the reviewer has used, `.None` when nothing honest says.
+pub struct RecordFacts {
+    pub tree: str
+    pub tokens: Option<u64>
+    pub caller: Caller
+}
+
+@derive(std.Json, Eq, Show)
+pub struct GoalStartArgs {
+    pub goal: str
+    pub token_cap: u64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ReviewBriefArgs {
+    pub goal_id: str
+    pub edited_files: Vec<str>
+    pub tests: Vec<TestResult>
+    pub graph: str
+    pub objections: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ReviewReadArgs { pub review: str }
+
+/// `reply` is the reviewer's whole answer, unchanged.
+@derive(std.Json, Eq, Show)
+pub struct GoalRecordArgs {
+    pub review: str
+    pub reply: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ScoutBriefArgs {
+    pub task: str
+    pub graph: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Started {
+    pub goal_id: str
+    pub goal_files: Vec<str>
+    pub step: Step
+}
+
+/// `task` is what the coder hands the reviewer. The brief itself goes from Vein to the reviewer.
+/// `untested` are the changed test files no result came with.
+@derive(std.Json, Eq, Show)
+pub struct Briefed {
+    pub review: str
+    pub round: u64
+    pub strong_reviewer: bool
+    pub task: str
+    pub untested: Vec<str>
+}
+
+/// `recorded_by` is `reviewer`, or `coder` when no other agent is known to have opened the review.
+@derive(std.Json, Eq, Show)
+pub struct Recorded {
+    pub verdict: Verdict
+    pub recorded_by: str
+    pub cost: Cost
+    pub step: Step
+}
+
+/// `tokens` leaves out the rounds nobody could count.
+@derive(std.Json, Eq, Show, Copy)
+pub struct Cost {
+    pub tokens: u64
+    pub token_cap: u64
+    pub uncounted_rounds: u64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct GoalStatus {
+    pub goal_id: str
+    pub goal: str
+    pub open_review: Option<str>
+    pub rounds: Vec<Round>
+    pub cost: Cost
+    pub step: Step
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Scouted { pub brief: str }
+
+fn position(goals: Goals, id: str) -> Option<u64> {
+    for i in 0..goals.goals.len() {
+        if goals.goals[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+fn open_goal(goals: Goals, id: str) -> Goal fails { Refused } {
+    let .Some(i) = position(goals, id) else { fail Refused { why: "there is no goal with that id in this project; goal_status lists them" } }
+    let goal = goals.goals[i].clone()
+    if next_step(goal).stop is .Some(_) { fail Refused { why: "this goal's loop has stopped" } }
+    goal
+}
+
+/// The goal whose open review has this id.
+fn reviewed_goal(goals: Goals, review: str) -> Goal fails { Refused } {
+    for g in goals.goals {
+        if g.pending is .Some(p) {
+            if p.review == review { return g.clone() }
+        }
+    }
+    fail Refused { why: "no open review has that id: it was recorded, a newer brief replaced it, or review_brief never gave it out" }
+}
+
+fn keep(mut goals: Goals, move goal: Goal) {
+    let kept: Vec<Goal> = []
+    for g in goals.goals {
+        if g.id == goal.id { kept.push(goal.clone()) } else { kept.push(g.clone()) }
+    }
+    goals.goals = kept
+}
+
+/// `GoalStartArgs` to `Started`.
+pub fn goal_start(mut goals: Goals, args: str, facts: StartFacts) -> str fails { std.json.Bad, Refused } {
+    let asked: GoalStartArgs = std.json.decode(args)?
+    if asked.goal.trim().is_empty() { fail Refused { why: "say what the goal is" } }
+    let id = "goal-${facts.mark}"
+    if position(goals, id) is .Some(_) { fail Refused { why: "that goal id is already used; call again" } }
+    let goal = new_goal(id, asked.goal, facts.repo_files, asked.token_cap)
+    let reply = std.json.encode(Started { goal_id: goal.id.clone(), goal_files: goal.goal_files.clone(), step: next_step(goal) })
+    let kept: Vec<Goal> = []
+    let first = if goals.goals.len() >= MAX_GOALS { goals.goals.len() + 1 - MAX_GOALS } else { 0 }
+    for i in first..goals.goals.len() { kept.push(goals.goals[i].clone()) }
+    kept.push(goal)
+    goals.goals = kept
+    reply
+}
+
+/// `ReviewBriefArgs` to `Briefed`. Opens a review; a newer brief replaces an unrecorded one.
+pub fn review_brief(mut goals: Goals, args: str, facts: BriefFacts) -> str fails { std.json.Bad, Refused } {
+    let asked: ReviewBriefArgs = std.json.decode(args)?
+    let goal = open_goal(goals, asked.goal_id)?
+    let step = next_step(goal)
+    let review = "review-${step.round}-${facts.mark}"
+    let evidence = Evidence {
+        repo: facts.repo.clone(), edited_files: asked.edited_files.clone(), tests: asked.tests.clone(),
+        graph: asked.graph.clone(), objections: asked.objections.clone(),
+    }
+    let brief = reviewer_brief(goal, evidence, review)
+    let untested = without_result(evidence)
+    goal.pending = .Some(Pending { review: review.clone(), tree: facts.tree.clone(), brief, coder: facts.caller.id.clone(), reviewer: "" })
+    keep(mut goals, move goal)
+    std.json.encode(Briefed { task: reviewer_task(review), review, round: step.round, strong_reviewer: step.strong_reviewer, untested })
+}
+
+/// `ReviewReadArgs` to the brief. Any agent but the coder becomes the reviewer; the latest one counts.
+/// An agent that judged an earlier round is not a fresh reviewer.
+pub fn review_read(mut goals: Goals, args: str, caller: Caller) -> str fails { std.json.Bad, Refused } {
+    let asked: ReviewReadArgs = std.json.decode(args)?
+    let goal = reviewed_goal(goals, asked.review)?
+    let .Some(pending) = goal.pending.clone() else { fail Refused { why: "no review is open" } }
+    if caller.id != pending.coder {
+        for r in goal.rounds {
+            if r.reviewer == caller.id { fail Refused { why: "you reviewed an earlier round of this goal; it needs an agent that has not seen it" } }
+        }
+        pending.reviewer = caller.id.clone()
+    }
+    let brief = pending.brief.clone()
+    goal.pending = .Some(pending)
+    keep(mut goals, move goal)
+    brief
+}
+
+/// `GoalRecordArgs` to `Recorded`, or to a short receipt for the reviewer. A reply with no clear
+/// verdict is a failed round, except that a reviewer is told and may answer again. So is any reply
+/// once the files have changed since the brief.
+pub fn goal_record(mut goals: Goals, args: str, facts: RecordFacts) -> str fails { std.json.Bad, Refused } {
+    let asked: GoalRecordArgs = std.json.decode(args)?
+    let goal = reviewed_goal(goals, asked.review)?
+    let .Some(pending) = goal.pending.clone() else { fail Refused { why: "no review is open" } }
+    let by_coder = facts.caller.id == pending.coder
+    if by_coder && !pending.reviewer.is_empty() {
+        fail Refused { why: "another agent opened this review, so only that agent may record its verdict. Ask it to call goal_record, or call review_brief again and use a new reviewer" }
+    }
+    if !by_coder && !pending.reviewer.is_empty() && pending.reviewer != facts.caller.id {
+        fail Refused { why: "another agent opened this review after you" }
+    }
+    if !by_coder && pending.reviewer.is_empty() { fail Refused { why: "call review_read first" } }
+    let given = if facts.tree != pending.tree {
+        Verdict { missing: false, ..no_verdict(FILES_CHANGED) }
+    } else {
+        let read = verdict(asked.reply)
+        if read.missing && !by_coder { fail Refused { why: "the reply holds no single clear verdict; send one JSON object in the shape the brief shows" } }
+        if !read.missing && read.review != pending.review { fail Refused { why: "the verdict does not carry this review's id" } }
+        read
+    }
+    goal.pending = .None
+    add_round(mut goal, Round { verdict: given.clone(), tokens: facts.tokens, reviewer: pending.reviewer.clone() })
+    let step = next_step(goal)
+    let cost = cost_of(goal)
+    keep(mut goals, move goal)
+    if !by_coder { return "Recorded: ${if given.pass { "pass" } else { "fail" }}${if given.summary == FILES_CHANGED { " (files changed during the review)" } else { "" }}. Repeat your verdict as your final answer and stop. Fixing the work is not your job." }
+    std.json.encode(Recorded { verdict: given, recorded_by: "coder", cost, step })
+}
+
+/// One goal's state as JSON, or every goal of the project in a line each when no id is given.
+pub fn goal_status(goals: Goals, id: str) -> str fails { Refused } {
+    if id.is_empty() {
+        let out: Vec<str> = []
+        for g in goals.goals {
+            let step = next_step(g)
+            let state = if step.stop is .Some(why) { "stopped: ${std.text.show(why)}" } else { "open, review ${step.round} is next" }
+            out.push("${g.id} ($state): ${one_line(g.goal, STATUS_GOAL_CHARS)}")
+        }
+        return if out.is_empty() { "this project has no goals" } else { std.text.join(out, "\n") }
+    }
+    let .Some(i) = position(goals, id) else { fail Refused { why: "there is no goal with that id in this project" } }
+    let g = goals.goals[i].clone()
+    let open: Option<str> = if g.pending is .Some(p) { .Some(p.review.clone()) } else { .None }
+    std.json.encode(GoalStatus { goal_id: g.id.clone(), goal: g.goal.clone(), open_review: open, rounds: g.rounds.clone(), cost: cost_of(g), step: next_step(g) })
+}
+
+const STATUS_GOAL_CHARS: u64 = 200
+
+/// `ScoutBriefArgs` to `Scouted`.
+pub fn scout_brief(args: str) -> str fails { std.json.Bad } {
+    let asked: ScoutBriefArgs = std.json.decode(args)?
+    std.json.encode(Scouted { brief: scout_text(asked.task, asked.graph) })
+}

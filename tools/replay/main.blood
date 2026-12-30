@@ -1,0 +1,153 @@
+namespace vein.replay
+
+pub const DEFAULT_DAYS: u64 = 14
+const DAY_MS: u64 = 86400000
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, vein.grammars.TreeSitter } {
+        let args = std.os.args()
+        let .Some(options) = parse_args(args) else {
+            std.sys.Stdio.eprintln("usage: veindev replay [--claude-home DIR] [--codex-home DIR] [--days N] [--graph DIR_WITH_VEIN_EXE]")
+            return 2
+        }
+        let now_ms = std.time.wall_ns().to_u64() / 1000000
+        let report = run(options, now_ms)
+        try {
+            std.sys.Stdio.write_out(std.bytes.of_str(report).view_of())?
+            0
+        } catch {
+            std.sys.IoError { .. } => 1
+        }
+    }
+}
+
+pub struct Options {
+    /// The folder holding `vein.exe`, to also ask the real service about searches and prompts.
+    pub graph: Option<str>
+    pub claude_home: Option<str>
+    pub codex_home: Option<str>
+    pub days: u64
+}
+
+pub fn parse_args(args: Vec<str>) -> Option<Options> {
+    let out = Options { graph: .None, claude_home: .None, codex_home: .None, days: DEFAULT_DAYS }
+    let i: u64 = 0
+    while i < args.len() {
+        let flag = args[i].clone()
+        let .Some(value) = args.get_cloned(i + 1) else { return .None }
+        if flag == "--claude-home" {
+            out.claude_home = .Some(value)
+        } else if flag == "--codex-home" {
+            out.codex_home = .Some(value)
+        } else if flag == "--graph" {
+            out.graph = .Some(value)
+        } else if flag == "--days" {
+            let days: Option<u64> = try std.num.parse_u64(value)
+            let .Some(n) = days else { return .None }
+            out.days = n
+        } else {
+            return .None
+        }
+        i += 2
+    }
+    if out.claude_home.is_none() && out.codex_home.is_none() { return .None }
+    .Some(out)
+}
+
+/// Replays both agents' sessions of the last days and returns the report. Nothing is written.
+pub fn run(options: Options, now_ms: u64) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, vein.grammars.TreeSitter } {
+    let since = if now_ms > options.days * DAY_MS { now_ms - options.days * DAY_MS } else { 0 }
+    let out = "last ${options.days} days\n"
+    let service: Option<Service> = if options.graph is .Some(dir) { start_service(dir) } else { .None }
+    if options.graph.is_some() && service.is_none() { out.push("the service did not start, so no graph numbers\n") }
+    if options.claude_home is .Some(home) {
+        out.push(replay_claude(std.path.join(home, "projects"), since, service))
+    }
+    if options.codex_home is .Some(home) {
+        out.push(replay_codex(std.path.join(home, "sessions"), since))
+    }
+    if service is .Some(s) { stop_service(s) }
+    out
+}
+
+/// The real programs on a data folder of their own, which is deleted afterwards. Trimming and
+/// recall are off, so no session text is saved there.
+fn start_service(dir: str) -> Option<Service> needs { std.sys.Env, std.sys.Process } {
+    let home = std.path.join(std.sys.temp_dir(), "vein-replay-${std.os.current_pid()}")
+    let env: Vec<str> = []
+    for pair in std.sys.Env.vars() {
+        if !pair.0.starts_with("VEIN") { env.push("${pair.0}=${pair.1}") }
+    }
+    for setting in ["VEIN_HOME=$home", "VEIN_TRIM=0", "VEIN_RECALL=0"] { env.push(setting.clone()) }
+    let service = Service { program: std.path.join(dir, "vein.exe"), env }
+    if vein_command(service, "start") { .Some(service) } else { .None }
+}
+
+fn stop_service(service: Service) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let _ = vein_command(service, "stop")
+    let home = std.path.join(std.sys.temp_dir(), "vein-replay-${std.os.current_pid()}")
+    let removed = try std.sys.Fs.remove_tree(home)
+    if removed.is_err() { std.sys.Stdio.eprintln("could not delete the temporary data folder") }
+}
+
+fn vein_command(service: Service, action: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(service.program)
+    std.sys.arg(mut cmd, "service")
+    std.sys.arg(mut cmd, action)
+    cmd.env = .Some(service.env.clone())
+    std.sys.timeout(mut cmd, 30000000000)
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true }
+    try {
+        let child = std.sys.spawn_io(cmd, options)?
+        std.sys.IoChild.close_exit(move child)? is .Code { code: 0 }
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+fn setup_for(agent: vein.protocol.Agent, rate: Rate) -> Setup needs { std.sys.Env } {
+    Setup { agent, dir: vein.protocol.data_dir(), switches: vein.protocol.Settings.defaults(), rate }
+}
+
+fn replay_claude(dir: str, since: u64, service: Option<Service>) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, vein.grammars.TreeSitter } {
+    let graph = GraphTally.new()
+    let asked: Set<u64> = Set.new()
+    // Each repository's graph is asked for once.
+    let repos: Map<str, bool> = Map.new()
+    let tally = Tally.new()
+    let seen: Set<u64> = Set.new()
+    let setup = setup_for(.Claude, Rate.claude())
+    for path in transcripts(dir, since) {
+        let found: Option<str> = try text_of(path)
+        let .Some(text) = found else {
+            tally.unreadable += 1
+            continue
+        }
+        let reader = read_claude(text)
+        tally.unreadable += reader.bad_lines
+        replay_session(setup, reader.items, mut seen, mut tally)
+        if service is .Some(found) { ask_graph(found, .Claude, reader.items, tally.sessions, mut asked, mut repos, mut graph) }
+    }
+    let out = render(.Claude, tally, 0)
+    if service.is_some() { out.push(render_graph("Claude", graph)) }
+    out
+}
+
+fn replay_codex(dir: str, since: u64) -> str needs { std.sys.Fs, std.sys.Env, vein.grammars.TreeSitter } {
+    let tally = Tally.new()
+    let seen: Set<u64> = Set.new()
+    let unpriced: u64 = 0
+    for path in transcripts(dir, since) {
+        let found: Option<str> = try text_of(path)
+        let .Some(text) = found else {
+            tally.unreadable += 1
+            continue
+        }
+        let reader = read_codex(text)
+        tally.unreadable += reader.bad_lines
+        unpriced += reader.unpriced
+        let rate = Rate { first: reader.rate.input / 1000000.0, again: reader.rate.cached / 1000000.0 }
+        replay_session(setup_for(.Codex, rate), reader.items, mut seen, mut tally)
+    }
+    render(.Codex, tally, unpriced)
+}

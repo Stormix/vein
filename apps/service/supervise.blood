@@ -1,0 +1,79 @@
+namespace vein.service
+
+// A trap anywhere in a Blood program ends the whole process, even from inside a fork, so no request
+// can be walled off. Instead `vein-service` runs the real service as a child and starts it again.
+
+const WORKER_FLAG: str = "--worker"
+/// This many crashes within `CRASH_WINDOW_NS` is a loop, and restarting stops.
+const MAX_CRASHES: u64 = 5
+const CRASH_WINDOW_NS: u64 = 60000000000
+
+/// Records a crash at `now` and says whether to start the service again.
+fn restart_after(mut crashes: Vec<u64>, now: u64) -> bool {
+    let recent: Vec<u64> = []
+    for at in crashes {
+        if now - at < CRASH_WINDOW_NS { recent.push(at) }
+    }
+    recent.push(now)
+    crashes = recent
+    crashes.len() < MAX_CRASHES
+}
+
+/// Removes `service.json` when nothing listens on its port any more.
+fn clear_dead(dir: str) needs { std.sys.Fs, std.sys.Net, std.sys.Stdio } {
+    let file = vein.protocol.service_file(dir)
+    let text = std.sys.Fs.read_text(file) ?? ""
+    let decoded: Option<vein.protocol.ServiceInfo> = try std.json.decode(text)
+    let .Some(info) = decoded else { return }
+    // A port that can be taken proves that nothing listens on it.
+    let taken = try std.sys.Net.listen(std.sys.SocketAddr.localhost(info.port.to_u16()), std.sys.ListenOptions { reuse_addr: false, reuse_port: false, backlog: 1 })
+    match move taken {
+        .Ok(listener) => {
+            std.sys.Net.close_quiet(move listener)
+            try { std.sys.Fs.remove(file)? } catch { std.sys.IoError { path, .. } => std.sys.Stdio.eprintln("vein-service: could not remove $path") }
+        }
+        .Err(_) => {}
+    }
+}
+
+/// Says which processes belong to this data folder, for `vein service stop` to end any left over.
+fn note_process(dir: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let file = std.path.join(std.path.join(dir, "pids"), "${std.os.current_pid()}")
+    try {
+        std.sys.Fs.make_dir_all(std.path.join(dir, "pids"))?
+        std.sys.write_text(file, "")?
+    } catch {
+        std.sys.IoError { path, .. } => std.sys.Stdio.eprintln("vein-service: could not write $path")
+    }
+}
+
+/// Runs the service in a child until it stops on purpose.
+fn supervise(program: str) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Stdio, Window } {
+    let dir = vein.store.data_dir()
+    if Window.die_together() != 0 { std.sys.Stdio.eprintln("vein-service: the worker may outlive this process") }
+    note_process(dir)
+    let crashes: Vec<u64> = []
+    loop {
+        let cmd = std.sys.command(program)
+        std.sys.arg(mut cmd, WORKER_FLAG)
+        cmd.stdout = .Null
+        cmd.stderr = .Inherit
+        let crashed = try {
+            let _ = std.sys.Process.run(cmd)?
+            false
+        } catch {
+            std.sys.Nonzero { .. } => true
+            std.sys.IoError { path, .. } => {
+                std.sys.Stdio.eprintln("vein-service: could not run $path")
+                return 1
+            }
+        }
+        if !crashed { return 0 }
+        clear_dead(dir)
+        if !restart_after(mut crashes, std.sys.Clock.now()) {
+            std.sys.Stdio.eprintln("vein-service: crashed $MAX_CRASHES times in a minute, not starting it again")
+            return 1
+        }
+        std.sys.Stdio.eprintln("vein-service: the service crashed, starting it again")
+    }
+}

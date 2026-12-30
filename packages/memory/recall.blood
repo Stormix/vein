@@ -1,0 +1,294 @@
+namespace vein.memory
+
+/// Reciprocal rank fusion: a list adds `weight / (RRF_K + rank)`.
+pub const RRF_K: f64 = 60.0
+pub const FILE_RANK: f64 = 1.0
+pub const COCHANGE_RANK: f64 = 5.0
+pub const EMBEDDING_WEIGHT: f64 = 2.0
+/// Notes less similar than this to the query are not in the embedding list.
+pub const EMBEDDING_FLOOR: f64 = 0.35
+/// Files written after a note; the rest are counted.
+pub const FILES_SHOWN: u64 = 5
+
+pub const FILE_BONUS: f64 = 0.25
+pub const TEXT_BONUS: f64 = 0.12
+pub const COCHANGE_BONUS: f64 = 0.08
+pub const PINNED_BONUS: f64 = 0.1
+pub const USE_BONUS: f64 = 0.05
+pub const RECENCY_BONUS: f64 = 0.05
+pub const RECENCY_HALF_DAYS: f64 = 14.0
+pub const UNUSED_AFTER_SHOWN: u64 = 4
+pub const UNUSED_PENALTY: f64 = 0.12
+
+/// The share of a word's three-letter pieces a note must hold to count as a near match.
+const GRAM_SHARE: f64 = 0.6
+
+/// Words of a long prompt beyond this many are not searched.
+const MAX_QUERY_WORDS: u64 = 32
+
+const HEADER: str = "Notes from earlier sessions:\n"
+
+/// What is being worked on. `pairs` are the files that change together with others, from git history.
+pub struct Query {
+    pub text: str
+    pub files: Vec<str>
+    pub pairs: Vec<vein.history.Pair>
+}
+
+/// What the ranking knows about one note. A rank of 0 means "not in that list".
+@derive(Copy)
+pub struct Signals {
+    pub word_rank: u64
+    pub gram_rank: u64
+    pub embedding_rank: u64
+    pub file: bool
+    pub cochange: bool
+    pub pinned: bool
+    pub used_count: u64
+    pub shown_count: u64
+    pub age_days: f64
+}
+
+pub fn Signals.none() -> Signals {
+    Signals { word_rank: 0, gram_rank: 0, embedding_rank: 0, file: false, cochange: false, pinned: false, used_count: 0, shown_count: 0, age_days: 0.0 }
+}
+
+/// Whether anything ties the note to what is being worked on. A pin only moves a match up.
+pub fn matches(x: Signals) -> bool {
+    x.word_rank > 0 || x.gram_rank > 0 || x.embedding_rank > 0 || x.file || x.cochange
+}
+
+fn fused(rank: u64, weight: f64) -> f64 {
+    if rank == 0 { 0.0 } else { weight / (RRF_K + rank.to_f64()) }
+}
+
+pub fn score(x: Signals) -> f64 {
+    let total = fused(x.word_rank, 1.0) + fused(x.gram_rank, 1.0) + fused(x.embedding_rank, EMBEDDING_WEIGHT)
+    if x.file { total += 1.0 / (RRF_K + FILE_RANK) + FILE_BONUS }
+    if x.cochange { total += 1.0 / (RRF_K + COCHANGE_RANK) + COCHANGE_BONUS }
+    if x.word_rank > 0 || x.gram_rank > 0 { total += TEXT_BONUS }
+    if x.pinned { total += PINNED_BONUS }
+    total += USE_BONUS * std.f64.ln(1.0 + std.num.min(x.used_count, 10).to_f64()) / std.f64.ln(11.0)
+    total += RECENCY_BONUS * RECENCY_HALF_DAYS / (RECENCY_HALF_DAYS + x.age_days)
+    if x.shown_count >= UNUSED_AFTER_SHOWN && x.used_count == 0 {
+        // Grows with every further showing until it reaches the full penalty.
+        let steps = (x.shown_count - UNUSED_AFTER_SHOWN + 1).to_f64()
+        total -= std.num.min(UNUSED_PENALTY, 0.03 * steps)
+    }
+    total
+}
+
+@derive(Copy)
+struct Ranked {
+    id: u64
+    value: f64
+}
+
+fn add(mut list: Vec<Ranked>, id: u64, value: f64) {
+    for i in 0..list.len() {
+        if list[i].id == id {
+            list[i].value += value
+            return
+        }
+    }
+    list.push(Ranked { id, value })
+}
+
+fn best_first(x: Ranked, y: Ranked) -> std.Ordering {
+    if x.value > y.value { .Less } else if x.value < y.value { .Greater } else { y.id.cmp(x.id) }
+}
+
+/// The 1-based place of `id` in a sorted list, or 0.
+fn rank_of(list: Vec<Ranked>, id: u64) -> u64 {
+    for i in 0..list.len() {
+        if list[i].id == id { return i + 1 }
+    }
+    0
+}
+
+/// `visible` are the notes of this project and the global ones; others must not take rank places.
+fn word_list(mut s: vein.store.Store, words: Vec<str>, visible: Set<u64>) -> Vec<Ranked> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let found: Vec<vein.store.Match> = []
+    for m in vein.store.word_matches(mut s, words)? {
+        if visible.contains(m.note) { found.push(vein.store.Match { note: m.note, term: m.term.clone(), hits: m.hits }) }
+    }
+    let total = visible.len()
+    let spread: Map<str, u64> = Map.new()
+    for m in found { spread.insert(m.term.clone(), (spread.lookup(m.term) ?? 0) + 1) }
+    let out: Vec<Ranked> = []
+    for m in found {
+        let rarity = std.f64.ln(1.0 + total.to_f64() / (spread.lookup(m.term) ?? 1).to_f64())
+        add(mut out, m.note, rarity * m.hits.to_f64() / (m.hits.to_f64() + 1.2))
+    }
+    out.sort_by { x, y => best_first(x, y) }
+    out
+}
+
+/// Notes holding most of the pieces of a query word, so that other forms and typos still match.
+fn gram_list(mut s: vein.store.Store, words: Vec<str>, visible: Set<u64>) -> Vec<Ranked> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out: Vec<Ranked> = []
+    for word in words {
+        let pieces = grams(word)
+        let held: Vec<Ranked> = []
+        for m in vein.store.gram_matches(mut s, pieces)? {
+            if visible.contains(m.note) { add(mut held, m.note, 1.0) }
+        }
+        for h in held {
+            let share = h.value / pieces.len().to_f64()
+            if share >= GRAM_SHARE { add(mut out, h.id, share) }
+        }
+    }
+    out.sort_by { x, y => best_first(x, y) }
+    out
+}
+
+fn cosine(a: Vec<f64>, b: Vec<f64>) -> f64 {
+    if a.len() != b.len() || a.is_empty() { return 0.0 }
+    let dot = 0.0
+    let left = 0.0
+    let right = 0.0
+    for i in 0..a.len() {
+        dot += a[i] * b[i]
+        left += a[i] * a[i]
+        right += b[i] * b[i]
+    }
+    if left == 0.0 || right == 0.0 { 0.0 } else { dot / std.f64.sqrt(left * right) }
+}
+
+fn embedding_list(rows: Vec<vein.store.NoteRow>, query: Option<Vec<f64>>) -> Vec<Ranked> {
+    let out: Vec<Ranked> = []
+    let .Some(wanted) = query else { return out }
+    for row in rows {
+        if row.embedding.is_empty() { continue }
+        let stored: Option<Vec<f64>> = try std.json.decode(row.embedding)
+        if stored is .Some(v) {
+            let similarity = cosine(wanted, v)
+            if similarity >= EMBEDDING_FLOOR { out.push(Ranked { id: row.id, value: similarity }) }
+        }
+    }
+    out.sort_by { x, y => best_first(x, y) }
+    out
+}
+
+/// The files that usually change with the ones in the query.
+fn partners(root: str, files: Vec<str>, pairs: Vec<vein.history.Pair>) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in pairs {
+        let a = note_path(root, p.a)
+        let b = note_path(root, p.b)
+        if files.contains(a) && !files.contains(b) { out.push(b) } else if files.contains(b) && !files.contains(a) { out.push(a) }
+    }
+    out
+}
+
+fn any_of(files: Vec<str>, wanted: Vec<str>) -> bool {
+    for f in files {
+        if wanted.contains(f) { return true }
+    }
+    false
+}
+
+fn line(note: Note) -> str {
+    let kind = note.kind.name()
+    let shown = note.files.slice(0, std.num.min(note.files.len(), FILES_SHOWN))
+    let files = if shown.is_empty() {
+        ""
+    } else if shown.len() == note.files.len() {
+        " (${std.text.join(shown, ", ")})"
+    } else {
+        " (${std.text.join(shown, ", ")}, +${note.files.len() - shown.len()} more)"
+    }
+    "- [$kind] ${note.text}$files\n"
+}
+
+/// The text to add to the agent's context; empty without notes. Never over 2,400 characters
+/// for notes that came from `recall`.
+pub fn render(notes: Vec<Note>) -> str {
+    if notes.is_empty() { return "" }
+    let out: str = HEADER.clone()
+    for n in notes { out.push(line(n)) }
+    out
+}
+
+pub fn characters(text: str) -> u64 { text.char_count() }
+
+fn first_characters(text: str, count: u64) -> str {
+    let seen: u64 = 0
+    for i in 0..text.len() {
+        if !text.is_char_boundary(i) { continue }
+        if seen == count { return text[0..i].clone() }
+        seen += 1
+    }
+    text.clone()
+}
+
+/// Keeps the notes within the budget, cutting the text of the first one that does not fit.
+fn fit(move notes: Vec<Note>) -> Vec<Note> {
+    let out: Vec<Note> = []
+    let left = RECALL_CHARACTERS - characters(HEADER)
+    for note in notes {
+        let size = characters(line(note))
+        if size <= left {
+            left -= size
+            out.push(note.clone())
+            continue
+        }
+        let frame = size - characters(note.text)
+        if left > frame + 20 {
+            let cut = first_characters(note.text, left - frame - 3)
+            cut.push("...")
+            left -= frame + characters(cut)
+            out.push(Note { text: cut, ..note.clone() })
+        }
+    }
+    out
+}
+
+/// The 3 notes that fit the work best, within 2,400 characters once rendered. Counts them as shown.
+pub fn recall(mut s: vein.store.Store, root: str, query: Query, now_ms: u64) -> Vec<Note> needs { std.sys.Fs, vein.memory.Embeddings } fails { bsqlite.Error } {
+    let rows = vein.store.notes(mut s, project_key(root))?
+    if rows.is_empty() { return [] }
+    let words = vein.history.sessions.words(query.text)
+    if words.len() > MAX_QUERY_WORDS { words = words.slice(0, MAX_QUERY_WORDS) }
+    let visible: Set<u64> = Set.new()
+    for row in rows { let _ = visible.insert(row.id) }
+    let by_words = word_list(mut s, words, visible)?
+    let by_grams = gram_list(mut s, words, visible)?
+    let by_meaning = embedding_list(rows, vector_of(query.text))
+    let files: Vec<str> = []
+    for f in query.files { files.push(note_path(root, f)) }
+    let linked = partners(root, files, query.pairs)
+
+    let ranked: Vec<Ranked> = []
+    for row in rows {
+        let held = vein.store.note_files(mut s, row.id)?
+        let last = std.num.max(row.used_ms, row.created_ms)
+        let signals = Signals {
+            word_rank: rank_of(by_words, row.id),
+            gram_rank: rank_of(by_grams, row.id),
+            embedding_rank: rank_of(by_meaning, row.id),
+            file: any_of(held, files),
+            cochange: any_of(held, linked),
+            pinned: row.pinned,
+            used_count: row.used_count,
+            // Whether a note was used is seen when a file it names is opened. One that names none
+            // cannot be seen used, so it is not held against it.
+            shown_count: if held.is_empty() { 0 } else { row.shown_count },
+            age_days: if now_ms > last { (now_ms - last).to_f64() / vein.store.DAY_MS.to_f64() } else { 0.0 },
+        }
+        if matches(signals) { ranked.push(Ranked { id: row.id, value: score(signals) }) }
+    }
+    ranked.sort_by { x, y => best_first(x, y) }
+
+    let chosen: Vec<Note> = []
+    for i in 0..std.num.min(ranked.len(), RECALL_NOTES) {
+        for row in rows {
+            if row.id == ranked[i].id { chosen.push(to_note(mut s, row)?) }
+        }
+    }
+    let kept = fit(move chosen)
+    let shown: Vec<u64> = []
+    for note in kept { shown.push(note.id) }
+    vein.store.count_shown(mut s, shown)?
+    kept
+}

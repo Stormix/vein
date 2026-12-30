@@ -1,0 +1,141 @@
+@import './tokens.css';
+
+* {
+  box-sizing: border-box;
+  margin: 0;
+}
+html {
+  background: var(--ground);
+  color: var(--bone);
+  color-scheme: dark;
+  scrollbar-color: var(--faint) var(--ground);
+  -webkit-text-size-adjust: 100%;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+body {
+  font: 400 1.125rem/1.5 var(--sans);
+  overflow-x: clip;
+}
+::selection {
+  background: var(--red);
+  color: #fff;
+}
+button,
+input {
+  font: inherit;
+  color: inherit;
+  background: none;
+  border: 0;
+  border-radius: 0;
+  padding: 0;
+}
+button {
+  cursor: pointer;
+}
+a {
+  color: inherit;
+  text-underline-offset: 4px;
+  text-decoration-thickness: 1px;
+}
+p,
+li {
+  text-wrap: pretty;
+}
+:focus-visible {
+  outline: 2px solid var(--red-text);
+  outline-offset: 4px;
+}
+h1,
+h2 {
+  font-weight: 500;
+  letter-spacing: -0.035em;
+  line-height: 1.02;
+  text-wrap: balance;
+}
+pre,
+code,
+.mono {
+  font-family: var(--mono);
+  font-size: 0.9375rem;
+  line-height: 1.7;
+}
+code {
+  font-size: 0.88em;
+}
+pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+
+footer {
+  display: flex;
+  align-items: flex-start;
+  gap: 16px 28px;
+  font-size: clamp(1rem, 0.95vw, 1.1875rem);
+  color: var(--grey);
+}
+footer .logo {
+  flex: none;
+  width: 28px;
+  height: 28px;
+  margin-top: 5px;
+  color: var(--bone);
+}
+footer nav {
+  margin-right: auto;
+}
+footer p {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 24px;
+}
+footer a {
+  padding: 6px 0;
+  text-decoration: none;
+}
+footer .github {
+  display: grid;
+  padding: 9px 0;
+  color: var(--bone);
+}
+footer span {
+  padding: 6px 0;
+  white-space: nowrap;
+}
+@media (hover: hover) {
+  footer nav a:hover {
+    color: var(--bone);
+  }
+  footer .github:hover {
+    color: var(--red-text);
+  }
+}
+
+@media (max-width: 760px) {
+  pre {
+    font-size: 0.875rem;
+  }
+  footer {
+    flex-wrap: wrap;
+  }
+  footer nav {
+    order: 3;
+    width: 100%;
+  }
+  footer span {
+    margin-right: auto;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  * {
+    transition: none !important;
+  }
+}

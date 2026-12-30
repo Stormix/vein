@@ -1,0 +1,380 @@
+namespace veindev
+
+/// The plan's bar: 95 of 100 hook runs finish within this.
+pub const HOOK_P95_LIMIT_US: u64 = 50000
+/// A machine busier than this gave numbers several times too slow.
+pub const BUSY_CPU_PERCENT: u64 = 40
+const SPEED_RUNS: u64 = 100
+const READ_LINES_MAX: u64 = 2000
+
+/// One hook message, sent `runs` times. `text` holds `{session}` where the session id goes,
+/// so every run is a new conversation and does the full work.
+pub struct Message {
+    pub kind: str
+    pub agent: str
+    pub text: str
+}
+
+/// The nearest-rank percentile: the smallest value that `pct` of 100 values do not exceed.
+pub fn rank(sorted: Vec<u64>, pct: u64) -> u64 {
+    if sorted.is_empty() { return 0 }
+    let at = (sorted.len() * pct + 99) / 100
+    sorted[std.num.max(at, 1) - 1]
+}
+
+@derive(Copy)
+pub struct Load {
+    pub cpu_percent: u64
+    pub free_mb: u64
+    /// Compilers and other builds running now.
+    pub builds: u64
+}
+
+/// Why the machine is too busy to time anything, or nothing.
+pub fn too_busy(load: Load) -> Option<str> {
+    if load.builds > 0 { return .Some("${load.builds} build processes are running") }
+    if load.cpu_percent > BUSY_CPU_PERCENT { return .Some("the processor is ${load.cpu_percent}% busy") }
+    .None
+}
+
+/// Reads "cpu free builds" as the load command prints them.
+pub fn parse_load(text: str) -> Option<Load> {
+    let parts: Vec<str> = []
+    for p in text.trim().split(" ") {
+        if !p.is_empty() { parts.push(p.clone()) }
+    }
+    if parts.len() != 3 { return .None }
+    let cpu: Option<u64> = try std.num.parse_u64(parts[0])
+    let free: Option<u64> = try std.num.parse_u64(parts[1])
+    let builds: Option<u64> = try std.num.parse_u64(parts[2])
+    let .Some(c) = cpu else { return .None }
+    let .Some(f) = free else { return .None }
+    let .Some(b) = builds else { return .None }
+    .Some(Load { cpu_percent: c, free_mb: f, builds: b })
+}
+
+/// This program is started by one `blood`, so only a second one is another build.
+const LOAD_SCRIPT: str = "$$c = (Get-CimInstance Win32_Processor | Measure-Object LoadPercentage -Average).Average; $$f = [int]((Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory / 1024); $$b = @(Get-Process cargo,rustc,clang,lld-link,cl,link,tsc -ErrorAction SilentlyContinue).Count + [Math]::Max(0, @(Get-Process blood -ErrorAction SilentlyContinue).Count - 1); '{0} {1} {2}' -f [int]$$c, $$f, $$b"
+
+fn machine_load() -> Option<Load> needs { std.sys.Process } {
+    let argv: Vec<str> = ["powershell.exe", "-NoProfile", "-Command", LOAD_SCRIPT.clone()]
+    let cmd = std.sys.argv_command(argv)
+    cmd.stdout = .Capture
+    try {
+        parse_load(std.sys.Process.run(cmd)?.stdout)
+    } catch {
+        std.sys.IoError { .. } | std.sys.Nonzero { .. } => .None
+    }
+}
+
+fn describe(load: Option<Load>) -> str {
+    let .Some(l) = load else { return "unknown" }
+    "processor ${l.cpu_percent}% busy, ${l.free_mb} MB free, ${l.builds} build processes"
+}
+
+fn ms(us: u64) -> str { "${us / 1000}.${(us % 1000) / 100}" }
+
+/// One row of the report, and whether it meets the bar.
+pub fn speed_row(label: str, asked: u64, sorted: Vec<u64>) -> str {
+    let p95 = rank(sorted, 95)
+    let verdict = if sorted.len() < asked { "FAILED CALLS" } else if p95 <= HOOK_P95_LIMIT_US { "ok" } else { "OVER" }
+    "  $label: ${sorted.len()}/$asked, median ${ms(rank(sorted, 50))} ms, p95 ${ms(p95)} ms, $verdict"
+}
+
+fn hook_json(event: str, cwd: str, rest: str) -> str {
+    let out = "{\"session_id\":\"{session}\",\"transcript_path\":\"\",\"cwd\":${std.json.encode(cwd)},\"hook_event_name\":\"$event\""
+    if !rest.is_empty() {
+        out.push(",")
+        out.push(rest)
+    }
+    out.push("}")
+    out
+}
+
+struct Call {
+    event: str
+    name: str
+    id: str
+    input: str
+    response: str
+}
+
+fn tool_json(cwd: str, call: Call) -> str {
+    let Call { event, name, id, input, response } = call
+    let rest = "\"tool_name\":\"$name\",\"tool_use_id\":\"$id\",\"tool_input\":$input"
+    if !response.is_empty() { rest.push(",\"tool_response\":$response") }
+    hook_json(event, cwd, rest)
+}
+
+/// A recorded-shape mix of both agents' hook messages about one repository. `source` is one
+/// of its files, and `text` that file's contents.
+pub fn mix(repo: str, source: str, text: str) -> Vec<Message> {
+    let lines = text.lines()
+    let shown: Vec<str> = if lines.len() > READ_LINES_MAX { lines.slice(0, READ_LINES_MAX) } else { lines.clone() }
+    let content = std.text.join(shown, "\n")
+    let file = std.json.encode(source)
+    let read = "{\"type\":\"text\",\"file\":{\"filePath\":$file,\"content\":${std.json.encode(content)},\"numLines\":${shown.len()},\"startLine\":1,\"totalLines\":${lines.len()}}}"
+    let part = std.text.join(if lines.len() > 80 { lines.slice(40, 80) } else { lines.clone() }, "\n")
+    let ranged = "{\"type\":\"text\",\"file\":{\"filePath\":$file,\"content\":${std.json.encode(part)},\"numLines\":40,\"startLine\":41,\"totalLines\":${lines.len()}}}"
+    let log = std.text.join(shown, "\n")
+    let bash = "{\"stdout\":${std.json.encode(log)},\"stderr\":\"\",\"interrupted\":false,\"isImage\":false}"
+    let grep = "{\"mode\":\"content\",\"numFiles\":0,\"filenames\":[],\"content\":\"a.ts:1:export function makeWidget()\",\"numLines\":1}"
+    let edit_input = "{\"file_path\":$file,\"old_string\":\"a\",\"new_string\":\"b\"}"
+    let edited = "{\"filePath\":$file,\"oldString\":\"a\",\"newString\":\"b\"}"
+    let search = "{\"pattern\":\"makeWidget\"}"
+    let command = "{\"command\":\"cat notes.txt\"}"
+    let prompt = "\"prompt\":\"where is makeWidget defined and what calls it?\""
+    let patch = "{\"command\":${std.json.encode("*** Begin Patch\n*** Update File: $source\n@@\n-a\n+b\n*** End Patch")}}"
+    let out: Vec<Message> = []
+    let add: Vec<(str, str, str)> = [
+        ("session start", "claude", hook_json("SessionStart", repo, "\"source\":\"startup\"")),
+        ("prompt", "claude", hook_json("UserPromptSubmit", repo, prompt)),
+        ("before search", "claude", tool_json(repo, Call { event: "PreToolUse", name: "Grep", id: "t1", input: search.clone(), response: "" })),
+        ("search result", "claude", tool_json(repo, Call { event: "PostToolUse", name: "Grep", id: "t2", input: search.clone(), response: grep })),
+        ("shell result", "claude", tool_json(repo, Call { event: "PostToolUse", name: "Bash", id: "t3", input: command.clone(), response: bash.clone() })),
+        ("whole file read", "claude", tool_json(repo, Call { event: "PostToolUse", name: "Read", id: "t4", input: "{\"file_path\":$file}", response: read.clone() })),
+        ("partial file read", "claude", tool_json(repo, Call { event: "PostToolUse", name: "Read", id: "t5", input: "{\"file_path\":$file,\"offset\":41,\"limit\":40}", response: ranged.clone() })),
+        ("after an edit", "claude", tool_json(repo, Call { event: "PostToolUse", name: "Edit", id: "t6", input: edit_input.clone(), response: edited.clone() })),
+        ("subagent start", "claude", hook_json("SubagentStart", repo, "\"agent_id\":\"a1\"")),
+        ("session start", "codex", hook_json("SessionStart", repo, "\"source\":\"startup\"")),
+        ("prompt", "codex", hook_json("UserPromptSubmit", repo, prompt)),
+        ("shell result", "codex", tool_json(repo, Call { event: "PostToolUse", name: "Bash", id: "call_1", input: command.clone(), response: std.json.encode(log) })),
+        ("shell result in a script", "codex", tool_json(repo, Call { event: "PostToolUse", name: "Bash", id: "exec-1", input: command.clone(), response: std.json.encode(log) })),
+        ("after an edit", "codex", tool_json(repo, Call { event: "PostToolUse", name: "apply_patch", id: "exec-2", input: patch.clone(), response: "\"Exit code: 0\"" })),
+    ]
+    for a in add { out.push(Message { kind: a.0.clone(), agent: a.1.clone(), text: a.2.clone() }) }
+    out
+}
+
+/// The biggest TypeScript or Rust file, which is what makes the outline work hardest.
+fn biggest_source(dir: str, depth: u64, mut best: str, mut size: u64) needs { std.sys.Fs } {
+    let listed: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => [] }
+    for entry in listed {
+        let path = std.path.join(dir, entry.name)
+        if entry.kind == .Dir {
+            let skip: Vec<str> = ["node_modules", ".git", "dist", "build", "target", "vendor"]
+            if depth < 8 && !skip.contains(entry.name) { biggest_source(path, depth + 1, mut best, mut size) }
+        } else if entry.kind == .File && (entry.name.ends_with(".ts") || entry.name.ends_with(".tsx") || entry.name.ends_with(".rs")) && !entry.name.ends_with(".d.ts") {
+            let stat: Option<std.sys.Stat> = try std.sys.Fs.lstat(path)
+            let .Some(st) = stat else { continue }
+            if st.len > size && st.len < 1000000 {
+                size = st.len
+                best = path.clone()
+            }
+        }
+    }
+}
+
+fn speed_input(m: Message, run: u64, state: str) -> str {
+    m.text.replace("{session}", "speed-$state-$run")
+}
+
+/// Times `vein hook claude` as Claude Code starts it.
+fn claude_times(m: Message, runs: u64, state: str, env: Vec<str>, mut printed: u64) -> Vec<u64> needs { std.sys.Process, std.sys.Clock } {
+    let out: Vec<u64> = []
+    for i in 0..runs {
+        let input = speed_input(m, i, state)
+        let started = std.sys.Clock.now()
+        let ran = vein(["hook", "claude"], input, env)
+        let took = (std.sys.Clock.now() - started) / 1000
+        if ran.code == 0 { out.push(took) }
+        if !ran.stdout.is_empty() { printed += 1 }
+    }
+    out.sort()
+    out
+}
+
+/// One line from the MCP server's output.
+fn read_reply(mut child: std.sys.IoChild, mut buf: std.bytes.Bytes) -> bool {
+    buf.clear()
+    loop {
+        let n = try child.read_stdout_within(mut buf, 5000000000)
+        if n.is_err() || buf.is_empty() { return false }
+        if buf.view_of()[buf.len() - 1] == '\n' { return true }
+    }
+    false
+}
+
+/// A `vein_hook` answer of nothing: Codex gets an empty object, which changes nothing.
+fn codex_silent(reply: str) -> bool {
+    reply.contains("\"text\":\"{}\"") || reply.contains("\"text\":\"\"")
+}
+
+/// Times the `vein_hook` tool of a running `vein mcp`, which is how Codex calls Vein.
+fn codex_times(m: Message, runs: u64, state: str, mut child: std.sys.IoChild, mut printed: u64) -> Vec<u64> needs { std.sys.Clock } {
+    let out: Vec<u64> = []
+    let buf = std.bytes.Bytes.new()
+    for i in 0..runs {
+        let request = "{\"jsonrpc\":\"2.0\",\"id\":$i,\"method\":\"tools/call\",\"params\":{\"name\":\"vein_hook\",\"arguments\":${speed_input(m, i, state)}}}\n"
+        let started = std.sys.Clock.now()
+        let wrote = try child.write_all(request)
+        if wrote.is_err() || !read_reply(mut child, mut buf) { break }
+        out.push((std.sys.Clock.now() - started) / 1000)
+        let reply = buf.to_str() ?? ""
+        if !codex_silent(reply) { printed += 1 }
+    }
+    out.sort()
+    out
+}
+
+@derive(Copy)
+struct Pass {
+    ok: bool
+    printed: u64
+}
+
+fn time_all(messages: Vec<Message>, runs: u64, state: str, env: Vec<str>) -> Pass needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let result = Pass { ok: true, printed: 0 }
+    let cmd = std.sys.command("dist/vein.exe")
+    std.sys.arg(mut cmd, "mcp")
+    cmd.env = .Some(env.clone())
+    let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: false, reset_sigpipe: true }
+    try {
+        let child = std.sys.spawn_io(cmd, options)?
+        for m in messages {
+            let sorted = if m.agent == "claude" {
+                claude_times(m, runs, state, env, mut result.printed)
+            } else {
+                codex_times(m, runs, state, mut child, mut result.printed)
+            }
+            say(speed_row("${m.agent} ${m.kind}", runs, sorted))
+            if sorted.len() < runs || rank(sorted, 95) > HOOK_P95_LIMIT_US { result.ok = false }
+        }
+        std.sys.IoChild.abort(move child)
+    } catch {
+        std.sys.IoError { .. } => {
+            say("could not start vein mcp")
+            result.ok = false
+        }
+    }
+    result
+}
+
+/// Asks for a symbol until the graph answers. `vein mcp` waits by itself for a graph being built.
+fn graph_ready(repo: str, env: Vec<str>) -> bool needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let program = std.sys.Fs.resolve("dist/vein.exe") ?? "dist/vein.exe"
+    let asked = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"find_symbol\",\"arguments\":{\"name\":\"main\"}}}\n"
+    let from = std.sys.Clock.now()
+    while std.sys.Clock.now() - from < 60000000000 {
+        let ran = vein_at(program, repo, ["mcp"], asked, env)
+        if ran.stdout.contains("\"result\"") && !ran.stdout.contains("\"isError\":true") { return true }
+        std.sys.Clock.sleep(std.time.millis(250))
+    }
+    false
+}
+
+const ERRORS_RUNS: u64 = 5
+/// The plan's bar for the check after an edit.
+const ERRORS_LIMIT_US: u64 = 2000000
+
+/// Times the check for new errors after an edit of `file`, which is not changed. The first edits
+/// start its language server.
+fn errors_row(repo: str, file: str, env: Vec<str>) -> str needs { std.sys.Process, std.sys.Clock } {
+    let path = std.json.encode(file)
+    let input = "{\"file_path\":$path,\"old_string\":\"a\",\"new_string\":\"b\"}"
+    let before = tool_json(repo, Call { event: "PreToolUse", name: "Edit", id: "e1", input: input.clone(), response: "" }).replace("{session}", "speed-errors")
+    let after = tool_json(repo, Call { event: "PostToolUse", name: "Edit", id: "e1", input, response: "{\"filePath\":$path}" }).replace("{session}", "speed-errors")
+    let times: Vec<u64> = []
+    let unchecked: u64 = 0
+    for _ in 0..ERRORS_RUNS {
+        let _ = vein(["hook", "claude"], before, env)
+        let from = std.sys.Clock.now()
+        let ran = vein(["hook", "claude"], after, env)
+        times.push((std.sys.Clock.now() - from) / 1000)
+        if ran.stdout.contains("not checked for new errors") { unchecked += 1 }
+    }
+    times.sort()
+    let verdict = if rank(times, 95) <= ERRORS_LIMIT_US { "ok" } else { "OVER" }
+    "new-errors check: $ERRORS_RUNS edits, median ${ms(rank(times, 50))} ms, slowest ${ms(rank(times, 100))} ms, $verdict; the language server was not ready for $unchecked of them"
+}
+
+struct SpeedOptions {
+    repo: str
+    runs: u64
+    force: bool
+}
+
+/// Whether to time the programs already in `dist/` instead of building them first.
+fn as_built(args: Vec<str>) -> bool { args.contains("--no-build") }
+
+fn speed_options(args: Vec<str>) -> Option<SpeedOptions> {
+    let out = SpeedOptions { repo: "", runs: SPEED_RUNS, force: false }
+    let i: u64 = 1
+    while i < args.len() {
+        let flag = args[i].clone()
+        if flag == "--force" {
+            out.force = true
+            i += 1
+            continue
+        }
+        if flag == "--no-build" {
+            i += 1
+            continue
+        }
+        let .Some(value) = args.get_cloned(i + 1) else { return .None }
+        if flag == "--repo" {
+            out.repo = value
+        } else if flag == "--runs" {
+            let runs: Option<u64> = try std.num.parse_u64(value)
+            let .Some(n) = runs else { return .None }
+            out.runs = n
+        } else {
+            return .None
+        }
+        i += 2
+    }
+    if out.repo.is_empty() || out.runs == 0 { return .None }
+    .Some(out)
+}
+
+/// Sends the mix to the real programs with the service up, stops it, and sends it again.
+/// The repository is only read, and Vein writes to a temporary data folder.
+pub fn speed(args: Vec<str>) -> bool needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let .Some(options) = speed_options(args) else {
+        say("usage: veindev speed --repo DIR [--runs N] [--force] [--no-build]")
+        return false
+    }
+    let before = machine_load()
+    say("machine before: ${describe(before)}")
+    let why: Option<str> = if before is .Some(load) { too_busy(load) } else { .Some("the machine load cannot be read") }
+    if why is .Some(reason) {
+        if !options.force {
+            say("not timing anything: $reason. Use --force to time anyway and keep the load beside the result.")
+            return false
+        }
+        say("WARNING: timing anyway although $reason")
+    }
+    let best = ""
+    let size: u64 = 0
+    biggest_source(options.repo, 0, mut best, mut size)
+    let text = std.sys.Fs.read_text(best) ?? ""
+    if text.is_empty() {
+        say("no TypeScript or Rust file found in the repository")
+        return false
+    }
+    say("largest source file: ${text.lines().len()} lines, ${size / 1024} KB; ${options.runs} runs of each message")
+    let messages = mix(options.repo, best, text)
+    let home = temp_home("speed")
+    let env = env_for(home)
+    if vein(["service", "start"], "", env).code != 0 {
+        say("the service did not start")
+        return false
+    }
+    let started = std.sys.Clock.now()
+    if !graph_ready(options.repo, env) {
+        say("the graph was not ready within a minute")
+        return false
+    }
+    say("graph built in ${ms((std.sys.Clock.now() - started) / 1000)} ms, before any timing")
+    say("service up:")
+    let up = time_all(messages, options.runs, "up", env)
+    let errors = errors_row(options.repo, best, env)
+    let stopped = vein(["service", "stop"], "", env).code == 0
+    say("service stopped in the middle:")
+    let down = time_all(messages, options.runs, "down", env)
+    say("with the service up Vein answered ${up.printed} calls; stopped, it answered ${down.printed} (must be 0)")
+    say(errors)
+    say("machine after: ${describe(machine_load())}")
+    try { std.sys.Fs.remove_tree(home)? } catch { std.sys.IoError { path, .. } => say("could not remove $path") }
+    stopped && up.ok && down.ok && down.printed == 0
+}

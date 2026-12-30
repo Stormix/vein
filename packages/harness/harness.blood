@@ -1,0 +1,180 @@
+namespace vein.harness
+
+/// The agent sent an event Vein has no rule for.
+@derive(Eq, Show)
+pub struct Unsupported { pub what: str }
+
+/// Turns one agent's hook message into the form every other package uses.
+pub fn parse(agent: vein.protocol.Agent, json: str) -> vein.protocol.HookEvent fails { std.json.Bad, Unsupported } {
+    match agent {
+        .Claude => vein.harness.claude.parse(json)?,
+        .Codex => vein.harness.codex.parse(json)?,
+    }
+}
+
+/// The text to print for the agent. Empty means "print nothing", which every agent reads as "carry on".
+pub fn reply(event: vein.protocol.HookEvent, decision: vein.protocol.HookDecision) -> str {
+    if decision.is_empty() { return "" }
+    match event.agent {
+        .Claude => vein.harness.claude.reply(event, decision),
+        .Codex => vein.harness.codex.reply(event, decision),
+    }
+}
+
+/// Fields both agents send under the same names.
+pub struct Common {
+    pub event_name: str
+    pub session_id: str
+    pub cwd: str
+    pub transcript_path: str
+    pub agent_id: Option<str>
+    pub prompt: Option<str>
+    pub source: Option<vein.protocol.SessionSource>
+    pub tool_name: Option<str>
+    pub tool_use_id: str
+    pub tool_input: str
+    pub tool_output: Option<str>
+    pub error: Option<str>
+}
+
+pub fn common(json: str) -> Common fails { std.json.Bad } {
+    let c = std.json.Cursor.new(json)
+    let tool_input = if c.opt_field("tool_input")? is .Some(v) { raw_text(v)? } else { "{}" }
+    let tool_output: Option<str> = if c.opt_field("tool_response")? is .Some(v) {
+        let text = if v.kind()? is .Str { v.as_str()? } else { raw_text(v)? }
+        .Some(text)
+    } else {
+        .None
+    }
+    Common {
+        event_name: c.str_or("hook_event_name", "")?,
+        session_id: c.str_or("session_id", "")?,
+        cwd: c.str_or("cwd", "")?,
+        transcript_path: c.opt_str("transcript_path")? ?? "",
+        agent_id: c.opt_str("agent_id")?,
+        prompt: c.opt_str("prompt")?,
+        source: source(c.opt_str("source")?),
+        tool_name: c.opt_str("tool_name")?,
+        tool_use_id: c.str_or("tool_use_id", "")?,
+        tool_input,
+        tool_output,
+        error: c.opt_str("error")?,
+    }
+}
+
+/// The value's own JSON.
+pub fn raw_text(v: std.json.Cursor) -> str fails { std.json.Bad } {
+    std.text.from_utf8_slice(v.raw()?) ?? ""
+}
+
+/// A string member of a JSON object, or nothing when the text is not an object or has no such string.
+pub fn string_at(json: str, key: str) -> Option<str> {
+    let found: Option<Option<str>> = try std.json.Cursor.new(json).opt_str(key)
+    found ?? .None
+}
+
+/// The text blocks of a tool result, and whether it holds anything else, such as an image.
+pub struct Blocks {
+    pub text: str
+    pub text_only: bool
+}
+
+pub fn blocks(json: str) -> Blocks fails { std.json.Bad } {
+    let c = std.json.Cursor.new(json)
+    if c.kind()? is .Str { return Blocks { text: c.as_str()?, text_only: true } }
+    let list = if c.kind()? is .Array { c } else { c.field("content")? }
+    let text = ""
+    let text_only = true
+    loop {
+        let .Some(item) = list.next_elem()? else { break }
+        if (item.opt_str("type")? ?? "") != "text" {
+            text_only = false
+            continue
+        }
+        if !text.is_empty() { text.push("\n") }
+        text.push(item.str_or("text", "")?)
+    }
+    Blocks { text, text_only }
+}
+
+pub fn is_absolute(path: str) -> bool {
+    path.starts_with("/") || path.starts_with("\\") || (path.len() > 1 && path.byte(1) == ':')
+}
+
+/// Tools may name a file relative to the folder they run in.
+pub fn resolve(cwd: str, path: str) -> str {
+    if is_absolute(path) || cwd.is_empty() || path.is_empty() { return path.clone() }
+    let rest = if path.starts_with("./") || path.starts_with(".\\") { path[2..path.len()].clone() } else { path.clone() }
+    let out = cwd.clone()
+    if !(out.ends_with("/") || out.ends_with("\\")) { out.push(if cwd.contains("\\") { "\\" } else { "/" }) }
+    out.push(rest)
+    out
+}
+
+fn source(name: Option<str>) -> Option<vein.protocol.SessionSource> {
+    let .Some(s) = name else { return .None }
+    if s == "startup" { .Some(.Startup) }
+    else if s == "resume" { .Some(.Resume) }
+    else if s == "clear" { .Some(.Clear) }
+    else if s == "compact" { .Some(.Compact) }
+    else if s == "fork" { .Some(.Fork) }
+    else { .None }
+}
+
+pub fn event_kind(name: str) -> vein.protocol.EventKind fails { Unsupported } {
+    if name == "SessionStart" { .SessionStart }
+    else if name == "UserPromptSubmit" { .Prompt }
+    else if name == "PreToolUse" { .BeforeTool }
+    else if name == "PostToolUse" || name == "PostToolUseFailure" { .AfterTool }
+    else if name == "Stop" { .Stop }
+    else if name == "SubagentStart" { .SubagentStart }
+    else if name == "SubagentStop" { .SubagentStop }
+    else if name == "SessionEnd" { .SessionEnd }
+    else if name == "PreCompact" || name == "PostCompact" { .Compact }
+    else { fail Unsupported { what: name.clone() } }
+}
+
+/// The event without its tool call, which each agent fills in itself.
+pub fn event(agent: vein.protocol.Agent, c: Common, move tool: Option<vein.protocol.ToolCall>) -> vein.protocol.HookEvent fails { Unsupported } {
+    vein.protocol.HookEvent {
+        agent,
+        kind: event_kind(c.event_name)?,
+        session_id: c.session_id.clone(),
+        cwd: c.cwd.clone(),
+        transcript_path: c.transcript_path.clone(),
+        agent_id: c.agent_id.clone(),
+        source: c.source,
+        prompt: c.prompt.clone(),
+        tool,
+    }
+}
+
+/// Cuts to `max` characters, never inside one.
+pub fn clip_chars(text: str, max: u64) -> str {
+    let seen: u64 = 0
+    let end: u64 = 0
+    for c in text.chars() {
+        if seen == max { return text[0..end].clone() }
+        seen += 1
+        end += if c < 128 { 1 } else if c < 2048 { 2 } else if c < 65536 { 3 } else { 4 }
+    }
+    text.clone()
+}
+
+/// Cuts to `max` bytes, never inside a character.
+pub fn clip_bytes(text: str, max: u64) -> str {
+    if text.len() <= max { return text.clone() }
+    text[0..text.floor_char_boundary(max)].clone()
+}
+
+/// Adds `"key":"value"` to a JSON object being written.
+pub fn push_field(mut out: str, key: str, value: str) {
+    push_raw(mut out, key, std.json.encode(value))
+}
+
+pub fn push_raw(mut out: str, key: str, raw: str) {
+    if !out.ends_with("{") { out.push(",") }
+    out.push(std.json.encode(key))
+    out.push(":")
+    out.push(raw)
+}

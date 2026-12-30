@@ -1,0 +1,113 @@
+namespace vein.replay
+
+/// Lines shorter than this are too common to show that a removed one was wanted.
+pub const HARM_MIN_LINE: u64 = 20
+
+/// Plan units per token of a tool result: once when it first enters the context, then on
+/// every later request that reads it from the cache.
+@derive(Eq, Show, Copy)
+pub struct Rate {
+    pub first: f64
+    pub again: f64
+}
+
+pub fn Rate.claude() -> Rate { Rate { first: vein.planuse.CLAUDE_CACHE_WRITE, again: vein.planuse.CLAUDE_CACHED_READ } }
+
+/// The plan units that `tokens` fewer tokens save over `later` requests.
+pub fn saved_units(rate: Rate, tokens: f64, later: u64) -> f64 {
+    if later == 0 { return 0.0 }
+    tokens * (rate.first + rate.again * (later - 1).to_f64())
+}
+
+@derive(Eq, Show, Copy)
+pub struct Row {
+    pub calls: u64
+    pub before: u64
+    pub after: u64
+    pub touched: u64
+    pub saved: f64
+}
+
+pub fn Row.none() -> Row { Row { calls: 0, before: 0, after: 0, touched: 0, saved: 0.0 } }
+
+@derive(Eq, Show, Copy)
+pub struct Harm {
+    pub trimmed: u64
+    /// The agent's next message repeated a line that had been removed.
+    pub quoted: u64
+    /// The agent's next message asked for the same thing again, or read the same file.
+    pub asked_again: u64
+}
+
+pub struct Group {
+    pub name: str
+    pub used: f64
+    pub saved: f64
+}
+
+/// Everything one agent's sessions add up to.
+pub struct Tally {
+    pub sessions: u64
+    pub unreadable: u64
+    pub direct: Vec<Row>
+    pub script: Vec<Row>
+    pub inner: Vec<Row>
+    pub harm: Harm
+    pub groups: Vec<Group>
+}
+
+pub fn Tally.new() -> Tally {
+    let rows: Vec<Row> = []
+    for _ in Bucket.all() { rows.push(Row.none()) }
+    Tally { sessions: 0, unreadable: 0, direct: rows.clone(), script: rows.clone(), inner: rows, harm: Harm { trimmed: 0, quoted: 0, asked_again: 0 }, groups: [] }
+}
+
+pub fn Tally.rows(t: Tally, mode: Mode) -> Vec<Row> {
+    match mode { .Direct => t.direct.clone(), .Script => t.script.clone(), .Inner => t.inner.clone() }
+}
+
+pub fn Tally.total(t: Tally, mode: Mode) -> Row {
+    let out = Row.none()
+    for r in t.rows(mode) {
+        out.calls += r.calls
+        out.before += r.before
+        out.after += r.after
+        out.touched += r.touched
+        out.saved = out.saved + r.saved
+    }
+    out
+}
+
+fn add_row(mut rows: Vec<Row>, at: Bucket, more: Row) {
+    let i = index_of(at)
+    let r = rows[i]
+    rows[i] = Row {
+        calls: r.calls + more.calls,
+        before: r.before + more.before,
+        after: r.after + more.after,
+        touched: r.touched + more.touched,
+        saved: r.saved + more.saved,
+    }
+}
+
+fn index_of(b: Bucket) -> u64 {
+    match b {
+        .Shell => 0, .Read => 1, .Search => 2, .List => 3, .Edit => 4, .Write => 5, .Patch => 6, .Mcp => 7, .Other => 8,
+    }
+}
+
+fn add(mut t: Tally, mode: Mode, at: Bucket, more: Row) {
+    match mode {
+        .Direct => add_row(mut t.direct, at, more),
+        .Script => add_row(mut t.script, at, more),
+        .Inner => add_row(mut t.inner, at, more),
+    }
+}
+
+fn group_at(mut t: Tally, name: str) -> u64 {
+    for i in 0..t.groups.len() {
+        if t.groups[i].name == name { return i }
+    }
+    t.groups.push(Group { name: name.clone(), used: 0.0, saved: 0.0 })
+    t.groups.len() - 1
+}

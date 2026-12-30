@@ -1,0 +1,58 @@
+namespace vein.tools
+
+// The optional small model. With `small_model` off nothing here reads more than the switch.
+
+const MAX_SORTED: u64 = 5
+
+/// The endpoint in `settings.json`, when `small_model` is on and an address is given. The key itself is
+/// never in the file: `small_model_key_env` names the variable that holds it.
+fn small_model(host: Host) -> Option<vein.decide.Endpoint> needs { std.sys.Env, std.sys.Fs } {
+    if !vein.protocol.Settings.load(host.data_dir, vein.protocol.Overrides.from_env()).small_model { return .None }
+    let text = std.sys.Fs.read_text(vein.protocol.settings_file(host.data_dir)) ?? "{}"
+    let url = text_arg(text, "small_model_url")
+    if url.is_empty() { return .None }
+    let key_env = text_arg(text, "small_model_key_env")
+    let key = if key_env.is_empty() { "" } else { std.sys.Env.var(key_env) ?? "" }
+    let api: vein.decide.Api = if text_arg(text, "small_model_api") == "openai" { .OpenAI } else { .Anthropic }
+    .Some(vein.decide.Endpoint { url, model: text_arg(text, "small_model_name"), api, key, timeout_ms: 0 })
+}
+
+/// Search hits with the files most useful for the pattern first.
+fn hits_by_use(model: Option<vein.decide.Endpoint>, pattern: str, hits: Vec<FileHits>) -> Vec<FileHits> needs { std.sys.Process } {
+    let .Some(endpoint) = model else { return hits.clone() }
+    let shown: Vec<str> = []
+    for h in hits { shown.push(h.lines[0].clone()) }
+    let out: Vec<FileHits> = []
+    provide { vein.decide.Model.Curl(endpoint) } {
+        for i in vein.decide.reorder_results(pattern, shown) { out.push(hits[i].clone()) }
+    }
+    out
+}
+
+/// Which note solves the same problem, even when it shares no word with the question.
+fn matching_note(model: vein.decide.Endpoint, problem: str, notes: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    provide { vein.decide.Model.Curl(model) } {
+        if vein.decide.match_past_fix(problem, notes) is .Some(i) { .Some(notes[i].clone()) } else { .None }
+    }
+}
+
+fn causes_first(model: vein.decide.Endpoint, errors: Vec<str>) -> Vec<u64> needs { std.sys.Process } {
+    provide { vein.decide.Model.Curl(model) } { vein.decide.sort_errors(errors) }
+}
+
+/// The error lines of a failed check, likely root causes first, or nothing to say.
+fn sorted_errors(model: Option<vein.decide.Endpoint>, output: str) -> str needs { std.sys.Process } {
+    let .Some(endpoint) = model else { return "" }
+    let errors: Vec<str> = []
+    for line in output.lines() {
+        let text = line.trim().clone()
+        let says = text.contains("error") || text.contains("Error") || text.starts_with("FAIL") || text.starts_with("not ok")
+        if says && errors.len() < vein.decide.MAX_CANDIDATES && !errors.contains(text) { errors.push(text) }
+    }
+    if errors.len() < 2 { return "" }
+    let out: Vec<str> = []
+    for i in causes_first(endpoint, errors) {
+        if out.len() < MAX_SORTED { out.push("  ${errors[i]}") }
+    }
+    "likely causes first, sorted by the small model:\n${std.text.join(out, "\n")}\n"
+}

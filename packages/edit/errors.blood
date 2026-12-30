@@ -1,0 +1,178 @@
+namespace vein.edit
+
+pub const MAX_NEW_ERRORS_IN_FILE: u64 = 5
+pub const MAX_NEW_ERRORS_ELSEWHERE: u64 = 3
+/// What the two hooks around an edit may each take. Together they stay under 2 seconds, and each
+/// under what `vein.exe` waits for.
+pub const BEFORE_EDIT_MS: u64 = 300
+pub const AFTER_EDIT_MS: u64 = 1_500
+pub const BEFORE_TOOL_EDIT_MS: u64 = 5_000
+/// Part of `AFTER_EDIT_MS` kept back for quick fixes.
+const FIX_RESERVE_MS: u64 = 400
+/// No quick fix is asked for with less time than this left.
+const FIX_MARGIN_MS: u64 = 100
+
+/// The errors there were before an edit. `ready` is false when the server had not finished, so
+/// the list may be short.
+@derive(std.Json, Eq, Show)
+pub struct Baseline {
+    pub problems: Vec<vein.lsp.Problem>
+    pub ready: bool
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Report {
+    pub errors: Vec<vein.lsp.Problem>
+    /// New errors left out by the limits.
+    pub more: u64
+    pub before_ready: bool
+}
+
+fn exact_key(p: vein.lsp.Problem) -> str {
+    "${vein.lsp.path_key(p.at.file)}\n${p.code}\n${p.message}\n${p.line_text}"
+}
+
+fn loose_key(p: vein.lsp.Problem) -> str {
+    "${vein.lsp.path_key(p.at.file)}\n${p.code}\n${p.message}"
+}
+
+fn count_of(counts: Map<str, u64>, key: str) -> u64 {
+    counts.lookup(key) ?? 0
+}
+
+/// Whether an edit turned line `a` into line `b` by changing less than half of the shorter one.
+fn alike(a: str, b: str) -> bool {
+    let short = std.num.min(a.len(), b.len())
+    let head = loop (i: u64 = 0) {
+        if i >= short || a.byte(i) != b.byte(i) { break i }
+        continue(i + 1)
+    }
+    let tail = loop (i: u64 = 0) {
+        if i >= short - head || a.byte(a.len() - 1 - i) != b.byte(b.len() - 1 - i) { break i }
+        continue(i + 1)
+    }
+    (head + tail) * 2 > short
+}
+
+/// The errors in `after` that were not in `before`. Lines move, so an error is known by its text,
+/// and by its message when the edit changed that very line.
+pub fn new_problems(before: Vec<vein.lsp.Problem>, after: Vec<vein.lsp.Problem>) -> Vec<vein.lsp.Problem> {
+    let exact: Map<str, u64> = Map.new()
+    for p in before {
+        if p.is_error { exact.insert(exact_key(p), count_of(exact, exact_key(p)) + 1) }
+    }
+    let unmatched: Vec<vein.lsp.Problem> = []
+    for p in after {
+        if !p.is_error { continue }
+        let n = count_of(exact, exact_key(p))
+        if n > 0 {
+            exact.insert(exact_key(p), n - 1)
+        } else {
+            unmatched.push(p.clone())
+        }
+    }
+    // What is left is the same error on an edited line only when the line is still much the same.
+    let gone: Vec<vein.lsp.Problem> = []
+    for p in before {
+        let n = count_of(exact, exact_key(p))
+        if p.is_error && n > 0 {
+            exact.insert(exact_key(p), n - 1)
+            gone.push(p.clone())
+        }
+    }
+    let used: Set<u64> = Set.new()
+    let out: Vec<vein.lsp.Problem> = []
+    for p in unmatched {
+        let found = loop (i: u64 = 0) {
+            if i >= gone.len() { break false }
+            if !used.contains(i) && loose_key(gone[i]) == loose_key(p) && alike(gone[i].line_text, p.line_text) {
+                let _ = used.insert(i)
+                break true
+            }
+            continue(i + 1)
+        }
+        if !found { out.push(p.clone()) }
+    }
+    out
+}
+
+/// At most 5 errors from the edited files and 3 from elsewhere.
+pub fn limit(found: Vec<vein.lsp.Problem>, edited: Vec<str>, root: str, before_ready: bool) -> Report {
+    let keys: Vec<str> = []
+    for f in edited {
+        keys.push(vein.lsp.path_key(vein.lsp.full_path(root, f)))
+    }
+    let errors: Vec<vein.lsp.Problem> = []
+    let inside: u64 = 0
+    let outside: u64 = 0
+    let more: u64 = 0
+    for p in found {
+        if keys.contains(vein.lsp.path_key(vein.lsp.full_path(root, p.at.file))) {
+            if inside < MAX_NEW_ERRORS_IN_FILE {
+                inside += 1
+                errors.push(p.clone())
+            } else {
+                more += 1
+            }
+        } else if outside < MAX_NEW_ERRORS_ELSEWHERE {
+            outside += 1
+            errors.push(p.clone())
+        } else {
+            more += 1
+        }
+    }
+    Report { errors, more, before_ready }
+}
+
+/// What to tell the agent.
+pub fn Report.text(r: Report) -> str {
+    let out = if r.before_ready {
+        "New errors after this edit:"
+    } else {
+        "Errors after this edit (the check before it was not ready, so some may be old):"
+    }
+    for e in r.errors {
+        out.push("\n${e.at.file}:${e.at.line}:${e.at.column} ${e.message}")
+        if e.quick_fix is .Some(fix) { out.push("\n  quick fix: $fix") }
+    }
+    if r.more > 0 { out.push("\n... and ${r.more} more") }
+    out
+}
+
+/// Notes the errors in `files` before a hook lets them be edited.
+pub fn check_before(mut pool: vein.lsp.Pool, root: str, files: Vec<str>) -> Baseline needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    check_within(mut pool, root, files, BEFORE_EDIT_MS)
+}
+
+/// The same for a tool's own edit, which no hook deadline hurries.
+pub fn check_before_tool(mut pool: vein.lsp.Pool, root: str, files: Vec<str>) -> Baseline needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    check_within(mut pool, root, files, BEFORE_TOOL_EDIT_MS)
+}
+
+fn check_within(mut pool: vein.lsp.Pool, root: str, files: Vec<str>, budget_ms: u64) -> Baseline needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let found: Result<vein.lsp.Diagnostics, vein.lsp.Unavailable> = try vein.lsp.diagnostics(mut pool, root, files, budget_ms)
+    match found {
+        .Ok(d) => Baseline { problems: d.problems.clone(), ready: d.complete },
+        .Err(_) => Baseline { problems: [], ready: false },
+    }
+}
+
+/// The errors the edit of `files` introduced, however it was made. `.None` when there are none or
+/// the servers could not say within `AFTER_EDIT_MS`.
+pub fn check_after(mut pool: vein.lsp.Pool, root: str, files: Vec<str>, baseline: Baseline) -> Option<Report> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let timer = std.time.Timer.start()
+    let found: Result<vein.lsp.Diagnostics, vein.lsp.Unavailable> = try vein.lsp.diagnostics(mut pool, root, files, AFTER_EDIT_MS - FIX_RESERVE_MS)
+    let current: Vec<vein.lsp.Problem> = match found {
+        .Ok(d) => d.problems.clone(),
+        .Err(_) => return .None,
+    }
+    let report = limit(new_problems(baseline.problems, current), files, root, baseline.ready)
+    if report.errors.is_empty() { return .None }
+    for e in mut report.errors {
+        let spent = timer.elapsed_ms()
+        if spent + FIX_MARGIN_MS >= AFTER_EDIT_MS { break }
+        let fixes: Result<Vec<vein.lsp.Fix>, vein.lsp.Unavailable> = try vein.lsp.quick_fixes(mut pool, root, e, AFTER_EDIT_MS - FIX_MARGIN_MS - spent)
+        if fixes is .Ok(list) && list.len() > 0 { e.quick_fix = .Some(list[0].title.clone()) }
+    }
+    .Some(report)
+}

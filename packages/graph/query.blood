@@ -1,0 +1,437 @@
+namespace vein.graph
+
+pub const UNIFORM_SHARE: f64 = 0.7
+pub const BOOST_EDITED: f64 = 5.0
+pub const BOOST_ENTRY: f64 = 4.0
+pub const BOOST_MENTIONED: f64 = 3.0
+pub const BOOST_OPEN: f64 = 2.0
+pub const BOOST_PROMPT_MIN: f64 = 3.0
+pub const BOOST_PROMPT_MAX: f64 = 8.0
+pub const RANK_SCALE: f64 = 1000.0
+pub const CHURN_WEIGHT: f64 = 60.0
+pub const BUGFIX_WEIGHT: f64 = 60.0
+pub const NEIGHBOUR_SCORE: f64 = 1.0
+pub const COCHANGE_UNIT: f64 = 5.0
+pub const COCHANGE_CAP: f64 = 3.0
+pub const SMALL_BARREL_FACTOR: f64 = 0.6
+pub const SMALL_BARREL_LINES: u64 = 50
+
+/// What this request is about. Paths are relative to the project root.
+@derive(std.Json, Eq, Show)
+pub struct Boost {
+    pub edited: Vec<str>
+    pub mentioned: Vec<str>
+    pub open: Vec<str>
+    pub prompt_words: Vec<str>
+    /// Adds the bug-fix history term. Off unless the user turns it on.
+    pub bug_fix: bool
+}
+
+pub fn Boost.none() -> Boost {
+    Boost { edited: [], mentioned: [], open: [], prompt_words: [], bug_fix: false }
+}
+
+fn is_entry_point(path: str) -> bool {
+    let leaf = leaf_of(path)
+    let stem = leaf.split(".").get_cloned(0) ?? ""
+    stem == "main" || stem == "lib" || stem == "index" || stem == "app" || stem == "App"
+}
+
+fn lowercase(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        out.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
+    }
+    out.to_str() ?? ""
+}
+
+fn file_at(g: Graph, path: str) -> Option<u64> {
+    g.by_path.lookup(path.replace("\\", "/"))
+}
+
+/// The restart weight of every file the request points at: the strongest reason counts.
+fn boosted(g: Graph, boost: Boost) -> Map<u64, f64> {
+    let out: Map<u64, f64> = Map.new()
+    let lists: [(Vec<str>, f64); 3] = [
+        (boost.edited.clone(), BOOST_EDITED), (boost.mentioned.clone(), BOOST_MENTIONED), (boost.open.clone(), BOOST_OPEN),
+    ]
+    for list in lists {
+        for path in list.0 {
+            let .Some(f) = file_at(g, path) else { continue }
+            let old: f64 = out.lookup(f) ?? 0.0
+            out.insert(f, old.max(list.1))
+        }
+    }
+    let words: Vec<str> = []
+    for word in boost.prompt_words {
+        if word.len() >= 3 { words.push(lowercase(word)) }
+    }
+    if words.is_empty() { return out }
+    let bits: Vec<Vec<u64>> = []
+    for word in words {
+        let of: Vec<u64> = []
+        for i in 2..word.len() { of.push(gram_bit(word, i - 2)) }
+        bits.push(of)
+    }
+    for f in 0..g.files.len() {
+        let hits: u64 = 0
+        for w in 0..words.len() {
+            if may_hold(g, f, bits[w]) && g.searchable[f].contains(words[w]) { hits += 1 }
+        }
+        if hits == 0 { continue }
+        let weight = (BOOST_PROMPT_MIN + (hits - 1).to_f64()).min(BOOST_PROMPT_MAX)
+        let old: f64 = out.lookup(f) ?? 0.0
+        out.insert(f, old.max(weight))
+    }
+    out
+}
+
+/// False when a file's names surely lack a word, whose three-letter pieces have the bits `of`.
+fn may_hold(g: Graph, file: u64, of: Vec<u64>) -> bool {
+    for bit in of {
+        if g.grams[file * GRAM_WORDS + bit / 64] & (1 << (bit % 64)) == 0 { return false }
+    }
+    true
+}
+
+/// Files ordered by `pagerank*1000 + 60*churn/maxChurn`, plus what the request adds.
+pub fn ranked(g: Graph, boost: Boost, limit: u64) -> Vec<RankedFile> {
+    let weights = boosted(g, boost)
+    let rank = if weights.len() == 0 { g.rank.clone() } else { page_rank(g.edges, restarts(g.files, weights)) }
+    let context: Vec<u64> = []
+    for list in [boost.edited.clone(), boost.mentioned.clone(), boost.open.clone()] {
+        for path in list {
+            if file_at(g, path) is .Some(f) { context.push(f) }
+        }
+    }
+    let near: Set<u64> = Set.new()
+    let together: Map<u64, f64> = Map.new()
+    for c in context {
+        for other in g.links[c].keys_view() { let _ = near.insert(other) }
+        for f in 0..g.files.len() {
+            if g.links[f].contains(c) { let _ = near.insert(f) }
+        }
+        for pair in vein.history.pairs_for(g.history, g.files[c].path) {
+            let .Some(other) = g.by_path.lookup(pair.b) else { continue }
+            let amount = (pair.count.to_f64() / COCHANGE_UNIT).min(COCHANGE_CAP) * vein.history.factor(pair.score)
+            let old: f64 = together.lookup(other) ?? 0.0
+            together.insert(other, old.max(amount))
+        }
+    }
+    let scored: Vec<Scored> = Vec.with_capacity(g.files.len())
+    for f in 0..g.files.len() {
+        let score = rank[f] * RANK_SCALE + g.churn_scores[f]
+        if boost.bug_fix && g.history.max_bugfix > 0.0 {
+            score += BUGFIX_WEIGHT * vein.history.bugfix_churn(g.history, g.files[f].path) / g.history.max_bugfix
+        }
+        if near.contains(f) && !context.contains(f) { score += NEIGHBOUR_SCORE }
+        score += together.lookup(f) ?? 0.0
+        if g.barrel[f] && g.files[f].lines <= SMALL_BARREL_LINES { score *= SMALL_BARREL_FACTOR }
+        scored.push(Scored { file: f, score })
+    }
+    scored.sort_by { a, b =>
+        if a.score > b.score { std.Ordering.Less } else if a.score < b.score { std.Ordering.Greater }
+        else { g.files[a.file].path.cmp(g.files[b.file].path) }
+    }
+    scored.truncate(limit)
+    let out: Vec<RankedFile> = []
+    for s in scored { out.push(RankedFile { path: g.files[s.file].path.clone(), score: s.score }) }
+    out
+}
+
+@derive(Copy)
+struct Scored {
+    file: u64
+    score: f64
+}
+
+fn kind_of(kind: str) -> SymbolKind {
+    if kind == "function" || kind == "macro" { .Function }
+    else if kind == "method" { .Method }
+    else if kind == "class" || kind == "struct" { .Class }
+    else if kind == "constant" { .Constant }
+    else if kind == "variable" || kind == "field" || kind == "element" || kind == "property" || kind == "rule" || kind == "key" { .Variable }
+    else if kind == "component" { .Class }
+    else if kind == "module" { .Module }
+    else { .Type }
+}
+
+fn symbol(g: Graph, file: u64, def: u64) -> Symbol {
+    let d = g.files[file].definitions[def].clone()
+    Symbol {
+        name: d.name.clone(), kind: kind_of(d.kind), file: g.files[file].path.clone(), line: d.first_line,
+        exported: d.exported, end_line: d.last_line, signature: d.signature.clone(),
+    }
+}
+
+/// Higher ranked files first, then by path and line.
+fn in_rank_order(g: Graph, mut found: Vec<DefAt>) {
+    found.sort_by { a, b =>
+        let x = g.rank[a.file]
+        let y = g.rank[b.file]
+        if x > y { std.Ordering.Less } else if x < y { std.Ordering.Greater }
+        else if a.file != b.file { a.file.cmp(b.file) }
+        else { a.def.cmp(b.def) }
+    }
+}
+
+/// What the graph can say about a language. Where `calls` or `imports` is false, links and callers
+/// there are matched by name or missing.
+@derive(std.Json, Eq, Show, Copy)
+pub struct Capabilities {
+    pub language: vein.grammars.Language
+    pub symbols: bool
+    /// Its import statements resolve to files of the project.
+    pub imports: bool
+    /// Calls are found, and matched by name.
+    pub calls: bool
+    /// The queries cover every kind of declaration, apart from the fields of types.
+    pub all_declarations: bool
+}
+
+pub fn capabilities(language: vein.grammars.Language) -> Capabilities {
+    let all = language == .TypeScript || language == .Tsx || language == .JavaScript || language == .Rust
+        || language == .Python || language == .Go || language == .Blood
+    let none = language == .Json || language == .Toml || language == .Yaml || language == .Markdown
+    let markup = language == .Html || language == .Css || language == .Sql
+    Capabilities {
+        language,
+        symbols: !none,
+        imports: !none && !markup && language != .Blood,
+        calls: !none && !markup,
+        all_declarations: all,
+    }
+}
+
+/// A file the graph holds nothing about, and why.
+@derive(std.Json, Eq, Show)
+pub struct Skipped {
+    pub path: str
+    pub reason: str
+}
+
+const MAX_LISTED_SKIPPED: u64 = 20
+
+/// The answer to a name query, with what it may be missing. Whoever would answer a search from this
+/// must not when `complete` is false.
+@derive(std.Json, Eq, Show)
+pub struct NameAnswer {
+    pub symbols: Vec<Symbol>
+    pub complete: bool
+    /// The first `MAX_LISTED_SKIPPED` files that were not read.
+    pub skipped: Vec<Skipped>
+    pub skipped_count: u64
+    /// Languages with a file that uses the name and declaration kinds the queries do not cover.
+    pub partial_languages: Vec<vein.grammars.Language>
+}
+
+fn answer_for(g: Graph, move symbols: Vec<Symbol>, matches: str -> bool) -> NameAnswer {
+    let skipped: Vec<Skipped> = []
+    let count: u64 = 0
+    let partial: Vec<vein.grammars.Language> = []
+    for f in 0..g.files.len() {
+        if !g.files[f].skipped.is_empty() {
+            count += 1
+            if skipped.len() < MAX_LISTED_SKIPPED {
+                skipped.push(Skipped { path: g.files[f].path.clone(), reason: g.files[f].skipped.clone() })
+            }
+        }
+        let language = g.files[f].language
+        if capabilities(language).all_declarations || partial.contains(language) { continue }
+        for u in g.files[f].uses {
+            if matches(u.name) {
+                partial.push(language)
+                break
+            }
+        }
+    }
+    NameAnswer { symbols, complete: count == 0 && partial.is_empty(), skipped, skipped_count: count, partial_languages: partial }
+}
+
+/// Definitions with exactly this name.
+pub fn find(g: Graph, name: str) -> NameAnswer {
+    let out: Vec<Symbol> = []
+    if g.name_ids.lookup(name) is .Some(id) {
+        let found = g.defined[id].clone()
+        in_rank_order(g, mut found)
+        for at in found { out.push(symbol(g, at.file, at.def)) }
+    }
+    answer_for(g, move out, { used => used == name })
+}
+
+/// Definitions whose name contains `text`, ignoring case.
+pub fn find_containing(g: Graph, text: str, limit: u64) -> NameAnswer {
+    let wanted = lowercase(text)
+    let found: Vec<DefAt> = []
+    for id in 0..g.names.len() {
+        if !lowercase(g.names[id]).contains(wanted) { continue }
+        for at in g.defined[id] { found.push(at) }
+    }
+    in_rank_order(g, mut found)
+    let cut_short = found.len() > limit
+    found.truncate(limit)
+    let out: Vec<Symbol> = []
+    for at in found { out.push(symbol(g, at.file, at.def)) }
+    let answer = answer_for(g, move out, { used => lowercase(used).contains(wanted) })
+    if cut_short { answer.complete = false }
+    answer
+}
+
+/// The definitions of a file in line order.
+pub fn symbols_in(g: Graph, path: str) -> Vec<Symbol> {
+    let out: Vec<Symbol> = []
+    let .Some(f) = file_at(g, path) else { return out }
+    for d in 0..g.files[f].definitions.len() {
+        if g.files[f].definitions[d].kind != "impl" { out.push(symbol(g, f, d)) }
+    }
+    out
+}
+
+/// The definitions of a file, most used first: calls from other files 1, from the same file 0.3,
+/// from tests 0.2, imports 0.5, type imports 0.15.
+pub fn top_symbols(g: Graph, path: str, limit: u64) -> Vec<Symbol> {
+    let out: Vec<Symbol> = []
+    let .Some(f) = file_at(g, path) else { return out }
+    let order: Vec<u64> = []
+    for d in 0..g.files[f].definitions.len() {
+        if g.files[f].definitions[d].kind != "impl" { order.push(d) }
+    }
+    order.sort_by { a, b =>
+        let x: f64 = g.symbol_scores.lookup(def_key(f, a)) ?? 0.0
+        let y: f64 = g.symbol_scores.lookup(def_key(f, b)) ?? 0.0
+        if x > y { std.Ordering.Less } else if x < y { std.Ordering.Greater } else { a.cmp(b) }
+    }
+    order.truncate(limit)
+    for d in order { out.push(symbol(g, f, d)) }
+    out
+}
+
+/// The innermost definition around a line.
+pub fn symbol_at(g: Graph, path: str, line: u64) -> Option<Symbol> {
+    let .Some(f) = file_at(g, path) else { return .None }
+    let best: Option<u64> = .None
+    let span: u64 = std.u64.MAX
+    for d in 0..g.files[f].definitions.len() {
+        let first = g.files[f].definitions[d].first_line
+        let last = g.files[f].definitions[d].last_line
+        if g.files[f].definitions[d].kind == "impl" || line < first || line > last { continue }
+        if last - first <= span {
+            best = .Some(d)
+            span = last - first
+        }
+    }
+    let .Some(d) = best else { return .None }
+    .Some(symbol(g, f, d))
+}
+
+/// Files that import from this one, highest ranked first.
+pub fn importers(g: Graph, path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(f) = file_at(g, path) else { return out }
+    let from = g.importers_of[f].clone()
+    from.sort_by { a, b =>
+        let x = g.rank[a]
+        let y = g.rank[b]
+        if x > y { std.Ordering.Less } else if x < y { std.Ordering.Greater } else { a.cmp(b) }
+    }
+    for i in from { out.push(g.files[i].path.clone()) }
+    out
+}
+
+fn key_of(g: Graph, wanted: Symbol) -> Option<u64> {
+    let .Some(f) = file_at(g, wanted.file) else { return .None }
+    for d in 0..g.files[f].definitions.len() {
+        if g.files[f].definitions[d].name == wanted.name && g.files[f].definitions[d].first_line == wanted.line {
+            return .Some(def_key(f, d))
+        }
+    }
+    .None
+}
+
+/// Where a symbol is called. Every entry is matched by name, so every entry is a guess.
+pub fn callers(g: Graph, wanted: Symbol) -> Vec<Reference> {
+    let out: Vec<Reference> = []
+    let .Some(key) = key_of(g, wanted) else { return out }
+    let .Some(found) = g.callers_of.get_cloned(key) else { return out }
+    for call in found {
+        out.push(Reference { file: g.files[call.file].path.clone(), line: call.line, certainty: .Guess })
+    }
+    out
+}
+
+pub fn call_count(g: Graph, wanted: Symbol) -> u64 {
+    let .Some(key) = key_of(g, wanted) else { return 0 }
+    let .Some(found) = g.callers_of.get_view(key) else { return 0 }
+    found.len()
+}
+
+/// What a language server reported, then every guess it did not report, still marked as a guess. A
+/// server is silent about files outside its project, so silence never drops a caller.
+pub fn confirmed_over(move guesses: Vec<Reference>, confirmed: Vec<Reference>) -> Vec<Reference> {
+    let out: Vec<Reference> = confirmed.clone()
+    for guess in guesses {
+        if (confirmed.filter { c => c.file == guess.file && c.line == guess.line }).is_empty() { out.push(guess.clone()) }
+    }
+    out
+}
+
+/// The outline of a file as the graph last read it.
+pub struct FileOutline {
+    pub lines: u64
+    pub parts: Vec<vein.grammars.Outline>
+}
+
+/// The outline of a file, unless its time or size says it changed since the graph read it.
+pub fn outline_of(g: Graph, path: str, modified: i64, size: u64) -> Option<FileOutline> {
+    let .Some(f) = file_at(g, path) else { return .None }
+    if g.files[f].modified != modified || g.files[f].size != size || !g.files[f].skipped.is_empty() { return .None }
+    let parts: Vec<vein.grammars.Outline> = []
+    for d in g.files[f].definitions {
+        parts.push(vein.grammars.Outline { name: d.name.clone(), kind: d.kind.clone(), first_line: d.first_line, last_line: d.last_line })
+    }
+    .Some(FileOutline { lines: g.files[f].lines, parts })
+}
+
+/// The files that define a name, which may be only the end of a path, or one of its symbols.
+pub fn files_named(g: Graph, said: str) -> Vec<str> {
+    let wanted = said.replace("\\", "/")
+    let out: Vec<str> = []
+    if g.by_path.contains(wanted) {
+        out.push(wanted)
+        return out
+    }
+    let tail = "/$wanted"
+    for f in g.files {
+        if f.path.ends_with(tail) { out.push(f.path.clone()) }
+    }
+    if g.name_ids.lookup(said) is .Some(id) {
+        for at in g.defined[id] {
+            if !out.contains(g.files[at.file].path) { out.push(g.files[at.file].path.clone()) }
+        }
+    }
+    out
+}
+
+/// The folders that hold at least `BIG_FOLDER_FILES` files themselves, in the order of the files.
+pub fn big_folders(g: Graph) -> Vec<str> { g.big_folders.clone() }
+
+/// When a file last changed, as the graph saw it, in nanoseconds; 0 when it does not know the file.
+pub fn modified_of(g: Graph, path: str) -> i64 {
+    let .Some(f) = file_at(g, path) else { return 0 }
+    g.files[f].modified
+}
+
+/// The first `limit` other files that call a symbol.
+pub fn calling_files(g: Graph, wanted: Symbol, limit: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(key) = key_of(g, wanted) else { return out }
+    let .Some(found) = g.callers_of.get_view(key) else { return out }
+    for i in 0..found.len() {
+        let call = found[i]
+        if out.len() == limit { break }
+        let path = g.files[call.file].path.clone()
+        if path != wanted.file && !out.contains(path) { out.push(path) }
+    }
+    out
+}

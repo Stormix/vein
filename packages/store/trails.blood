@@ -1,0 +1,53 @@
+namespace vein.store
+
+/// One thing one past session showed; the meaning of `kind`, `a` and `b` belongs to the caller.
+pub struct TrailRow {
+    pub kind: str
+    pub a: str
+    pub b: str
+    pub session: str
+    pub at_ms: u64
+}
+
+/// The transcripts read so far, with the size each had then.
+pub fn mined(mut s: Store) -> Map<str, u64> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = s.db.query("select path, size from mined")?
+    let out: Map<str, u64> = Map.new()
+    for i in 0..rows.len() { out.insert(cell_text(rows, i, 0), cell_int(rows, i, 1)) }
+    out
+}
+
+/// Replaces what a session showed and records that its transcript was read, in one step.
+pub fn save_trails(mut s: Store, project: str, session: str, rows: Vec<TrailRow>, path: str, size: u64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    s.db.transaction { mut db =>
+        if !session.is_empty() {
+            let which: Vec<bsqlite.OwnedVal> = [text(session)]
+            let _ = db.exec_params("delete from trail where session = ?", which.view_of())?
+        }
+        for r in rows {
+            let v: Vec<bsqlite.OwnedVal> = [text(project), text(session), text(r.kind), text(r.a), text(r.b), int(r.at_ms)]
+            let _ = db.exec_params("insert into trail (project, session, kind, a, b, at_ms) values (?, ?, ?, ?, ?, ?)", v.view_of())?
+        }
+        let key: Vec<bsqlite.OwnedVal> = [text(path)]
+        let _ = db.exec_params("delete from mined where path = ?", key.view_of())?
+        let seen: Vec<bsqlite.OwnedVal> = [text(path), int(size)]
+        let _ = db.exec_params("insert into mined (path, size) values (?, ?)", seen.view_of())?
+    }?
+}
+
+/// Drops what sessions older than `before_ms` showed.
+pub fn forget_trails(mut s: Store, before_ms: u64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let which: Vec<bsqlite.OwnedVal> = [int(before_ms)]
+    let _ = s.db.exec_params("delete from trail where at_ms < ?", which.view_of())?
+}
+
+/// Everything past sessions showed about a project.
+pub fn trails(mut s: Store, project: str) -> Vec<TrailRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let which: Vec<bsqlite.OwnedVal> = [text(project)]
+    let rows = s.db.query_params("select kind, a, b, session, at_ms from trail where project = ?", which.view_of())?
+    let out: Vec<TrailRow> = []
+    for i in 0..rows.len() {
+        out.push(TrailRow { kind: cell_text(rows, i, 0), a: cell_text(rows, i, 1), b: cell_text(rows, i, 2), session: cell_text(rows, i, 3), at_ms: cell_int(rows, i, 4) })
+    }
+    out
+}

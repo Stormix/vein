@@ -1,0 +1,49 @@
+namespace veindev
+
+test "the 95th percentile is the nearest rank of the sorted times" {
+    let hundred: Vec<u64> = []
+    for i in 1..=100 { hundred.push(i) }
+    assert(rank(hundred, 95) == 95)
+    assert(rank(hundred, 50) == 50)
+    let twenty: Vec<u64> = []
+    for i in 1..=20 { twenty.push(i) }
+    assert(rank(twenty, 95) == 19)
+    assert(rank([7], 95) == 7)
+    assert(rank([], 95) == 0)
+}
+
+test "a row passes at exactly 50 ms, fails above it and fails when a call was lost" {
+    assert(HOOK_P95_LIMIT_US == 50000)
+    assert(speed_row("x", 1, [50000]) == "  x: 1/1, median 50.0 ms, p95 50.0 ms, ok")
+    assert(speed_row("x", 1, [50100]) == "  x: 1/1, median 50.1 ms, p95 50.1 ms, OVER")
+    assert(speed_row("x", 2, [100]) == "  x: 1/2, median 0.1 ms, p95 0.1 ms, FAILED CALLS")
+}
+
+test "timing is refused while the machine is building or busy" {
+    let .Some(idle) = parse_load("16 25000 0\r\n") else { assert(false); return }
+    assert(too_busy(idle).is_none())
+    assert(too_busy(Load { cpu_percent: 40, free_mb: 1, builds: 0 }).is_none())
+    assert(too_busy(Load { cpu_percent: 41, free_mb: 1, builds: 0 }).is_some())
+    assert(too_busy(Load { cpu_percent: 1, free_mb: 1, builds: 1 }).is_some())
+    assert(parse_load("").is_none())
+    assert(parse_load("a b c").is_none())
+}
+
+test "the timing mix sends both agents' hooks as valid messages that each rule accepts" {
+    let messages = mix("C:/made/up", "C:/made/up/a.ts", "export function a() {}\n")
+    let claude: u64 = 0
+    let codex: u64 = 0
+    for m in messages {
+        let text = m.text.replace("{session}", "s1")
+        let .Some(agent) = vein.protocol.Agent.parse(m.agent) else { assert(false); return }
+        let event: Option<vein.protocol.HookEvent> = try vein.harness.parse(agent, text)
+        assert(event.is_some())
+        if m.agent == "claude" { claude += 1 } else { codex += 1 }
+    }
+    assert(claude == 9 && codex == 5)
+}
+
+test "a codex hook answer of an empty object counts as saying nothing" {
+    assert(codex_silent("{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"{}\"}]}}"))
+    assert(!codex_silent("{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"continue\\\":false}\"}]}}"))
+}

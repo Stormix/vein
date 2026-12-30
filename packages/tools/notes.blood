@@ -1,0 +1,195 @@
+namespace vein.tools
+
+// Notes about the project, and the goal loop the skills drive.
+
+fn now_ms() -> u64 needs { std.sys.Clock } { std.time.wall_ns().to_u64() / 1000000 }
+
+fn note_line(n: vein.memory.Note) -> str {
+    let pinned = if n.pinned { ", pinned" } else { "" }
+    let files = if n.files.is_empty() { "" } else { " (${std.text.join(n.files, ", ")})" }
+    "#${n.id} [${n.kind.name()}$pinned] ${n.text}$files"
+}
+
+const NO_NOTE: str = "no saved note matches"
+
+/// What a note tool was asked: `kind` is `remember`, `recall`, `list_notes` or `forget`.
+struct NoteAsk {
+    kind: str
+    text: str
+    note_kind: str
+    files: Vec<str>
+    pinned: bool
+    id: str
+}
+
+fn notes(host: Host, database: std.sync.Mutex<vein.store.Store>, ctx: Context, asked: NoteAsk) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Failure } {
+    let out = ""
+    let why = ""
+    let model: Option<vein.decide.Endpoint> = if asked.kind == "recall" { small_model(host) } else { .None }
+    let all: Vec<str> = []
+    database.with { mut store =>
+        try {
+            out = note_call(mut store, ctx, asked)?
+            if model.is_some() {
+                for n in vein.memory.list(mut store, ctx.root)? { all.push(note_line(n)) }
+            }
+        } catch {
+            Failure { why: problem } => why = problem.clone()
+            other => why = "the note database could not be used: ${std.text.show(other)}"
+        }
+    }
+    if !why.is_empty() { fail Failure { why } }
+    if model is .Some(endpoint) {
+        if matching_note(endpoint, asked.text, all) is .Some(best) {
+            let rest: Vec<str> = ["$best (closest, picked by the small model)"]
+            if out != NO_NOTE {
+                for line in out.split("\n") {
+                    if line != best { rest.push(line.clone()) }
+                }
+            }
+            out = std.text.join(rest, "\n")
+        }
+    }
+    out
+}
+
+fn note_call(mut store: vein.store.Store, ctx: Context, asked: NoteAsk) -> str needs { std.sys.Fs, std.sys.Clock } fails { Failure, bsqlite.Error } {
+    provide { vein.memory.NoEmbeddings } {
+        if asked.kind == "remember" {
+            let kind = vein.memory.NoteKind.parse(asked.note_kind) ?? .Context
+            let note = vein.memory.Note { id: 0, kind, text: asked.text.clone(), pinned: asked.pinned, global: false, files: asked.files.clone() }
+            let id = vein.memory.save(mut store, ctx.root, note, .Claude, now_ms())?
+            "saved as note #$id"
+        } else if asked.kind == "recall" {
+            let pairs: Vec<vein.history.Pair> = []
+            if ctx.graph is .Some(g) {
+                for f in asked.files {
+                    for p in vein.graph.pairs(g, f) { pairs.push(p.clone()) }
+                }
+            }
+            let query = vein.memory.Query { text: asked.text.clone(), files: asked.files.clone(), pairs }
+            let out: Vec<str> = []
+            for n in vein.memory.recall(mut store, ctx.root, query, now_ms())? { out.push(note_line(n)) }
+            if out.is_empty() { NO_NOTE.clone() } else { std.text.join(out, "\n") }
+        } else if asked.kind == "list_notes" {
+            let out: Vec<str> = []
+            for n in vein.memory.list(mut store, ctx.root)? { out.push(note_line(n)) }
+            if out.is_empty() { "no notes are saved for this project" } else { std.text.join(out, "\n") }
+        } else {
+            let digits = if asked.id.starts_with("#") { asked.id[1..asked.id.len()].clone() } else { asked.id.clone() }
+            let id: Option<u64> = try std.num.parse_u64(digits)
+            let .Some(n) = id else { fail Failure { why: "a note's id is a number" } }
+            if vein.memory.remove(mut store, ctx.root, n)? { "note #$n deleted" } else { "there is no note #$n" }
+        }
+    }
+}
+
+/// A project's goals are one value in the database, so they outlive the tool server and the service,
+/// and every agent working in the project sees the same ones.
+const GOALS: str = "goals"
+
+fn goals_owner(root: str) -> str { "goals|${vein.lsp.path_key(root)}" }
+
+/// One call to a goal tool, with the facts the agent must not choose.
+struct GoalAsk {
+    name: str
+    arguments: str
+    mark: str
+    repo_files: Vec<str>
+    tree: str
+    who: Who
+}
+
+/// Runs one goal tool on the project's goals and saves them, with no other call in between.
+fn with_goals(database: std.sync.Mutex<vein.store.Store>, root: str, ask: GoalAsk) -> str needs { std.sys.Fs, std.sys.Clock } fails { Failure } {
+    let out = ""
+    let why = ""
+    database.with { mut store =>
+        try {
+            let goals = vein.review.Goals.new()
+            if vein.store.state(mut store, goals_owner(root), GOALS)? is .Some(saved) { goals = std.json.decode(saved)? }
+            out = change_goals(mut goals, root, ask)?
+            if ask.name != "goal_status" { vein.store.set_state(mut store, goals_owner(root), GOALS, std.json.encode(goals), now_ms())? }
+        } catch {
+            vein.review.Refused { why: problem } => why = problem.clone()
+            std.json.Bad { .. } => why = "the goal tool's input is not complete; give every field"
+            other => why = "the database could not be used: ${std.text.show(other)}"
+        }
+    }
+    if !why.is_empty() { fail Failure { why } }
+    out
+}
+
+fn change_goals(mut goals: vein.review.Goals, root: str, ask: GoalAsk) -> str fails { vein.review.Refused, std.json.Bad } {
+    let caller = ask.who.caller.clone()
+    if ask.name == "goal_start" {
+        vein.review.goal_start(mut goals, ask.arguments, vein.review.StartFacts { mark: ask.mark.clone(), repo_files: ask.repo_files.clone() })?
+    } else if ask.name == "review_brief" {
+        vein.review.review_brief(mut goals, ask.arguments, vein.review.BriefFacts { repo: root.clone(), tree: ask.tree.clone(), mark: ask.mark.clone(), caller })?
+    } else if ask.name == "review_read" {
+        vein.review.review_read(mut goals, ask.arguments, caller)?
+    } else if ask.name == "goal_record" {
+        vein.review.goal_record(mut goals, ask.arguments, vein.review.RecordFacts { tree: ask.tree.clone(), tokens: ask.who.tokens, caller })?
+    } else {
+        vein.review.goal_status(goals, text_arg(ask.arguments, "goal_id"))?
+    }
+}
+
+/// A fingerprint of the working tree, new files' contents included, so that a review of files that
+/// have since changed is refused.
+fn tree_print(host: Host, root: str, until: Until) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Failure } {
+    let hash = std.hash.Xxh64.new(0)
+    let status = git(host.gate, root, ["status", "--porcelain"], until)?
+    let diff = git(host.gate, root, ["diff", "HEAD"], until)?
+    hash.update(std.bytes.of_str("$status$diff").view_of())
+    for path in git(host.gate, root, ["ls-files", "-z", "--others", "--exclude-standard"], until)?.split("\0") {
+        if path.is_empty() { continue }
+        let text: Option<str> = try std.sys.Fs.read_text(std.path.join(root, path))
+        hash.update(std.bytes.of_str("$path\0${text ?? ""}\0").view_of())
+    }
+    "${std.hash.Xxh64.finish(hash)}"
+}
+
+/// Eight digits that differ from call to call.
+fn fresh_mark(ctx: Context, arguments: str) -> str needs { std.sys.Clock } {
+    let hash = std.hash.xxh64(std.bytes.of_str("${std.time.wall_ns()}|${std.sys.Clock.now()}|${ctx.session}|$arguments").view_of(), 0)
+    "${10000000 + hash % 90000000}"
+}
+
+/// Who calls a review tool: the agent its hook saw, else the client's connection.
+struct Who {
+    caller: vein.review.Caller
+    tokens: Option<u64>
+}
+
+fn who_calls(host: Host, ctx: Context, tool: str, arguments: str) -> Who needs { std.sys.Fs } {
+    let wanted = about(tool, arguments)
+    let found: Option<Seen> = host.callers.with { mut all =>
+        let hit: Option<Seen> = .None
+        for s in all {
+            if hit.is_none() && s.tool == tool && s.about == wanted { hit = .Some(s.clone()) }
+        }
+        hit
+    }
+    let .Some(s) = found else { return Who { caller: vein.review.Caller { id: ctx.session.clone() }, tokens: .None } }
+    let id = "${s.agent.name()}|${s.session}|${s.agent_id ?? ""}|${s.transcript}"
+    let tokens: Option<u64> = if tool == "goal_record" { vein.harness.tokens_used(s.agent, s.transcript, s.agent_id) } else { .None }
+    Who { caller: vein.review.Caller { id }, tokens }
+}
+
+/// `goal_start`, `review_brief`, `review_read`, `goal_record`, `goal_status` and `scout_brief`. The
+/// facts an agent must not choose come from here.
+fn goal(host: Host, database: std.sync.Mutex<vein.store.Store>, ctx: Context, name: str, arguments: str, until: Until) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Failure } {
+    if name == "scout_brief" {
+        return vein.review.scout_brief(arguments) catch { std.json.Bad { .. } => fail Failure { why: "give the task and the graph text" } }
+    }
+    let repo_files: Vec<str> = []
+    if name == "goal_start" {
+        for f in git(host.gate, ctx.root, ["ls-files", "-z"], until)?.split("\0") {
+            if !f.is_empty() { repo_files.push(f.clone()) }
+        }
+    }
+    let tree = if name == "review_brief" || name == "goal_record" { tree_print(host, ctx.root, until)? } else { "" }
+    let ask = GoalAsk { name: name.clone(), arguments: arguments.clone(), mark: fresh_mark(ctx, arguments), repo_files, tree, who: who_calls(host, ctx, name, arguments) }
+    with_goals(database, ctx.root, ask)?
+}

@@ -1,0 +1,134 @@
+namespace vein.hooks
+
+fn after(move tool: vein.protocol.ToolCall) -> vein.protocol.HookEvent { event(.AfterTool, .Some(tool)) }
+
+fn store() -> Store { Store { dir: "/v", now_ms: 1000 } }
+
+fn event(kind: vein.protocol.EventKind, move tool: Option<vein.protocol.ToolCall>) -> vein.protocol.HookEvent {
+    vein.protocol.HookEvent {
+        agent: .Claude, kind, session_id: "s", cwd: "/r", transcript_path: "",
+        agent_id: .None, source: .None, prompt: .None, tool,
+    }
+}
+
+fn shell(command: str, text: str) -> vein.protocol.ToolCall {
+    let t = vein.protocol.ToolCall.new(.Shell, "Bash")
+    t.command = .Some(command.clone())
+    t.text = .Some(text.clone())
+    t
+}
+
+fn grep(pattern: str, narrowed: bool) -> vein.protocol.ToolCall {
+    let t = vein.protocol.ToolCall.new(.Search, "Grep")
+    t.pattern = .Some(pattern.clone())
+    t.narrowed = narrowed
+    t.text = .Some("src/a.ts:1:makeWidget")
+    t
+}
+
+fn read(path: str, from: u64, count: u64, total: u64) -> vein.protocol.ToolCall {
+    let t = vein.protocol.ToolCall.new(.Read, "Read")
+    t.files = [path.clone()]
+    t.start_line = from
+    t.total_lines = total
+    let text = ""
+    for i in from..from + count {
+        if i > from { text.push("\n") }
+        text.push("line $i")
+    }
+    t.text = .Some(text)
+    t
+}
+
+fn edit(path: str) -> vein.protocol.ToolCall {
+    let t = vein.protocol.ToolCall.new(.Edit, "Edit")
+    t.files = [path.clone()]
+    t
+}
+
+fn found(name: str, file: str, line: u64) -> Found {
+    Found { name: name.clone(), kind: "function", file: file.clone(), line, end_line: .Some(line + 4) }
+}
+
+fn partner(file: str, score: f64, count: u64, weighted: f64) -> Partner {
+    Partner { file: file.clone(), score, count, weighted }
+}
+
+fn history() -> Facts {
+    let f = Facts.none()
+    f.partners = [partner("/r/p1", 2.0, 4, 0.5), partner("/r/p2", 2.0, 2, 1.5), partner("/r/p3", 2.0, 9, 9.0),
+        partner("/r/weak", 0.5, 9, 9.0), partner("/r/rare", 2.0, 3, 1.0)]
+    f.importers = ["/r/i1", "/r/i2", "/r/i3"]
+    f.trail = .Some("past sessions read /r/t before editing this")
+    f.edit_note = .Some("past sessions also needed /r/n")
+    f
+}
+
+fn everything() -> Facts {
+    let f = history()
+    f.index_ready = true
+    f.exact = [found("makeWidget", "/r/a.ts", 1)]
+    f.map = [vein.context.MapFile { path: "a.ts", dependents: 1, recent: false, symbols: [] }]
+    f.lookup_files = [vein.context.FileFact { path: "lookup.ts", importers: [], changes_with: [] }]
+    f.changed = [vein.context.Changed { path: "changed.ts", by_other: true }]
+    f.notes = ["remember this note"]
+    f
+}
+
+fn long_text(n: u64) -> str {
+    let s = ""
+    for i in 0..n { s.push(if i % 100 == 99 { "\n" } else { "x" }) }
+    s
+}
+
+fn replies(agent: vein.protocol.Agent, kind: vein.protocol.EventKind, move tool: Option<vein.protocol.ToolCall>) -> str {
+    let session = Session.new()
+    session.map_due = true
+    let follow = Follow.none()
+    let on = vein.protocol.Settings.defaults()
+    on.search_deny = true
+    let e = event(kind, tool)
+    e.agent = agent
+    e.prompt = .Some("x")
+    let out = decide(e, everything(), on, store(), mut session, mut follow)
+    vein.harness.reply(e, out.decision)
+}
+
+fn run1(e: vein.protocol.HookEvent, facts: Facts, mut session: Session) -> Outcome {
+    let follow = Follow.none()
+    decide(e, facts, vein.protocol.Settings.defaults(), store(), mut session, mut follow)
+}
+
+test "no event of either agent is ever answered with an approval or a rewritten command" {
+    let kinds: Vec<vein.protocol.EventKind> = [.SessionStart, .Prompt, .BeforeTool, .AfterTool, .Stop, .SubagentStart, .SubagentStop, .Compact, .SessionEnd]
+    let answered: u64 = 0
+    for agent in [vein.protocol.Agent.Claude, vein.protocol.Agent.Codex] {
+        for kind in kinds {
+            for t in [shell("rg makeWidget", long_text(20000)), grep("makeWidget", false), read("/r/a", 1, 500, 500), edit("/r/a")] {
+                let call = t.clone()
+                call.output = .Some("{\"stdout\":\"\"}")
+                let out = replies(agent, kind, .Some(call))
+                if !out.is_empty() { answered += 1 }
+                assert !out.contains("\"allow\"") && !out.contains("\"ask\"") && !out.contains("\"approve\"")
+                assert !out.contains("updatedInput") && !out.contains("\"decision\"")
+                assert !out.contains("permissionDecision") || out.contains("\"permissionDecision\":\"deny\"")
+            }
+        }
+    }
+    assert answered > 10
+}
+
+test "absurd line numbers from a hook message are ignored" {
+    for start in [4000000000u64, 100001, std.u64.MAX] {
+        let session = Session.new()
+        let t = read("/r/a", 1, 30, 0)
+        t.start_line = start
+        assert run1(after(t), Facts.none(), mut session).decision.is_empty()
+        assert session.seen.is_empty()
+    }
+    let session = Session.new()
+    let beyond = read("/r/a", 1, 30, 30)
+    beyond.start_line = 31
+    assert run1(after(beyond), Facts.none(), mut session).decision.is_empty()
+    assert session.seen.is_empty()
+}

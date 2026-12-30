@@ -1,0 +1,100 @@
+namespace vein.store
+
+pub struct LogRow {
+    pub kind: str
+    pub key: str
+    pub body: str
+    pub at_ms: u64
+}
+
+pub struct LogSession {
+    pub session: str
+    pub project: str
+    pub agent: str
+}
+
+/// Marks the session as active now, creating it if needed.
+pub fn touch_log(mut s: Store, who: LogSession, now_ms: u64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let key: Vec<bsqlite.OwnedVal> = [text(who.session)]
+    if s.db.query_params("select session from log_session where session = ?", key.view_of())?.is_empty() {
+        let v: Vec<bsqlite.OwnedVal> = [text(who.session), text(who.project), text(who.agent), int(now_ms)]
+        let _ = s.db.exec_params("insert into log_session (session, project, agent, last_ms, dropped) values (?, ?, ?, ?, 0)", v.view_of())?
+    } else {
+        let v: Vec<bsqlite.OwnedVal> = [int(now_ms), text(who.session)]
+        let _ = s.db.exec_params("update log_session set last_ms = ? where session = ?", v.view_of())?
+    }
+}
+
+/// Appends an entry, replacing one of the same kind and key.
+pub fn append_log(mut s: Store, session: str, row: LogRow) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = remove_log(mut s, session, row.kind, row.key)?
+    let v: Vec<bsqlite.OwnedVal> = [text(session), text(row.kind), text(row.key), text(row.body), int(row.at_ms)]
+    let _ = s.db.exec_params("insert into log_entry (session, kind, key, body, at_ms) values (?, ?, ?, ?, ?)", v.view_of())?
+}
+
+/// Removes the entry and says whether there was one.
+pub fn remove_log(mut s: Store, session: str, kind: str, key: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let which: Vec<bsqlite.OwnedVal> = [text(session), text(kind), text(key)]
+    s.db.exec_params("delete from log_entry where session = ? and kind = ? and key = ?", which.view_of())? > 0
+}
+
+pub fn has_log_kind(mut s: Store, session: str, kind: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let which: Vec<bsqlite.OwnedVal> = [text(session), text(kind)]
+    !s.db.query_params("select id from log_entry where session = ? and kind = ? limit 1", which.view_of())?.is_empty()
+}
+
+/// Oldest first.
+pub fn log_rows(mut s: Store, session: str) -> Vec<LogRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let which: Vec<bsqlite.OwnedVal> = [text(session)]
+    let rows = s.db.query_params("select kind, key, body, at_ms from log_entry where session = ? order by id", which.view_of())?
+    let out: Vec<LogRow> = []
+    for i in 0..rows.len() {
+        out.push(LogRow { kind: cell_text(rows, i, 0), key: cell_text(rows, i, 1), body: cell_text(rows, i, 2), at_ms: cell_int(rows, i, 3) })
+    }
+    out
+}
+
+/// Deletes the oldest entries over `keep`, never those of kind `spare`, and counts them as dropped.
+pub fn trim_log(mut s: Store, session: str, keep: u64, spare: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let which: Vec<bsqlite.OwnedVal> = [text(session), text(spare)]
+    let rows = s.db.query_params("select id from log_entry where session = ? and kind <> ? order by id", which.view_of())?
+    if rows.len() <= keep { return }
+    let over = rows.len() - keep
+    for i in 0..over {
+        let key: Vec<bsqlite.OwnedVal> = [int(cell_int(rows, i, 0))]
+        let _ = s.db.exec_params("delete from log_entry where id = ?", key.view_of())?
+    }
+    add_log_dropped(mut s, session, over)?
+}
+
+pub fn add_log_dropped(mut s: Store, session: str, count: u64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let v: Vec<bsqlite.OwnedVal> = [int(count), text(session)]
+    let _ = s.db.exec_params("update log_session set dropped = dropped + ? where session = ?", v.view_of())?
+}
+
+/// How many entries of the session have been deleted for space.
+pub fn log_dropped(mut s: Store, session: str) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let which: Vec<bsqlite.OwnedVal> = [text(session)]
+    let rows = s.db.query_params("select dropped from log_session where session = ?", which.view_of())?
+    cell_int(rows, 0, 0)
+}
+
+/// The sessions of other agents in the project active since `since_ms`, most recent first.
+pub fn other_agent_sessions(mut s: Store, project: str, agent: str, since_ms: u64) -> Vec<LogSession> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let which: Vec<bsqlite.OwnedVal> = [text(project), text(agent), int(since_ms)]
+    let rows = s.db.query_params("select session, agent from log_session where project = ? and agent <> ? and last_ms >= ? order by last_ms desc", which.view_of())?
+    let out: Vec<LogSession> = []
+    for i in 0..rows.len() {
+        out.push(LogSession { session: cell_text(rows, i, 0), project: project.clone(), agent: cell_text(rows, i, 1) })
+    }
+    out
+}
+
+/// Drops the logs of sessions not active for 30 days.
+pub fn forget_logs(mut s: Store, now_ms: u64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let limit: Vec<bsqlite.OwnedVal> = [int(now_ms.saturating_sub(LOG_KEEP_DAYS * DAY_MS))]
+    s.db.transaction { mut db =>
+        let _ = db.exec_params("delete from log_entry where session in (select session from log_session where last_ms < ?)", limit.view_of())?
+        let _ = db.exec_params("delete from log_session where last_ms < ?", limit.view_of())?
+    }?
+}

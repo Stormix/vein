@@ -1,0 +1,22 @@
+{
+  "session_id": "session-002",
+  "transcript_path": "C:\\fixture\\home\\projects\\C--fixture-repo\\session-002.jsonl",
+  "cwd": "C:\\fixture\\repo",
+  "prompt_id": "prompt-001",
+  "permission_mode": "default",
+  "agent_id": "agent-001",
+  "agent_type": "",
+  "effort": {
+    "level": "medium"
+  },
+  "model": "claude-haiku-5-5",
+  "context_window": {
+    "context_window_size": 1000000
+  },
+  "hook_event_name": "SubagentStop",
+  "stop_hook_active": false,
+  "agent_transcript_path": "C:\\fixture\\home\\projects\\C--fixture-repo\\session-002\\subagents\\agent-agent-001.jsonl",
+  "last_assistant_message": "<summary>\n1. Primary Request and Intent:\n   The user has been sending short path-check requests, each naming a path under the Git for Windows install, most likely to confirm whether a given command or file exists there. No code changes, edits, commits, or file creation have been requested. Two early messages were just \"Say OK\" (answered \"OK\" both times). The user has not stated any security constr…[trimmed from 3720 chars]",
+  "background_tasks": [],
+  "session_crons": []
+}

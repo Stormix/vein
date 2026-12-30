@@ -1,0 +1,1 @@
+{"session_id":"019fixture-0000-7000-8000-000000000001","transcript_path":"C:/fixture/codex/sessions/rollout-fixture.jsonl","cwd":"C:/fixture/demo","hook_event_name":"PreToolUse","model":"gpt-fixture","tool_name":"apply_patch","tool_input":{"command":"*** Begin Patch\n*** Update File: src/widget.rs\n@@\n-fn make() {}\n+fn build() {}\n*** End Patch"}}

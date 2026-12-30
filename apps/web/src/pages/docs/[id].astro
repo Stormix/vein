@@ -1,0 +1,30 @@
+---
+import { getCollection } from 'astro:content';
+import { Docs } from '../../components/Docs';
+import Layout from '../../layouts/Layout.astro';
+import { allowFumadocs } from '../../lib/csp';
+import { withDiagrams } from '../../lib/diagrams';
+import { DOCS, forSite, urlOf } from '../../lib/docs';
+import '../../styles/docs.css';
+
+export async function getStaticPaths() {
+  const entries = await getCollection('docs');
+  return DOCS.map((doc) => {
+    const { html, metadata } = entries.find((entry) => entry.id === doc.id)?.rendered ?? {};
+    if (!html) throw new Error(`The docs have no ${doc.id}.md`);
+    const headings = (metadata?.headings ?? []) as { depth: number; slug: string; text: string }[];
+    const toc = headings.filter(({ depth }) => depth === 2 || depth === 3).map(({ depth, slug, text }) => ({ depth, url: `#${slug}`, title: text }));
+    return { params: { id: doc.id }, props: { ...doc, heading: headings[0].text, html: forSite(withDiagrams(html.replace(/<h1[\s\S]*?<\/h1>/, ''))), toc } };
+  });
+}
+const { id } = Astro.params;
+const { title, about, heading, html, toc } = Astro.props;
+
+allowFumadocs(Astro.csp);
+---
+
+<Layout title={`${title} – Vein`} description={`${about}. From the docs of Vein, a code graph for Claude Code and Codex.`} markdown={`/docs/${id}.md`}>
+  <Docs client:load pathname={urlOf(id)} title={heading} toc={toc}>
+    <Fragment set:html={html} />
+  </Docs>
+</Layout>

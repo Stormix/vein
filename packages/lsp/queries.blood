@@ -1,0 +1,253 @@
+namespace vein.lsp
+
+/// How far back an import statement may have started.
+const IMPORT_LOOKBACK_LINES: u64 = 30
+
+/// Opens `files` and waits until the server's answers about them can be trusted.
+fn prepare(mut s: Session, mut io: std.sys.IoChild, files: Vec<str>, until: u64) needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { Unavailable } {
+    refresh(mut s, mut io)?
+    let paths: Vec<str> = []
+    for f in files {
+        let path = full_path(s.root, f)
+        if odd_line_breaks(path, read_or_none(path) ?? "") { fail odd_breaks_refusal(path) }
+        let _ = sync(mut s, mut io, path)?
+        paths.push(path)
+    }
+    wait_loaded(mut s, mut io, until)?
+    // These servers give no loading signal, so a first report on each file stands in for one.
+    if s.spec.ready is .Initialized {
+        if !wait_settled(mut s, mut io, paths, until)? { fail not_ready(s) }
+    }
+}
+
+fn document(path: str) -> str {
+    let uri = std.json.encode(to_uri(path))
+    "{\"uri\":$uri}"
+}
+
+/// The protocol position of a `Location`, read against the file on disk.
+fn position(path: str, at: Location) -> str needs { std.sys.Fs } {
+    let content = read_or_none(path) ?? ""
+    let line = if at.line > 0 { at.line - 1 } else { 0 }
+    let column = if at.column > 0 { at.column - 1 } else { 0 }
+    let character = utf16_column(line_at(content, line), column)
+    "{\"line\":$line,\"character\":$character}"
+}
+
+/// The most places one answer lists.
+pub const MAX_LOCATIONS: u64 = 2_000
+
+fn file_line(path: str, line: u64, mut cache: Map<str, Vec<str>>) -> str needs { std.sys.Fs } {
+    let key = path_key(path)
+    if !cache.contains(key) {
+        let lines: Vec<str> = []
+        for l in (read_or_none(path) ?? "").split("\n") {
+            lines.push(if l.ends_with("\r") { l[0..l.len() - 1].clone() } else { l.clone() })
+        }
+        cache.insert(key.clone(), lines)
+    }
+    if cache.get_view(key) is .Some(lines) {
+        if line < lines.len() { return lines[line].clone() }
+    }
+    ""
+}
+
+/// Reads a list of `Location` or `LocationLink`.
+fn locations(root: str, result: str) -> Vec<Location> needs { std.sys.Fs } fails { Unavailable } {
+    let out: Vec<Location> = []
+    let cache: Map<str, Vec<str>> = Map.new()
+    let bytes = std.bytes.of_str(result)
+    try {
+        let list = std.json.Cursor.new(bytes.view_of())
+        if list.kind()? is .Array {
+            loop {
+                let .Some(e) = list.next_elem()? else { break }
+                if out.len() >= MAX_LOCATIONS { break }
+                let uri: str = if e.opt_str("uri")? is .Some(u) { u.clone() } else { e.field("targetUri")?.as_str()? }
+                let range = if e.opt_field("range")? is .Some(r) { r } else { e.field("targetSelectionRange")? }
+                let start = range.field("start")?
+                let line = start.field("line")?.as_u64()?
+                let character = start.field("character")?.as_u64()?
+                let path = uri_path(uri)
+                let column = byte_column(file_line(path, line, mut cache), character) + 1
+                out.push(Location { file: short_path(root, path), line: line + 1, column })
+            }
+        }
+    } catch {
+        std.json.Bad { .. } => fail bad_json(),
+    }
+    out
+}
+
+fn do_locations(mut s: Session, mut io: std.sys.IoChild, method: str, at: Location, also_open: Vec<str>, until: u64) -> Vec<Location> needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { Unavailable } {
+    let path = full_path(s.root, at.file)
+    let files: Vec<str> = [path.clone()]
+    for f in also_open {
+        if language_of(f) == language_of(path) { files.push(f.clone()) }
+    }
+    prepare(mut s, mut io, files, until)?
+    let extra = if method == "textDocument/references" { ",\"context\":{\"includeDeclaration\":false}" } else { "" }
+    let params = "{\"textDocument\":${document(path)},\"position\":${position(path, at)}$extra}"
+    locations(s.root, ask(mut s, mut io, method, params, until)?)?
+}
+
+/// Every use of the symbol at `at` that the server knows, except its declaration. TypeScript only
+/// searches projects it has loaded, so pass files that may use it from elsewhere in `also_open`.
+pub fn references(mut pool: Pool, root: str, at: Location, also_open: Vec<str>, budget_ms: u64) -> Vec<Location> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { Unavailable } {
+    let link = acquire(mut pool, root, at.file, budget_ms)?
+    let r = try do_locations(mut pool.slots[link.slot].session, mut link.io, "textDocument/references", at, also_open, link.until)
+    release(mut pool, move link)
+    r?
+}
+
+pub fn definition(mut pool: Pool, root: str, at: Location, budget_ms: u64) -> Vec<Location> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { Unavailable } {
+    let link = acquire(mut pool, root, at.file, budget_ms)?
+    let r = try do_locations(mut pool.slots[link.slot].session, mut link.io, "textDocument/definition", at, [], link.until)
+    release(mut pool, move link)
+    r?
+}
+
+/// True when 0-based `line` belongs to an import statement, which names a symbol without using it.
+pub fn in_import(content: str, line: u64) -> bool {
+    let first = if line > IMPORT_LOOKBACK_LINES { line - IMPORT_LOOKBACK_LINES } else { 0 }
+    loop (i: u64 = line) {
+        let text = line_at(content, i).trim().clone()
+        if text.starts_with("import ") || text.starts_with("import{") || text.starts_with("use ") || text.starts_with("pub use ")
+            || text.starts_with("from ") || text.starts_with("#include") || text.starts_with("export {") || text.starts_with("export * ") {
+            break true
+        }
+        if i < line && (text.ends_with(";") || text.ends_with("}") || text.is_empty()) { break false }
+        if i <= first { break false }
+        continue(i - 1)
+    }
+}
+
+fn call_sites(root: str, sites: Vec<Location>) -> Vec<Location> needs { std.sys.Fs } {
+    let out: Vec<Location> = []
+    for site in sites {
+        let content = read_or_none(full_path(root, site.file)) ?? ""
+        if !in_import(content, site.line - 1) { out.push(site.clone()) }
+    }
+    out
+}
+
+/// Who uses the symbol at `at`, when a language server can say within `budget_ms`. `also_open` are
+/// files likely to use it, which servers without a project index need opened.
+pub fn confirm_callers(mut pool: Pool, root: str, at: Location, also_open: Vec<str>, budget_ms: u64) -> Callers needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let answer: Result<Vec<Location>, Unavailable> = try {
+        let link = acquire(mut pool, root, at.file, budget_ms)?
+        let r = try do_locations(mut pool.slots[link.slot].session, mut link.io, "textDocument/references", at, also_open, link.until)
+        release(mut pool, move link)
+        r?
+    }
+    match answer {
+        .Ok(sites) => .Confirmed(call_sites(root, sites)),
+        .Err(why) => .Unconfirmed(why.reason()),
+    }
+}
+
+/// Whether what was published for `file` describes text the server has since replaced.
+fn stale(s: Session, file: str) -> bool {
+    let key = path_key(full_path(s.root, file))
+    let .Some(doc) = s.docs.lookup(key) else { return false }
+    let seq: u64 = match s.published.get_view(key) {
+        .Some(p) => p.seq,
+        .None => 0,
+    }
+    // rust-analyzer republishes only what changed.
+    !(s.spec.ready is .Quiescent) && doc.sent_seq > 0 && seq <= doc.sent_seq
+}
+
+/// Every problem the server has published, for all files of the project it reported on.
+fn all_problems(s: Session) -> Vec<Problem> {
+    let out: Vec<Problem> = []
+    for key in s.published.keys_view() {
+        if s.published.get_view(key) is .Some(p) {
+            for d in p.items {
+                if is_under(s.root, d.problem.at.file) && !stale(s, d.problem.at.file) { out.push(d.problem.clone()) }
+            }
+        }
+    }
+    out
+}
+
+/// The line text is taken from the file as it is now, since it was not at hand when published.
+fn with_lines(root: str, move problems: Vec<Problem>) -> Vec<Problem> needs { std.sys.Fs } {
+    let cache: Map<str, Vec<str>> = Map.new()
+    for p in mut problems {
+        let text = file_line(full_path(root, p.at.file), p.at.line - 1, mut cache)
+        // Columns were stored as UTF-16 units plus one while the text was unknown.
+        p.at.column = byte_column(text, p.at.column - 1) + 1
+        p.line_text = text.trim().clone()
+    }
+    problems
+}
+
+fn do_diagnostics(mut s: Session, mut io: std.sys.IoChild, files: Vec<str>, until: u64) -> Diagnostics needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { Unavailable } {
+    refresh(mut s, mut io)?
+    let paths: Vec<str> = []
+    // One file that cannot be read this way must not hide the errors of the others.
+    let skipped: Option<Unavailable> = .None
+    for f in files {
+        let path = full_path(s.root, f)
+        if odd_line_breaks(path, read_or_none(path) ?? "") {
+            skipped = .Some(odd_breaks_refusal(path))
+            continue
+        }
+        let sent: Result<bool, Unavailable> = try sync(mut s, mut io, path)
+        if sent is .Err(why) {
+            if s.dead { fail why.clone() }
+            skipped = .Some(why.clone())
+        }
+        if s.docs.contains(path_key(path)) { paths.push(path) }
+    }
+    if paths.is_empty() {
+        if skipped is .Some(why) { fail why.clone() }
+    }
+    let complete = wait_settled(mut s, mut io, paths, until)? && skipped.is_none()
+    let problems = with_lines(s.root, all_problems(s))
+    Diagnostics { problems, complete }
+}
+
+/// The errors and warnings after the servers have read `files` from disk. Other files the servers
+/// report on are included. Waits at most `budget_ms`, and says so when that was not enough.
+pub fn diagnostics(mut pool: Pool, root: str, files: Vec<str>, budget_ms: u64) -> Diagnostics needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { Unavailable } {
+    let timer = std.time.Timer.start()
+    let problems: Vec<Problem> = []
+    let complete = true
+    let answered = false
+    let seen: Vec<str> = []
+    let missing: Unavailable = .NoServer("these files")
+    for file in files {
+        let .Some(language) = language_of(file) else { continue }
+        if seen.contains(language.clone()) { continue }
+        seen.push(language.clone())
+        let group: Vec<str> = []
+        for f in files {
+            if language_of(f) == .Some(language.clone()) { group.push(f.clone()) }
+        }
+        let spent = timer.elapsed_ms()
+        let left = if budget_ms > spent { budget_ms - spent } else { 0 }
+        let one: Result<Diagnostics, Unavailable> = try {
+            let link = acquire(mut pool, root, file, left)?
+            let r = try do_diagnostics(mut pool.slots[link.slot].session, mut link.io, group, link.until)
+            release(mut pool, move link)
+            r?
+        }
+        match one {
+            .Ok(d) => {
+                answered = true
+                if !d.complete { complete = false }
+                for p in d.problems {
+                    problems.push(p.clone())
+                }
+            }
+            .Err(why) => {
+                complete = false
+                missing = why.clone()
+            }
+        }
+    }
+    if !answered { fail missing }
+    Diagnostics { problems, complete }
+}

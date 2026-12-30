@@ -1,0 +1,18 @@
+namespace veindev
+
+test "every grammar source is pinned to a full SHA-256" {
+    for source in sources() {
+        assert source.sha256.len() == 64
+        assert source.ref.starts_with("refs/tags/") || source.ref.len() == 40
+    }
+}
+
+test "the hash check computes SHA-256" {
+    assert sha256_hex("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+}
+
+test "a download that differs from its pinned hash is refused" {
+    let pin = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert matches_pin("abc", pin)
+    assert !matches_pin("abd", pin) && !matches_pin("", pin)
+}

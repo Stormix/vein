@@ -1,0 +1,89 @@
+namespace vein.lsp
+
+/// A place in a file. `line` and `column` start at 1, and `column` counts bytes, not UTF-16 units.
+@derive(std.Json, Eq, Show)
+pub struct Location {
+    pub file: str
+    pub line: u64
+    pub column: u64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Problem {
+    pub at: Location
+    pub message: str
+    pub is_error: bool
+    pub quick_fix: Option<str>
+    /// The server's error code, empty when it gives none.
+    pub code: str
+    /// The trimmed source line, which identifies an error after lines move.
+    pub line_text: str
+}
+
+/// `complete` is false when the server had not finished checking, so errors may be missing.
+@derive(std.Json, Eq, Show)
+pub struct Diagnostics {
+    pub problems: Vec<Problem>
+    pub complete: bool
+}
+
+/// Why a language server gave no answer.
+@derive(Eq, Show)
+pub enum Unavailable {
+    NoServer { language: str }
+    NotReady { what: str }
+    Failed { what: str }
+}
+
+pub fn Unavailable.reason(u: Unavailable) -> str {
+    match u {
+        .NoServer(language) => "no language server is installed for $language",
+        .NotReady(what) => "the language server is not ready: $what",
+        .Failed(what) => what.clone(),
+    }
+}
+
+/// One replacement in a file. Positions start at 0 and characters count UTF-16 units, as servers
+/// send them.
+@derive(std.Json, Eq, Show)
+pub struct TextEdit {
+    pub start_line: u64
+    pub start_char: u64
+    pub end_line: u64
+    pub end_char: u64
+    pub text: str
+}
+
+/// One step of a server's workspace edit, in the order it must happen.
+@derive(std.Json, Eq, Show)
+pub enum Step {
+    Edit { file: str, edits: Vec<TextEdit> }
+    Create { file: str }
+    Rename { from: str, to: str }
+    Delete { file: str }
+}
+
+/// A file's content before and after a change. `.None` means the file does not exist.
+@derive(std.Json, Eq, Show)
+pub struct Rewrite {
+    pub file: str
+    pub before: Option<str>
+    pub after: Option<str>
+    /// Set when the file moves here first. `before` and `after` are then its text before and after,
+    /// both `.None` for a file that is not text and moves unchanged.
+    pub moved_from: Option<str> = .None
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Fix {
+    pub title: str
+    pub steps: Vec<Step>
+}
+
+/// What a server says about who uses a symbol.
+@derive(std.Json, Eq, Show)
+pub enum Callers {
+    Confirmed { sites: Vec<Location> }
+    /// No server could say, so whoever has a guess must keep it marked as one.
+    Unconfirmed { reason: str }
+}

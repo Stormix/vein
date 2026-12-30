@@ -1,0 +1,120 @@
+namespace vein.tools
+
+/// The input is not what the tool's schema asks for.
+@derive(Eq, Show)
+pub struct BadInput { pub why: str }
+
+/// Checks `arguments` against `params`.
+pub fn validate(params: Vec<Param>, arguments: str) fails { BadInput } {
+    try {
+        let c = std.json.Cursor.new(arguments)
+        if !(c.kind()? is .Object) { fail BadInput { why: "the input must be a JSON object" } }
+        let fields = std.json.Cursor.new(arguments)
+        loop {
+            let .Some(field) = fields.next_field()? else { break }
+            let key = std.text.from_utf8_slice(field.key_raw) ?? ""
+            if !has_param(params, key) { fail BadInput { why: "there is no input called $key" } }
+        }
+        for p in params {
+            let value = c.opt_field(p.name)?
+            if value is .Some(v) {
+                check_value(p, v)?
+            } else if p.required {
+                fail BadInput { why: "${p.name} is required" }
+            }
+        }
+    } catch {
+        BadInput { why } => fail BadInput { why }
+        std.json.Bad { .. } => fail BadInput { why: "the input is not valid JSON" }
+    }
+}
+
+fn has_param(params: Vec<Param>, name: str) -> bool {
+    for p in params {
+        if p.name == name { return true }
+    }
+    false
+}
+
+fn check_value(p: Param, v: std.json.Cursor) fails { BadInput, std.json.Bad } {
+    let kind = v.kind()?
+    let fits = match p.kind {
+        .Text => kind is .Str,
+        .Number | .Count => kind is .Number,
+        .Flag => kind is .Bool,
+        .List | .Records => kind is .Array,
+    }
+    if !fits { fail BadInput { why: "${p.name} has the wrong type" } }
+    if p.kind == .Number && v.as_u64()? == 0 { fail BadInput { why: "${p.name} must be 1 or more" } }
+    if !p.choices.is_empty() {
+        let text = v.as_str()?
+        for choice in p.choices.split("|") {
+            if choice == text { return }
+        }
+        fail BadInput { why: "${p.name} must be one of ${p.choices}" }
+    }
+}
+
+/// A text input of an already validated call; empty when it was left out.
+fn text_arg(arguments: str, name: str) -> str {
+    let found: Option<str> = try std.json.Cursor.new(arguments).str_or(name, "")
+    found ?? ""
+}
+
+fn number_arg(arguments: str, name: str) -> u64 {
+    let found: Option<u64> = try std.json.Cursor.new(arguments).u64_or(name, 0)
+    found ?? 0
+}
+
+fn list_arg(arguments: str, name: str) -> Vec<str> {
+    let found: Option<Vec<str>> = try strings(arguments, name)
+    found ?? []
+}
+
+fn strings(arguments: str, name: str) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    let .Some(list) = std.json.Cursor.new(arguments).opt_field(name)? else { return out }
+    loop {
+        let .Some(item) = list.next_elem()? else { break }
+        out.push(item.as_str()?)
+    }
+    out
+}
+
+fn flag_arg(arguments: str, name: str) -> bool {
+    let found: Option<bool> = try std.json.Cursor.new(arguments).bool_or(name, false)
+    found ?? false
+}
+
+/// `given` as a path relative to `root`, spelled as its folders spell it, or why it may not be used.
+/// `vein.lsp.confine` decides that, the same as for every write; only the root itself is added.
+/// Every tool that takes a path goes through here.
+pub fn project_path(root: str, given: str) -> str needs { std.sys.Fs } fails { BadInput } {
+    let path = given.replace("\\", "/")
+    while path.starts_with("./") { path = path[2..path.len()].clone() }
+    while path.len() > 1 && path.ends_with("/") { path = path[0..path.len() - 1].clone() }
+    if path.is_empty() || path == "." || vein.lsp.path_key(path) == vein.lsp.path_key(root) { return "." }
+    let full = try { vein.lsp.confine(root, path)? } catch {
+        vein.lsp.Outside { why } => fail BadInput { why }
+    }
+    let base = vein.lsp.slashed(root)
+    spelled(base, full[base.len() + 1..full.len()].clone())
+}
+
+/// Git compares paths by letter case and Windows does not, so take each name from its folder.
+fn spelled(root: str, relative: str) -> str needs { std.sys.Fs } {
+    let folder = root.clone()
+    let parts: Vec<str> = []
+    for part in relative.split("/") {
+        let name = part.clone()
+        let listed: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(folder)
+        if listed is .Some(entries) {
+            for e in entries {
+                if vein.lsp.path_key(e.name) == vein.lsp.path_key(part) { name = e.name.clone() }
+            }
+        }
+        folder = "$folder/$name"
+        parts.push(name)
+    }
+    std.text.join(parts, "/")
+}

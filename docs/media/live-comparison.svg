@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 320" fill="#f4f0ee" font-family="'Special Gothic', 'Segoe UI', system-ui, sans-serif" font-size="16">
+  <rect width="760" height="320" fill="#131212"/>
+  <text x="28" y="158" font-size="20" font-weight="500">One task</text>
+  <text x="28" y="180" fill="#969090" font-size="14">before its fix</text>
+  <path d="M150 160C180 160 172 84 202 84H210" fill="none" stroke="#df1f3a" stroke-width="2.25"/><path d="M202 79L210 84L202 89" fill="none" stroke="#df1f3a" stroke-width="2"/>
+  <text x="222" y="80" font-size="17" font-weight="500">With Vein</text>
+  <text x="222" y="101" fill="#969090" font-size="14">new copy, new home</text>
+  <path d="M400 84H440" fill="none" stroke="#df1f3a" stroke-width="2.25"/><path d="M432 79L440 84L432 89" fill="none" stroke="#df1f3a" stroke-width="2"/>
+  <text x="452" y="80">The agent works</text>
+  <text x="452" y="101" fill="#969090" font-size="14">on the same prompt</text>
+  <path d="M596 84H632" fill="none" stroke="#df1f3a" stroke-width="2.25"/><path d="M624 79L632 84L624 89" fill="none" stroke="#df1f3a" stroke-width="2"/>
+  <text x="644" y="80">The fix's</text>
+  <text x="644" y="101">own tests</text>
+  <path d="M150 160C180 160 172 236 202 236H210" fill="none" stroke="#5a5452" stroke-width="1.5"/><path d="M202 231L210 236L202 241" fill="none" stroke="#5a5452" stroke-width="2"/>
+  <text x="222" y="232" font-size="17" font-weight="500">Without Vein</text>
+  <text x="222" y="253" fill="#969090" font-size="14">new copy, new home</text>
+  <path d="M400 236H440" fill="none" stroke="#5a5452" stroke-width="1.5"/><path d="M432 231L440 236L432 241" fill="none" stroke="#5a5452" stroke-width="2"/>
+  <text x="452" y="232">The agent works</text>
+  <text x="452" y="253" fill="#969090" font-size="14">on the same prompt</text>
+  <path d="M596 236H632" fill="none" stroke="#5a5452" stroke-width="1.5"/><path d="M624 231L632 236L624 241" fill="none" stroke="#5a5452" stroke-width="2"/>
+  <text x="644" y="232">The fix's</text>
+  <text x="644" y="253">own tests</text>
+  <text x="28" y="296" fill="#969090" font-size="15">Then compare tasks solved, and plan use for each solved task.</text>
+</svg>

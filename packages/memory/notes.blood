@@ -1,0 +1,162 @@
+namespace vein.memory
+
+pub const RECALL_NOTES: u64 = 3
+pub const RECALL_CHARACTERS: u64 = 2400
+
+@derive(std.Json, Eq, Show, Copy)
+pub enum NoteKind { Preference, Decision, Gotcha, Context }
+
+pub fn NoteKind.name(k: NoteKind) -> str {
+    match k {
+        .Preference => "preference",
+        .Decision => "decision",
+        .Gotcha => "gotcha",
+        .Context => "context",
+    }
+}
+
+pub fn NoteKind.parse(name: str) -> Option<NoteKind> {
+    if name == "preference" { .Some(.Preference) }
+    else if name == "decision" { .Some(.Decision) }
+    else if name == "gotcha" { .Some(.Gotcha) }
+    else if name == "context" { .Some(.Context) }
+    else { .None }
+}
+
+/// `id` is 0 until the note is saved. `global` is honoured for preferences only.
+@derive(std.Json, Eq, Show)
+pub struct Note {
+    pub id: u64
+    pub kind: NoteKind
+    pub text: str
+    pub pinned: bool
+    pub global: bool
+    pub files: Vec<str>
+}
+
+/// The embedding model could not answer.
+@derive(Eq, Show)
+pub struct EmbedError { pub what: str }
+
+/// Turns text into a vector whose direction carries its meaning. `.None` means no vector,
+/// which is the default: recall then works from words and files alone. A layer that runs a
+/// model lists what it needs itself, such as `std.sys.Net` for a local server.
+pub service Embeddings default NoEmbeddings {
+    fn embed(text: str) -> Option<Vec<f64>> fails { vein.memory.EmbedError }
+}
+
+pub layer NoEmbeddings: vein.memory.Embeddings {
+    fn embed(_text: str) -> Option<Vec<f64>> { .None }
+}
+
+/// A model that fails costs the embedding list, never the note or the recall.
+fn vector_of(text: str) -> Option<Vec<f64>> needs { vein.memory.Embeddings } {
+    try { vein.memory.Embeddings.embed(text)? } catch { EmbedError { .. } => .None }
+}
+
+/// The name a project is stored under: the same for every spelling of its root.
+pub fn project_key(root: str) -> str {
+    let full = vein.history.sessions.full_path("", root)
+    if full.len() > 1 && full.byte(1) == ':' { std.text.ascii_lower_str(full) } else { full }
+}
+
+/// A path as notes keep it: relative to the project when it is inside it.
+fn note_path(root: str, path: str) -> str {
+    let full = vein.history.sessions.full_path(root, path)
+    vein.history.sessions.relative_to(root, full) ?? full
+}
+
+/// The three-letter pieces of a word; a shorter word is its own piece.
+fn grams(word: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let chars: Vec<u64> = []
+    for i in 0..word.len() {
+        if word.is_char_boundary(i) { chars.push(i) }
+    }
+    chars.push(word.len())
+    if chars.len() <= 4 {
+        out.push(word.clone())
+        return out
+    }
+    for i in 0..chars.len() - 3 {
+        let gram = word[chars[i]..chars[i + 3]].clone()
+        if !out.contains(gram) { out.push(gram) }
+    }
+    out
+}
+
+fn index_of(text: str, files: Vec<str>) -> vein.store.NoteIndex {
+    let lowered = std.text.ascii_lower_str(text)
+    let words: Vec<vein.store.WordHits> = []
+    let pieces: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for word in vein.history.sessions.words(text) {
+        let hits: u64 = 0
+        loop (from: u64 = 0) {
+            let at: Option<u64> = try lowered.find_from(word, from)
+            let .Some(found) = at else { break }
+            hits += 1
+            continue(found + word.len())
+        }
+        for gram in grams(word) {
+            if seen.insert(gram.clone()) { pieces.push(gram.clone()) }
+        }
+        words.push(vein.store.WordHits { word: word.clone(), hits })
+    }
+    vein.store.NoteIndex { files: files.clone(), words, grams: pieces }
+}
+
+/// Saves a note and returns its id.
+pub fn save(mut s: vein.store.Store, root: str, note: Note, agent: vein.protocol.Agent, now_ms: u64) -> u64 needs { std.sys.Fs, vein.memory.Embeddings } fails { bsqlite.Error } {
+    let files: Vec<str> = []
+    for path in note.files { files.push(note_path(root, path)) }
+    let shared = note.global && note.kind == .Preference
+    let embedding = if vector_of(note.text) is .Some(v) { std.json.encode(v) } else { "" }
+    let row = vein.store.NoteRow {
+        id: 0,
+        project: if shared { "" } else { project_key(root) },
+        kind: note.kind.name(),
+        body: note.text.clone(),
+        pinned: note.pinned,
+        created_ms: now_ms,
+        used_ms: 0,
+        used_count: 0,
+        shown_count: 0,
+        agent: agent.name(),
+        embedding,
+    }
+    vein.store.add_note(mut s, row, index_of(note.text, files))?
+}
+
+fn to_note(mut s: vein.store.Store, row: vein.store.NoteRow) -> Note needs { std.sys.Fs } fails { bsqlite.Error } {
+    Note {
+        id: row.id,
+        kind: NoteKind.parse(row.kind) ?? .Context,
+        text: row.body.clone(),
+        pinned: row.pinned,
+        global: row.project.is_empty(),
+        files: vein.store.note_files(mut s, row.id)?,
+    }
+}
+
+/// The project's notes and the global ones, oldest first.
+pub fn list(mut s: vein.store.Store, root: str) -> Vec<Note> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out: Vec<Note> = []
+    for row in vein.store.notes(mut s, project_key(root))? { out.push(to_note(mut s, row)?) }
+    out
+}
+
+/// False when the project has no such note.
+pub fn pin(mut s: vein.store.Store, root: str, id: u64, pinned: bool) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    vein.store.set_pinned(mut s, project_key(root), id, pinned)?
+}
+
+/// False when the project has no such note.
+pub fn remove(mut s: vein.store.Store, root: str, id: u64) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    vein.store.remove_note(mut s, project_key(root), id)?
+}
+
+/// Counts that a recalled note was acted on.
+pub fn mark_used(mut s: vein.store.Store, id: u64, now_ms: u64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    vein.store.count_used(mut s, id, now_ms)?
+}

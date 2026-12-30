@@ -1,0 +1,26 @@
+namespace vein.protocol
+
+test "VEIN_HOME wins over the default folder" {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("VEIN_HOME", "C:/tmp/v"), ("LOCALAPPDATA", "C:/local")])?) } {
+        assert data_dir() == "C:/tmp/v"
+    }
+}
+
+test "the default folder is under LOCALAPPDATA" {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("LOCALAPPDATA", "C:/local")])?) } {
+        assert service_file(data_dir()).ends_with("service.json")
+        assert data_dir().starts_with("C:/local") && data_dir().ends_with("vein")
+    }
+}
+
+test "VEIN=0 turns Vein off" {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("VEIN", "0")])?) } { assert !enabled() }
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("VEIN", "1")])?) } { assert enabled() }
+    provide { std.sys.Env.Empty } { assert enabled() }
+}
+
+test "folders are split on either slash" {
+    assert folder_of("C:\\a\\b\\vein.exe") == "C:\\a\\b"
+    assert folder_of("C:/a/b/vein.exe") == "C:/a/b"
+    assert folder_of("vein.exe") == ""
+}

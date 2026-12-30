@@ -1,0 +1,233 @@
+namespace vein.service
+
+// Reading a project's files into records. Nothing here holds a lock.
+
+const GIT_TIMEOUT_NS: u64 = 30000000000
+/// Folders skipped when a project is not a Git checkout, and never watched.
+const BUILD_FOLDERS: [str; 7] = [".git", ".blood", "node_modules", "target", "dist", ".repos", "vendor"]
+
+struct Found {
+    path: str
+    modified: i64
+    size: u64
+}
+
+fn absolute(root: str, path: str) -> str { "$root/$path" }
+
+fn git_files(root: str, under: Vec<str>) -> Option<Vec<str>> needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    let args: Vec<str> = ["-C", root.clone(), "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--"]
+    for a in args { std.sys.arg(mut cmd, a) }
+    for p in under { std.sys.arg(mut cmd, ":(literal)$p") }
+    std.sys.timeout(mut cmd, GIT_TIMEOUT_NS)
+    cmd.stdout = .Capture
+    let output = try { std.sys.Process.run(cmd)? } catch {
+        std.sys.IoError { .. } => return .None
+        std.sys.Nonzero { .. } => return .None
+    }
+    if output.timed_out { return .None }
+    let out: Vec<str> = []
+    let from: u64 = 0
+    for i in 0..output.stdout.len() {
+        if output.stdout.byte(i) != 0 { continue }
+        if i > from { out.push(output.stdout[from..i].clone()) }
+        from = i + 1
+    }
+    .Some(out)
+}
+
+fn is_build_folder(name: str) -> bool {
+    for folder in BUILD_FOLDERS {
+        if folder == name { return true }
+    }
+    false
+}
+
+/// Every file under `folder`, for a project Git does not know.
+fn walk(root: str, folder: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    if out.len() > 4 * vein.graph.MAX_FILES { return }
+    let here: str = if folder == "" { root.clone() } else { absolute(root, folder) }
+    let entries = try { std.sys.Fs.list(here)? } catch { std.sys.IoError { .. } => return }
+    for entry in entries {
+        let path: str = if folder == "" { entry.name.clone() } else { "$folder/${entry.name}" }
+        if entry.kind == .Dir {
+            if !is_build_folder(entry.name) { walk(root, path, mut out) }
+        } else if entry.kind == .File {
+            out.push(path)
+        }
+    }
+}
+
+fn is_manifest(path: str) -> bool {
+    path.ends_with("package.json") || path.ends_with("Cargo.toml") || (path.contains("tsconfig") && path.ends_with(".json"))
+        || path.ends_with("go.mod") || path.ends_with("composer.json")
+}
+
+fn source_language(path: str) -> Option<vein.grammars.Language> {
+    let .Some(language) = vein.grammars.language_for(path) else { return .None }
+    // Config and documents take no part in the graph.
+    if language == .Json || language == .Yaml || language == .Toml { return .None }
+    if vein.grammars.supported(language) { .Some(language) } else { .None }
+}
+
+fn is_wanted(path: str) -> bool {
+    !vein.history.is_vendored(path) && (is_manifest(path) || source_language(path).is_some())
+}
+
+fn stat_of(root: str, path: str) -> Option<Found> needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.stat(absolute(root, path))? } catch { std.sys.IoError { .. } => return .None }
+    if st.kind != .File { return .None }
+    .Some(Found { path: path.clone(), modified: st.modified.ns, size: st.len })
+}
+
+/// The newest `MAX_FILES` source files, and the ones left over.
+fn capped(move found: Vec<Found>) -> (Vec<Found>, Vec<Found>) {
+    let left: Vec<Found> = []
+    if found.len() <= vein.graph.MAX_FILES { return (found, left) }
+    found.sort_by { a, b => b.modified.cmp(a.modified) }
+    for i in vein.graph.MAX_FILES..found.len() {
+        left.push(Found { path: found[i].path.clone(), modified: found[i].modified, size: found[i].size })
+    }
+    found.truncate(vein.graph.MAX_FILES)
+    (found, left)
+}
+
+fn is_cpp_path(path: str) -> bool {
+    path.ends_with(".cpp") || path.ends_with(".cc") || path.ends_with(".cxx") || path.ends_with(".hpp") || path.ends_with(".hh")
+}
+
+/// `cpp_project` makes every `.h` C++; else its text decides.
+fn parse_file(root: str, found: Found, cpp_project: bool) -> Option<vein.graph.FileRecord> needs { std.sys.Fs, vein.grammars.TreeSitter } {
+    let .Some(named) = source_language(found.path) else { return .None }
+    let text = try { std.sys.Fs.read_text(absolute(root, found.path))? } catch {
+        std.sys.IoError { .. } => return .None
+        std.Malformed { .. } => return .Some(vein.graph.skipped_record(found.path, named, found.modified, found.size, "not text"))
+    }
+    let language: vein.grammars.Language = if cpp_project && found.path.ends_with(".h") { .Cpp }
+        else { vein.grammars.language_of(found.path, text) ?? named }
+    let facts = try { vein.grammars.parse(language, text)? } catch { vein.protocol.NotReady { .. } => return .None }
+    .Some(vein.graph.record(found.path, language, found.modified, text, found.size, facts))
+}
+
+/// What one update did.
+struct Changes {
+    /// Blood files that were parsed, for the compiler to look at.
+    blood: Vec<str>
+    /// Every file that was parsed.
+    changed: Vec<str>
+    parsed: u64
+    removed: u64
+    renames: Vec<(str, str)>
+    manifests_changed: bool
+}
+
+fn under_any(path: str, folders: Vec<str>) -> bool {
+    for f in folders {
+        if path == f || path.starts_with("$f/") { return true }
+    }
+    false
+}
+
+/// Brings `records` and `manifests` up to date with the disk. An empty `under` means the whole
+/// project; otherwise only those files and folders are looked at. Files whose time and size did not
+/// change are not read again.
+fn update(root: str, mut records: Map<str, vein.graph.FileRecord>, mut manifests: Map<str, str>, under: Vec<str>) -> Changes
+    needs { std.sys.Fs, std.sys.Process, vein.grammars.TreeSitter, std.tasks.Tasks } {
+    let listed = match git_files(root, under) {
+        .Some(files) => files,
+        .None => {
+            let all: Vec<str> = []
+            if under.is_empty() {
+                walk(root, "", mut all)
+            } else {
+                for p in under {
+                    if stat_of(root, p).is_some() { all.push(p.clone()) } else { walk(root, p, mut all) }
+                }
+            }
+            all
+        }
+    }
+
+    let sources: Vec<Found> = []
+    let present: Set<str> = Set.new()
+    let changes = Changes { blood: [], changed: [], parsed: 0, removed: 0, renames: [], manifests_changed: false }
+    for path in listed {
+        if !is_wanted(path) { continue }
+        let .Some(found) = stat_of(root, path) else { continue }
+        let _ = present.insert(path.clone())
+        if is_manifest(path) {
+            let text = std.sys.Fs.read_text(absolute(root, path)) ?? ""
+            if (manifests.lookup(path) ?? "") != text {
+                manifests.insert(path.clone(), text)
+                changes.manifests_changed = true
+            }
+        } else {
+            sources.push(found)
+        }
+    }
+
+    let stale: Vec<str> = []
+    for path in records.keys_view() {
+        if (under.is_empty() || under_any(path, under)) && !present.contains(path) { stale.push(path.clone()) }
+    }
+    let gone: Vec<str> = []
+    for path in manifests.keys_view() {
+        if (under.is_empty() || under_any(path, under)) && !present.contains(path) { gone.push(path.clone()) }
+    }
+    for path in gone {
+        let _ = manifests.remove(path)
+        changes.manifests_changed = true
+    }
+
+    let cpp_project = false
+    for found in sources {
+        if is_cpp_path(found.path) { cpp_project = true }
+    }
+    for path in records.keys_view() {
+        if is_cpp_path(path) { cpp_project = true }
+    }
+    let split = capped(move sources)
+    // Recorded as skipped, with a time that never matches, so they are read once there is room.
+    for found in split.1 {
+        let language = source_language(found.path) ?? .Markdown
+        records.insert(found.path.clone(), vein.graph.skipped_record(found.path, language, -1, found.size, "over the file limit"))
+    }
+    let dirty: Vec<Found> = []
+    let fresh: Vec<str> = []
+    for found in split.0 {
+        match records.get_view(found.path) {
+            .Some(old) => {
+                if old.modified == found.modified && old.size == found.size { continue }
+            }
+            .None => fresh.push(found.path.clone()),
+        }
+        dirty.push(Found { path: found.path.clone(), modified: found.modified, size: found.size })
+    }
+
+    let parsed = std.tasks.par_map_dynamic(dirty, 8, { found => parse_file(root, found, cpp_project) })
+    for result in parsed {
+        let .Some(record) = result else { continue }
+        changes.parsed += 1
+        changes.changed.push(record.path.clone())
+        if record.language == .Blood { changes.blood.push(record.path.clone()) }
+        records.insert(record.path.clone(), record.clone())
+    }
+
+    // A file that vanished while an identical one appeared was renamed.
+    for old in stale {
+        let .Some(removed) = records.remove(old) else { continue }
+        changes.removed += 1
+        for i in 0..fresh.len() {
+            let same = match records.get_view(fresh[i]) {
+                .Some(new) => removed.skipped.is_empty() && new.size == removed.size && new.definitions == removed.definitions && new.uses == removed.uses,
+                .None => false,
+            }
+            if same {
+                changes.renames.push((old.clone(), fresh[i].clone()))
+                fresh[i] = ""
+                break
+            }
+        }
+    }
+    changes
+}

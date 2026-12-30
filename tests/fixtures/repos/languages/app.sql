@@ -1,0 +1,3 @@
+CREATE TABLE carts (id INTEGER PRIMARY KEY, owner TEXT);
+
+CREATE VIEW open_carts AS SELECT * FROM carts;

@@ -1,0 +1,436 @@
+namespace vein.graph
+
+pub const IMPORT_WEIGHT: f64 = 3.0
+pub const TYPE_ONLY_WEIGHT: f64 = 0.25
+pub const MIN_RARITY: f64 = 0.25
+/// A name used in more than this share of files (in percent) does not link by plain mention.
+pub const COMMON_NAME_PERCENT: u64 = 5
+/// In a small project 5 percent is less than a file, so a name may always be used by this many.
+pub const COMMON_NAME_MIN_FILES: u64 = 2
+/// The most re-exports followed for one name, which also bounds the depth of the walk.
+const LOCATE_LIMIT: u64 = 2000
+pub const PLAIN_NAME_WEIGHT: f64 = 0.1
+pub const DISTINCT_NAME_BYTES: u64 = 8
+pub const BARREL_PASS: f64 = 0.8
+pub const BARREL_KEEP: f64 = 0.3
+pub const DAMPING: f64 = 0.85
+pub const MAX_ITERATIONS: u64 = 20
+pub const CONVERGED: f64 = 0.000001
+
+pub const CALL_OTHER_FILE: f64 = 1.0
+pub const CALL_SAME_FILE: f64 = 0.3
+pub const CALL_FROM_TEST: f64 = 0.2
+pub const IMPORT_SCORE: f64 = 0.5
+pub const TYPE_IMPORT_SCORE: f64 = 0.15
+
+/// `max(0.25, sqrt(ln((files+1)/(df+0.5)) / ln(files+1)))`, where `df` is the number of files using
+/// the name.
+pub fn rarity(files: u64, df: u64) -> f64 {
+    let ratio = ((files + 1).to_f64() / (df.to_f64() + 0.5)).ln().max(0.0)
+    let whole = (files + 1).to_f64().ln()
+    if whole <= 0.0 { return MIN_RARITY }
+    (ratio / whole).sqrt().max(MIN_RARITY)
+}
+
+/// All lowercase letters and shorter than 8: `open`, `value`, `run`.
+fn is_plain(name: str) -> bool {
+    if name.len() >= DISTINCT_NAME_BYTES { return false }
+    for i in 0..name.len() {
+        if name.byte(i) < 'a' || name.byte(i) > 'z' { return false }
+    }
+    true
+}
+
+/// At least 8 characters, or capital and small letters both.
+fn is_distinctive(name: str) -> bool {
+    if name.len() >= DISTINCT_NAME_BYTES { return true }
+    let upper = false
+    let lower = false
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b >= 'A' && b <= 'Z' { upper = true }
+        if b >= 'a' && b <= 'z' { lower = true }
+    }
+    upper && lower
+}
+
+pub fn is_test_path(path: str) -> bool {
+    path.contains("/test/") || path.contains("/tests/") || path.contains("/__tests__/") || path.starts_with("tests/")
+        || path.starts_with("test/") || path.contains(".test.") || path.contains(".spec.") || path.contains("_test.")
+        || path.contains("_tests.")
+}
+
+/// Languages whose names can mean each other.
+fn family(language: vein.grammars.Language) -> u64 {
+    match language {
+        .TypeScript | .Tsx | .JavaScript | .Vue | .Svelte => 1,
+        .C | .Cpp => 2,
+        .Java | .Kotlin => 3,
+        .Rust => 4,
+        .Python => 5,
+        .Go => 6,
+        .CSharp => 7,
+        .Swift => 8,
+        .Php => 9,
+        .Ruby => 10,
+        .Lua => 11,
+        .Bash => 12,
+        .Sql => 13,
+        .Html => 14,
+        .Css => 15,
+        .Blood => 16,
+        .Json | .Toml | .Yaml | .Markdown => 17,
+    }
+}
+
+/// Where an imported name is defined: the file, the name it has there, and the file the import
+/// statement names.
+struct Found {
+    file: u64
+    name: str
+    via: u64
+}
+
+/// What a file's import statements bind: the name used in that file, and what it points at.
+@derive(Copy)
+struct Binding {
+    file: u64
+    /// The name in `g.names`, when the target defines it.
+    name: Option<u64>
+}
+
+struct Targets {
+    /// For each file, for each of its imports, the file it names.
+    of: Vec<Vec<Option<u64>>>
+}
+
+fn found_at(file: u64, name: str, via: u64) -> Found { Found { file, name: name.clone(), via } }
+
+fn defines(g: Graph, file: u64, name: str) -> bool {
+    for d in g.files[file].definitions {
+        if d.name == name && d.kind != "impl" { return true }
+    }
+    false
+}
+
+/// Follows re-exports from `file` to the file that defines `name`. Each file and name is visited
+/// once, so files that re-export each other end.
+fn locate(g: Graph, targets: Targets, file: u64, name: str, mut visited: Set<str>) -> Option<(u64, str)> {
+    if visited.len() >= LOCATE_LIMIT || !visited.insert("$file:$name") { return .None }
+    let wanted: str = if name == "default" && !g.files[file].default_name.is_empty() { g.files[file].default_name.clone() } else { name.clone() }
+    if defines(g, file, wanted) { return .Some((file, wanted)) }
+    let listed = g.files[file].exported_names.contains(wanted) || g.files[file].default_name == wanted
+    for i in 0..g.files[file].imports.len() {
+        let reexport = g.files[file].imports[i].reexport
+        if !reexport && !listed { continue }
+        let .Some(next) = targets.of[file][i] else { continue }
+        for n in g.files[file].imports[i].names {
+            // `export { x } from` passes `x` on; `import { x }` then `export { x }` does too.
+            let local: str = if reexport { n.local.clone() } else { n.local.clone() }
+            if local == wanted || (reexport && local == name) { return locate(g, targets, next, n.name, mut visited) }
+        }
+        if reexport && g.files[file].imports[i].star {
+            if locate(g, targets, next, name, mut visited) is .Some(found) { return .Some(found) }
+        }
+    }
+    .None
+}
+
+fn add_link(mut g: Graph, from: u64, to: u64, weight: f64) {
+    if from == to || weight <= 0.0 { return }
+    let old: f64 = g.links[from].lookup(to) ?? 0.0
+    g.links[from].insert(to, old + weight)
+}
+
+fn add_importer(mut g: Graph, of: u64, importer: u64) {
+    if of == importer || g.importers_of[of].contains(importer) { return }
+    g.importers_of[of].push(importer)
+}
+
+/// A link to the file that defines an imported name. A barrel on the way takes part of the weight;
+/// either way both files count as imported.
+fn add_import_link(mut g: Graph, from: u64, found: Found, weight: f64) {
+    add_importer(mut g, found.file, from)
+    add_importer(mut g, found.via, from)
+    if found.via != found.file && g.barrel[found.via] {
+        add_link(mut g, from, found.file, weight * BARREL_PASS)
+        add_link(mut g, from, found.via, weight * BARREL_KEEP)
+    } else {
+        add_link(mut g, from, found.file, weight)
+    }
+}
+
+fn use_count(file: FileRecord, at: Map<str, u64>, name: str) -> u64 {
+    let .Some(i) = at.lookup(name) else { return 0 }
+    file.uses[i].calls.len() + file.uses[i].others
+}
+
+fn score(mut g: Graph, file: u64, def: u64, amount: f64) {
+    let key = def_key(file, def)
+    let old: f64 = g.symbol_scores.lookup(key) ?? 0.0
+    g.symbol_scores.insert(key, old + amount)
+}
+
+/// Every definition of a name in one file: overloads, or methods of several types.
+fn defs_in(g: Graph, file: u64, name: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for at in g.defined[name] {
+        if at.file == file { out.push(at.def) }
+    }
+    out
+}
+
+fn link(mut g: Graph, r: Resolver) {
+    let targets = Targets { of: [] }
+    for f in 0..g.files.len() {
+        let row: Vec<Option<u64>> = []
+        for i in g.files[f].imports {
+            row.push(resolve(r, g.by_path, g.files[f].path, g.files[f].language, i.source, i.child_module, i.inline_depth))
+        }
+        targets.of.push(row)
+    }
+
+    // The number of files that use each name.
+    let users: Map<str, u64> = Map.new()
+    for f in 0..g.files.len() {
+        let seen: Set<str> = Set.new()
+        for u in g.files[f].uses { let _ = seen.insert(u.name.clone()) }
+        for i in g.files[f].imports {
+            for n in i.names { let _ = seen.insert(weighed_name(n).clone()) }
+        }
+        for name in seen.items_view() {
+            let old: u64 = users.lookup(name) ?? 0
+            users.insert(name.clone(), old + 1)
+        }
+    }
+
+    for f in 0..g.files.len() {
+        link_file(mut g, r, targets, users, f)
+    }
+    link_cochanged(mut g)
+}
+
+/// The name whose rarity weighs an import. `default` and `*` say nothing, so then it is the name
+/// bound here.
+fn weighed_name(n: vein.grammars.ImportedName) -> str {
+    if n.name == "default" || n.name == "*" || n.name == "self" { n.local.clone() } else { n.name.clone() }
+}
+
+fn link_file(mut g: Graph, r: Resolver, targets: Targets, users: Map<str, u64>, f: u64) {
+    let total = g.files.len()
+    let uses_at: Map<str, u64> = Map.new()
+    for i in 0..g.files[f].uses.len() { uses_at.insert(g.files[f].uses[i].name.clone(), i) }
+    let bound: Map<str, Binding> = Map.new()
+    let from_test = is_test_path(g.files[f].path)
+
+    for i in 0..g.files[f].imports.len() {
+        let target = targets.of[f][i]
+        let child = g.files[f].imports[i].child_module
+        let star = g.files[f].imports[i].star
+        let names: Vec<vein.grammars.ImportedName> = g.files[f].imports[i].names.clone()
+        if names.is_empty() {
+            if target is .Some(to) {
+                // `import './x'`, `use a::*` or `mod x;`: a link with no name to weigh.
+                add_link(mut g, f, to, IMPORT_WEIGHT * MIN_RARITY)
+                if !child { add_importer(mut g, to, f) }
+            } else {
+                let language = g.files[f].language
+                let source: str = g.files[f].imports[i].source.clone()
+                let files = resolve_folder(r, language, source)
+                for to in files {
+                    if to == f || family(g.files[to].language) != family(language) || is_test_path(g.files[to].path) { continue }
+                    add_link(mut g, f, to, IMPORT_WEIGHT * MIN_RARITY / files.len().to_f64())
+                    add_importer(mut g, to, f)
+                }
+            }
+            continue
+        }
+        for n in names {
+            let found = imported(g, r, targets, f, i, n.name, target)
+            let .Some(found) = found else { continue }
+            let count = std.num.max(use_count(g.files[f], uses_at, n.local), 1)
+            let df: u64 = users.lookup(weighed_name(n)) ?? 0
+            let weight = count.to_f64().sqrt() * IMPORT_WEIGHT * rarity(total, df)
+            add_import_link(mut g, f, found, if n.type_only { weight * TYPE_ONLY_WEIGHT } else { weight })
+            let name = g.name_ids.lookup(found.name)
+            bound.insert(n.local.clone(), Binding { file: found.file, name })
+            if name is .Some(id) {
+                let defs = defs_in(g, found.file, id)
+                for d in defs {
+                    if !star {
+                        score(mut g, found.file, d, (if n.type_only { TYPE_IMPORT_SCORE } else { IMPORT_SCORE }) / defs.len().to_f64())
+                    }
+                }
+            }
+        }
+    }
+
+    let mine = family(g.files[f].language)
+    for u in 0..g.files[f].uses.len() {
+        let name: str = g.files[f].uses[u].name.clone()
+        let lines: Vec<u64> = g.files[f].uses[u].calls.clone()
+        let count = lines.len() + g.files[f].uses[u].others
+        if bound.lookup(name) is .Some(b) {
+            if b.name is .Some(id) { calls(mut g, f, b.file, defs_in(g, b.file, id), lines, from_test) }
+            continue
+        }
+        let .Some(id) = g.name_ids.lookup(name) else { continue }
+        let own = defs_in(g, f, id)
+        if !own.is_empty() {
+            calls(mut g, f, f, own, lines, from_test)
+            continue
+        }
+        let definers = beside(g, f, id)
+        let near = !definers.is_empty()
+        for at in g.defined[id] {
+            if near { break }
+            if family(g.files[at.file].language) != mine { continue }
+            if !g.files[at.file].definitions[at.def].exported && g.files[at.file].definitions[at.def].kind != "method" { continue }
+            if (definers.filter { d => d.file == at.file }).is_empty() { definers.push(at) }
+        }
+        if definers.is_empty() { continue }
+        let df: u64 = users.lookup(name) ?? 0
+        let weight = count.to_f64().sqrt() * rarity(total, df)
+        if definers.len() == 1 {
+            let at = definers[0]
+            calls(mut g, f, at.file, defs_in(g, at.file, id), lines, from_test)
+            if g.files[at.file].definitions[at.def].exported && is_distinctive(name) {
+                add_link(mut g, f, at.file, weight)
+                continue
+            }
+        }
+        if df > std.num.max(COMMON_NAME_MIN_FILES, total * COMMON_NAME_PERCENT / 100) { continue }
+        let share = weight / definers.len().to_f64()
+        for at in definers {
+            add_link(mut g, f, at.file, if is_plain(name) { share * PLAIN_NAME_WEIGHT } else { share })
+        }
+    }
+}
+
+/// Whether files in one folder use each other's names without importing them, private ones too: a
+/// Blood namespace, a Go or Java package.
+fn shares_folder(language: vein.grammars.Language) -> bool { language == .Blood || language == .Go || language == .Java }
+
+/// The other files of `f`'s own folder that define a name. A call means these before any elsewhere.
+fn beside(g: Graph, f: u64, name: u64) -> Vec<DefAt> {
+    let out: Vec<DefAt> = []
+    let language = g.files[f].language
+    if !shares_folder(language) { return out }
+    let folder = vein.protocol.folder_of(g.files[f].path)
+    for at in g.defined[name] {
+        if at.file == f || g.files[at.file].language != language || vein.protocol.folder_of(g.files[at.file].path) != folder { continue }
+        if (out.filter { d => d.file == at.file }).is_empty() { out.push(at) }
+    }
+    out
+}
+
+/// Where the name imported by import `i` of file `f` is defined.
+fn imported(g: Graph, r: Resolver, targets: Targets, f: u64, i: u64, name: str, target: Option<u64>) -> Option<Found> {
+    let language = g.files[f].language
+    // `use crate::store;` and `from . import models` name a module, which is a file of its own.
+    if (language == .Rust || language == .Python) && name != "*" && name != "self" {
+        let from: str = g.files[f].imports[i].source.clone()
+        let path: str = if language == .Rust { "$from::$name" } else if from.ends_with(".") { "$from$name" } else { "$from.$name" }
+        let depth = g.files[f].imports[i].inline_depth
+        if resolve(r, g.by_path, g.files[f].path, language, path, false, depth) is .Some(module) {
+            if target != .Some(module) { return .Some(found_at(module, name, module)) }
+        }
+    }
+    let .Some(to) = target else { return .None }
+    if name == "*" || name == "self" { return .Some(found_at(to, name, to)) }
+    let visited: Set<str> = Set.new()
+    if locate(g, targets, to, name, mut visited) is .Some(at) { return .Some(found_at(at.0, at.1, to)) }
+    .Some(found_at(to, name, to))
+}
+
+/// Callers are matched by name, so every definition of that name in the file shares them.
+fn calls(mut g: Graph, from: u64, to: u64, defs: Vec<u64>, lines: Vec<u64>, from_test: bool) {
+    if lines.is_empty() { return }
+    let each = if from_test { CALL_FROM_TEST } else if from == to { CALL_SAME_FILE } else { CALL_OTHER_FILE }
+    for def in defs {
+        score(mut g, to, def, each * lines.len().to_f64() / defs.len().to_f64())
+        let key = def_key(to, def)
+        let list: Vec<CallAt> = g.callers_of.remove(key) ?? []
+        for line in lines { list.push(CallAt { file: from, line }) }
+        g.callers_of.insert(key, move list)
+    }
+}
+
+/// Files that changed together at least twice, linked only where nothing else links them.
+fn link_cochanged(mut g: Graph) {
+    let extra: Vec<(u64, u64, f64)> = []
+    for f in 0..g.files.len() {
+        for pair in vein.history.pairs_for(g.history, g.files[f].path) {
+            let .Some(other) = g.by_path.lookup(pair.b) else { continue }
+            if g.links[f].contains(other) || g.links[other].contains(f) { continue }
+            extra.push((f, other, (1.0f64 + pair.count.to_f64()).ln()))
+        }
+    }
+    for e in extra { add_link(mut g, e.0, e.1, e.2) }
+}
+
+/// Where a random walk restarts: uniform, or 0.7 uniform and 0.3 on the boosted files.
+fn restarts(files: Vec<FileRecord>, boost: Map<u64, f64>) -> Vec<f64> {
+    let boosted: Vec<f64> = []
+    let sum: f64 = 0.0
+    for f in 0..files.len() {
+        let entry = if is_entry_point(files[f].path) { BOOST_ENTRY } else { 0.0 }
+        let weight = entry.max(boost.lookup(f) ?? 0.0)
+        boosted.push(weight)
+        sum += weight
+    }
+    let out: Vec<f64> = []
+    let uniform = if files.is_empty() { 0.0 } else { 1.0 / files.len().to_f64() }
+    for weight in boosted {
+        out.push(if sum > 0.0 { UNIFORM_SHARE * uniform + (1.0 - UNIFORM_SHARE) * weight / sum } else { uniform })
+    }
+    out
+}
+
+/// The links as flat arrays, so ranking a request does not walk every map again.
+struct Edges {
+    from: Vec<u64>
+    to: Vec<u64>
+    /// Weight as a share of everything the source links to.
+    share: Vec<f64>
+    /// Files that link nowhere.
+    dangling: Vec<u64>
+}
+
+fn edges_of(links: Vec<Map<u64, f64>>) -> Edges {
+    let out = Edges { from: [], to: [], share: [], dangling: [] }
+    for f in 0..links.len() {
+        let total: f64 = 0.0
+        for other in links[f].keys_view() { total += links[f].lookup(other) ?? 0.0 }
+        if total == 0.0 {
+            out.dangling.push(f)
+            continue
+        }
+        for other in links[f].keys_view() {
+            out.from.push(f)
+            out.to.push(other)
+            out.share.push((links[f].lookup(other) ?? 0.0) / total)
+        }
+    }
+    out
+}
+
+/// Weighted PageRank. A file that links nowhere gives its rank back to the restart distribution.
+fn page_rank(edges: Edges, restart: Vec<f64>) -> Vec<f64> {
+    let n = restart.len()
+    let rank = restart.clone()
+    for _ in 0..MAX_ITERATIONS {
+        let dangling: f64 = 0.0
+        for f in edges.dangling { dangling += rank[f] }
+        let next: Vec<f64> = Vec.with_capacity(n)
+        for f in 0..n { next.push((1.0 - DAMPING) * restart[f] + DAMPING * dangling * restart[f]) }
+        for e in 0..edges.from.len() {
+            next[edges.to[e]] += DAMPING * rank[edges.from[e]] * edges.share[e]
+        }
+        let moved: f64 = 0.0
+        for f in 0..n { moved += (next[f] - rank[f]).max(rank[f] - next[f]) }
+        rank = next
+        if moved < CONVERGED { break }
+    }
+    rank
+}

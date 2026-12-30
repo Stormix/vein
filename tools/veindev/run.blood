@@ -1,0 +1,61 @@
+namespace veindev
+
+pub struct Ran {
+    pub code: u64
+    pub stdout: str
+    pub ms: u64
+}
+
+/// This process's environment with `VEIN_HOME` pointed at `home` and Vein's switches cleared.
+pub fn env_for(home: str) -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    for pair in std.sys.Env.vars() {
+        let name = pair.0
+        if name == "VEIN_HOME" || name == "VEIN" || name == "VEIN_DEBUG" || name == "VEIN_SERVICE" { continue }
+        out.push("$name=${pair.1}")
+    }
+    out.push("VEIN_HOME=$home")
+    out
+}
+
+/// Runs `dist/vein.exe` with `input` on its stdin. A run that cannot start or is killed reports code 999.
+pub fn vein(args: Vec<str>, input: str, env: Vec<str>) -> Ran needs { std.sys.Process, std.sys.Clock } {
+    finish_vein(std.sys.command("dist/vein.exe"), args, input, env)
+}
+
+/// The same with `cwd` as its folder. `program` is the full path of `vein.exe`.
+pub fn vein_at(program: str, cwd: str, args: Vec<str>, input: str, env: Vec<str>) -> Ran needs { std.sys.Process, std.sys.Clock } {
+    let cmd = std.sys.command(program)
+    cmd.cwd = cwd.clone()
+    finish_vein(move cmd, args, input, env)
+}
+
+fn finish_vein(move cmd: std.sys.Command, args: Vec<str>, input: str, env: Vec<str>) -> Ran needs { std.sys.Process, std.sys.Clock } {
+    for a in args { std.sys.arg(mut cmd, a) }
+    cmd.env = .Some(env.clone())
+    std.sys.timeout(mut cmd, 20000000000)
+    let started = std.sys.Clock.now()
+    let output = try {
+        let child = std.sys.spawn_io(cmd, pipes())?
+        let wrote = try child.write_all(input)
+        child.close_stdin()
+        if wrote.is_err() {
+            std.sys.IoChild.abort(move child)
+            return Ran { code: 999, stdout: "", ms: 0 }
+        }
+        std.sys.IoChild.close(move child)?
+    } catch {
+        std.sys.IoError { .. } => return Ran { code: 999, stdout: "", ms: 0 }
+    }
+    let ms = (std.sys.Clock.now() - started) / 1000000
+    let code = match output.status {
+        .Code { code } => code.to_u64(),
+        .Signal { .. } | .Unknown => 999,
+    }
+    Ran { code, stdout: output.stdout, ms }
+}
+
+/// Pipes without a kill-on-close job: `vein service start` leaves a service behind that must outlive the call.
+fn pipes() -> std.sys.SpawnOptions {
+    std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: false, reset_sigpipe: true }
+}

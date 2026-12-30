@@ -1,0 +1,150 @@
+namespace vein.lsp
+
+fn lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+fn hex_value(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { .Some(b - '0') }
+    else if b >= 'A' && b <= 'F' { .Some(b - 'A' + 10) }
+    else if b >= 'a' && b <= 'f' { .Some(b - 'a' + 10) }
+    else { .None }
+}
+
+fn percent_decode(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    loop (i: u64 = 0) {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        if b == '%' && i + 2 < s.len() {
+            if hex_value(s.byte(i + 1)) is .Some(hi) {
+                if hex_value(s.byte(i + 2)) is .Some(lo) {
+                    out.push_byte(hi * 16 + lo)
+                    continue(i + 3)
+                }
+            }
+        }
+        out.push_byte(b)
+        continue(i + 1)
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+/// Forward slashes, no trailing slash, upper-case drive letter.
+pub fn slashed(path: str) -> str {
+    let p = path.replace("\\", "/")
+    let p = if p.len() > 3 && p.ends_with("/") { p[0..p.len() - 1].clone() } else { p }
+    if p.len() > 1 && p.byte(1) == ':' && p.byte(0) >= 'a' && p.byte(0) <= 'z' {
+        let out = std.bytes.Bytes.new()
+        out.push_byte(p.byte(0) - 32)
+        out.push_str(p[1..p.len()])
+        out.to_str() catch { std.Malformed { .. } => p.clone() }
+    } else {
+        p
+    }
+}
+
+/// Windows paths ignore case, so two spellings of a file have the same key.
+pub fn path_key(path: str) -> str {
+    let p = slashed(path)
+    let out = std.bytes.Bytes.new()
+    for i in 0..p.len() {
+        out.push_byte(lower_byte(p.byte(i)))
+    }
+    out.to_str() catch { std.Malformed { .. } => p.clone() }
+}
+
+pub fn is_absolute(path: str) -> bool {
+    path.starts_with("/") || path.starts_with("\\") || (path.len() > 1 && path.byte(1) == ':')
+}
+
+/// `file` as a full path: itself when already full, else inside `root`.
+pub fn full_path(root: str, file: str) -> str {
+    if is_absolute(file) { slashed(file) } else { slashed("${slashed(root)}/$file") }
+}
+
+/// `path` relative to `root` when it is inside it, else the full path.
+pub fn short_path(root: str, path: str) -> str {
+    let full = slashed(path)
+    let base = "${slashed(root)}/"
+    if full.len() > base.len() && path_key(full).starts_with(path_key(base)) {
+        full[base.len()..full.len()].clone()
+    } else {
+        full
+    }
+}
+
+/// Whether `path` is spelled as being under `root`. Says nothing about where it leads, so it is for
+/// sorting reports, never for deciding what may be written.
+pub fn is_under(root: str, path: str) -> bool {
+    let key = path_key(full_path(root, path))
+    key.starts_with("${path_key(root)}/") && !key.contains("/../")
+}
+
+/// Why a path may not be edited.
+@derive(Eq, Show)
+pub struct Outside { pub why: str }
+
+fn listed(folder: str, name: str) -> bool needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(folder) catch { std.sys.IoError { .. } => Vec.new() }
+    let wanted = path_key(name)
+    for e in entries {
+        if path_key(e.name) == wanted { return true }
+    }
+    false
+}
+
+/// The full path of `path` when an edit of it stays inside the project at `root`, the one check
+/// every write goes through. It refuses other schemes and streams, `.` and `..`, `.git`,
+/// `node_modules`, links and junctions below the root, and any spelling of an existing entry that
+/// its folder does not list, such as a short 8.3 name or a trailing dot.
+pub fn confine(root: str, path: str) -> str needs { std.sys.Fs } fails { Outside } {
+    let drive = path.len() > 2 && path.byte(1) == ':' && (path.byte(2) == '/' || path.byte(2) == '\\')
+    let after_drive: view str = if drive { path[2..path.len()] } else { path }
+    if after_drive.contains(":") { fail Outside { why: "$path is not a plain file path" } }
+    let full = full_path(root, path)
+    let base = slashed(root)
+    if !path_key(full).starts_with("${path_key(base)}/") { fail Outside { why: "$path is outside the project" } }
+    let folder = base.clone()
+    let exists = true
+    let below = full[base.len() + 1..full.len()].clone()
+    for part in below.split("/") {
+        let name = part.clone()
+        if name.is_empty() || name == "." || name == ".." || name.ends_with(".") || name.ends_with(" ") {
+            fail Outside { why: "$path is outside the project or is not a plain path" }
+        }
+        let key = path_key(name)
+        if key == ".git" || key == "node_modules" { fail Outside { why: "$path is inside $name, which is not edited" } }
+        let next = "$folder/$name"
+        if exists {
+            let found: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(next)
+            match found {
+                .Err(_) => exists = false,
+                .Ok(stat) => {
+                    if stat.kind is .Symlink { fail Outside { why: "$path goes through a link or junction at $name" } }
+                    if !listed(folder, name) { fail Outside { why: "$path uses another name for $name, such as a short one" } }
+                }
+            }
+        }
+        folder = next
+    }
+    full
+}
+
+pub fn to_uri(path: str) -> str {
+    let p = slashed(path).replace("%", "%25").replace(" ", "%20").replace("#", "%23").replace("?", "%3F")
+    if p.starts_with("/") { "file://$p" } else { "file:///$p" }
+}
+
+/// Servers echo URIs with their own drive case and escaping, so never compare the strings.
+pub fn uri_path(uri: str) -> str {
+    let rest = if uri.starts_with("file://") { uri[7..uri.len()].clone() } else { uri.clone() }
+    // Another scheme stays as it is, and `confine` refuses it for its colon.
+    let decoded = percent_decode(rest)
+    let trimmed = if decoded.len() > 2 && decoded.byte(0) == '/' && decoded.byte(2) == ':' {
+        decoded[1..decoded.len()].clone()
+    } else {
+        decoded
+    }
+    slashed(trimmed)
+}

@@ -1,0 +1,109 @@
+namespace vein.protocol
+
+pub fn version() -> str { "0.1.0" }
+
+pub const METHOD_PING: str = "ping"
+pub const METHOD_HOOK: str = "hook"
+pub const METHOD_SHUTDOWN: str = "shutdown"
+
+/// A part that exists as an interface but has no behavior yet.
+@derive(Eq, Show)
+pub struct NotReady { pub what: str }
+
+/// One request line from `vein.exe` to the service. `params` is JSON text for `method`.
+@derive(std.Json, Eq, Show)
+pub struct Request {
+    pub token: str
+    pub id: u64
+    pub method: str
+    pub params: str
+}
+
+/// One response line. `result` is JSON text; `error` is set only when `ok` is false.
+@derive(std.Json, Eq, Show)
+pub struct Response {
+    pub id: u64
+    pub ok: bool
+    pub result: str
+    pub error: Option<str>
+}
+
+pub fn Response.success(id: u64, move result: str) -> Response {
+    Response { id, ok: true, result, error: .None }
+}
+
+pub fn Response.failure(id: u64, move error: str) -> Response {
+    Response { id, ok: false, result: "", error: .Some(error) }
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Pong {
+    pub version: str
+    pub pid: u64
+    pub uptime_ms: u64
+    pub hooks_seen: u64
+}
+
+/// The contents of `service.json` in the data folder.
+@derive(std.Json, Eq, Show)
+pub struct ServiceInfo {
+    pub port: u64
+    pub pid: u64
+    pub version: str
+    pub token: str
+}
+
+/// A message is one line of JSON ending in `\n`.
+pub fn encode_line<T: std.Json>(x: T) -> str {
+    let s = std.json.encode(x)
+    s.push("\n")
+    s
+}
+
+pub fn decode_line<T: std.Json>(line: str) -> T fails { std.json.Bad } {
+    std.json.decode(line.trim())?
+}
+
+pub fn has_line(bytes: [u8]) -> bool {
+    for b in bytes {
+        if b == '\n' { return true }
+    }
+    false
+}
+
+/// The most one read of a socket takes.
+const READ_BYTES: u64 = 262144
+/// How long to ask again and again before a wait that sleeps. On Windows such a wait can end some
+/// 25 ms late, and nearly every message and answer is there sooner than this.
+const EAGER_NS: u64 = 8000000
+
+/// Waits until the socket `p` watches is ready, or gives false once `deadline` passes.
+fn ready_by(mut p: std.sys.Poller, eager_until: u64, deadline: u64) -> bool needs { std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline { return false }
+        let wait_ns = if now < eager_until { 0 } else { deadline - now }
+        if std.sys.Poll.wait(mut p, mut events, .Some(wait_ns))? > 0 { return true }
+    }
+}
+
+/// Reads one message: until a newline or the end. Gives nothing when its first byte is not there by
+/// `first_by`, the rest by `all_by`, or it is longer than `max` bytes. Times are `Clock.now()`.
+pub fn read_message(fd: view std.os.Fd, first_by: u64, all_by: u64, max: u64) -> Option<std.bytes.Bytes> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let got: Option<Option<std.bytes.Bytes>> = try read_until_line(fd, first_by, all_by, max)
+    got ?? .None
+}
+
+fn read_until_line(fd: view std.os.Fd, first_by: u64, all_by: u64, max: u64) -> Option<std.bytes.Bytes> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let p = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut p)?
+    std.sys.Poll.register_fd(mut p, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let buf = std.bytes.Bytes.new()
+    let eager_until = std.sys.Clock.now() + EAGER_NS
+    loop {
+        if buf.len() > max || !ready_by(mut p, eager_until, if buf.len() == 0 { first_by } else { all_by })? { return .None }
+        let n = std.sys.Net.recv_upto(fd, mut buf, READ_BYTES)?
+        if n == 0 || buf.view_of()[buf.len() - 1] == '\n' { return .Some(buf) }
+    }
+}

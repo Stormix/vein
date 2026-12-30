@@ -1,0 +1,99 @@
+namespace vein.context
+
+/// 10,000 characters, which is all an agent takes as added context, so the map cannot grow with the
+/// conversation.
+pub const MAP_TOKENS: u64 = 2500
+pub const MAP_SYMBOLS_PER_FILE: u64 = 12
+pub const DELTA_FILES: u64 = 15
+pub const DELTA_FILES_WITH_SYMBOLS: u64 = 5
+pub const CHARS_PER_TOKEN: u64 = 4
+
+@derive(std.Json, Eq, Show)
+pub struct MapSymbol {
+    pub name: str
+    pub signature: str
+    pub line: u64
+    pub callers: Vec<str>
+}
+
+/// One file of the map. The caller ranks the files and orders each file's exported symbols.
+@derive(std.Json, Eq, Show)
+pub struct MapFile {
+    pub path: str
+    pub dependents: u64
+    /// Changed in the last 48 hours.
+    pub recent: bool
+    pub symbols: Vec<MapSymbol>
+}
+
+fn file_block(file: MapFile, symbols: u64) -> str {
+    let out = file.path.clone()
+    if file.dependents > 0 { out.push(" (${file.dependents} dependents)") }
+    if file.recent { out.push(" [changed]") }
+    let shown: u64 = 0
+    for s in file.symbols {
+        if shown == symbols { break }
+        out.push("\n  ${s.line}: ${s.signature}")
+        if !s.callers.is_empty() { out.push("  <- ${std.text.join(s.callers, ", ")}") }
+        shown += 1
+    }
+    out
+}
+
+/// The ranked map of a project, as much of it as `max` bytes hold. Large folders that got no
+/// file are named at the end if there is still room.
+pub fn session_map(files: Vec<MapFile>, folders: Vec<str>, max: u64) -> Option<str> {
+    if files.is_empty() { return .None }
+    let out = "[vein] Map of this project, most relevant files first. Line numbers and callers are computed from the code."
+    for file in files {
+        let block = file_block(file, MAP_SYMBOLS_PER_FILE)
+        if out.len() + block.len() + 1 > max { break }
+        out.push("\n")
+        out.push(block)
+    }
+    for folder in folders {
+        let covered = false
+        for file in files {
+            if file.path.starts_with(folder) && out.contains(file.path) { covered = true }
+        }
+        if !covered && out.len() + folder.len() + 16 <= max { out.push("\nAlso: $folder") }
+    }
+    .Some(out)
+}
+
+/// Files the message names, by path, file name or symbol, move to the front in their old order.
+pub fn reorder(files: Vec<MapFile>, message: str) -> Vec<MapFile> {
+    let named: Vec<str> = []
+    for m in mentions(message) { named.push(m.text.clone()) }
+    let first: Vec<MapFile> = []
+    let rest: Vec<MapFile> = []
+    for file in files {
+        let hit = false
+        for name in named {
+            if file.path == name || file.path.ends_with("/$name") { hit = true }
+            for s in file.symbols {
+                if s.name == name { hit = true }
+            }
+        }
+        if hit { first.push(file.clone()) } else { rest.push(file.clone()) }
+    }
+    for file in rest { first.push(file.clone()) }
+    first
+}
+
+/// What changed since the map was shown: at most 15 files, the first 5 with symbols.
+pub fn map_delta(changed: Vec<MapFile>, max: u64) -> Option<str> {
+    if changed.is_empty() { return .None }
+    let out = "[vein] Changed since the project map above:"
+    let shown: u64 = 0
+    for file in changed {
+        if shown == DELTA_FILES { break }
+        let block = file_block(file, if shown < DELTA_FILES_WITH_SYMBOLS { MAP_SYMBOLS_PER_FILE } else { 0 })
+        if out.len() + block.len() + 1 > max { break }
+        out.push("\n")
+        out.push(block)
+        shown += 1
+    }
+    if shown == 0 { return .None }
+    .Some(out)
+}

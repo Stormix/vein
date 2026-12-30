@@ -1,0 +1,148 @@
+namespace vein.history.sessions
+
+/// What a transcript line adds; `call` links a Claude tool call to its result.
+struct Found {
+    step: Step
+    call: str
+}
+
+/// Reads one Claude Code transcript. Lines that are not understood are skipped.
+pub fn parse_claude(id: str, text: str) -> Session {
+    let found: Vec<Found> = []
+    let failed: Set<str> = Set.new()
+    let cwd = ""
+    for line in text.lines() {
+        // A half-written or unfamiliar line costs that line only.
+        let r = try claude_line(line, mut cwd, mut found, mut failed)
+        if r.is_err() { continue }
+    }
+    let steps: Vec<Step> = []
+    for f in found {
+        if !f.call.is_empty() && failed.contains(f.call) { continue }
+        steps.push(f.step.clone())
+    }
+    Session { agent: .Claude, id: id.clone(), cwd, steps }
+}
+
+fn prompt_step(text: str) -> Option<Step> {
+    // Text in angle brackets is added by the agent or its app, not typed by the user.
+    let t = text.trim()
+    if t.is_empty() || t.starts_with("<") || t.starts_with("[Request interrupted") { return .None }
+    .Some(Step { kind: .Prompt, value: strip_images(t) })
+}
+
+fn claude_line(line: str, mut cwd: str, mut found: Vec<Found>, mut failed: Set<str>) fails { std.json.Bad } {
+    let c = std.json.Cursor.new(line)
+    let kind = c.str_or("type", "")?
+    if kind != "user" && kind != "assistant" { return }
+    if c.bool_or("isMeta", false)? || c.bool_or("isCompactSummary", false)? || c.bool_or("isSidechain", false)? { return }
+    let here = c.str_or("cwd", "")?
+    if cwd.is_empty() { cwd = here.clone() }
+    let .Some(message) = c.opt_field("message")? else { return }
+    let .Some(content) = message.opt_field("content")? else { return }
+    if content.kind()? is .Str {
+        if kind == "user" {
+            if prompt_step(content.as_str()?) is .Some(step) { found.push(Found { step, call: "" }) }
+        }
+        return
+    }
+    // The text blocks of one message are one prompt.
+    let typed = ""
+    let items = content
+    while items.next_elem()? is .Some(item) {
+        let what = item.str_or("type", "")?
+        if what == "text" && kind == "user" {
+            add_typed(mut typed, item.str_or("text", "")?)
+        } else if what == "tool_result" {
+            if item.bool_or("is_error", false)? { let _ = failed.insert(item.str_or("tool_use_id", "")?) }
+        } else if what == "tool_use" {
+            let name = item.str_or("name", "")?
+            let call = item.str_or("id", "")?
+            let .Some(input) = item.opt_field("input")? else { continue }
+            if name == "Read" || name == "Edit" || name == "MultiEdit" || name == "Write" || name == "NotebookEdit" {
+                let key = if name == "NotebookEdit" { "notebook_path" } else { "file_path" }
+                let path = input.str_or(key, "")?
+                if path.is_empty() { continue }
+                let step_kind: StepKind = if name == "Read" { .Read } else { .Edit }
+                found.push(Found { step: Step { kind: step_kind, value: full_path(here, path) }, call })
+            } else if name == "Grep" || name == "Glob" {
+                let pattern = input.str_or("pattern", "")?
+                if !pattern.is_empty() { found.push(Found { step: Step { kind: .Search, value: pattern }, call }) }
+            } else if name == "Bash" || name == "PowerShell" {
+                for step in shell_steps(here, input.str_or("command", "")?) {
+                    found.push(Found { step: step.clone(), call: call.clone() })
+                }
+            }
+        }
+    }
+    if prompt_step(typed) is .Some(step) { found.push(Found { step, call: "" }) }
+}
+
+/// Appends a part of a message unless the agent or its app wrote it.
+fn add_typed(mut typed: str, piece: str) {
+    if piece.trim().starts_with("<") { return }
+    if !typed.is_empty() { typed.push("\n") }
+    typed.push(piece)
+}
+
+/// Reads one Codex session. Only completed items are used, so images in tool output are never read.
+pub fn parse_codex(text: str) -> Session {
+    let session = Session { agent: .Codex, id: "", cwd: "", steps: [] }
+    for line in text.lines() {
+        if !line.contains("\"item_completed\"") && !line.contains("\"session_meta\"") { continue }
+        let r = try codex_line(line, mut session)
+        if r.is_err() { continue }
+    }
+    session
+}
+
+fn codex_line(line: str, mut session: Session) fails { std.json.Bad } {
+    let c = std.json.Cursor.new(line)
+    let kind = c.str_or("type", "")?
+    let .Some(payload) = c.opt_field("payload")? else { return }
+    if kind == "session_meta" {
+        // A resumed or forked session repeats older headers; the first one is this file's.
+        if session.id.is_empty() {
+            session.id = payload.str_or("id", "")?
+            session.cwd = payload.str_or("cwd", "")?
+        }
+        return
+    }
+    if kind != "event_msg" || payload.str_or("type", "")? != "item_completed" { return }
+    let .Some(item) = payload.opt_field("item")? else { return }
+    let what = item.str_or("type", "")?
+    if what == "UserMessage" {
+        let .Some(content) = item.opt_field("content")? else { return }
+        // One message arrives in many parts; together they are one prompt.
+        let text = ""
+        let parts = content
+        while parts.next_elem()? is .Some(part) {
+            if part.str_or("type", "")? != "text" { continue }
+            add_typed(mut text, part.str_or("text", "")?)
+        }
+        if prompt_step(text) is .Some(step) { session.steps.push(step) }
+    } else if what == "CommandExecution" {
+        if item.i64_or("exit_code", 0)? != 0 { return }
+        let .Some(command) = item.opt_field("command")? else { return }
+        let argv: Vec<str> = []
+        let words = command
+        while words.next_elem()? is .Some(w) { argv.push(w.as_str()?) }
+        if argv.is_empty() { return }
+        // `[shell, flags.., script]`: the script is the last word. Anything else is already split.
+        let here = item.str_or("cwd", session.cwd)?
+        let wrapped = argv.len() >= 3 && (argv[argv.len() - 2] == "-Command" || argv[argv.len() - 2] == "-c" || argv[argv.len() - 2] == "-lc")
+        if wrapped {
+            for step in shell_steps(here, argv[argv.len() - 1]) { session.steps.push(step.clone()) }
+        } else {
+            part_steps(mut here, argv, mut session.steps)
+        }
+    } else if what == "FileChange" {
+        if item.str_or("status", "")? != "completed" { return }
+        let .Some(changes) = item.opt_field("changes")? else { return }
+        let fields = changes
+        while fields.next_field()? is .Some(field) {
+            let path = field.key_str()?
+            if !path.is_empty() { session.steps.push(Step { kind: .Edit, value: full_path(session.cwd, path) }) }
+        }
+    }
+}

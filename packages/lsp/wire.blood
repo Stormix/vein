@@ -1,0 +1,67 @@
+namespace vein.lsp
+
+/// Frames waiting to be read. `head` is where the next one starts.
+struct Inbox {
+    bytes: std.bytes.Bytes
+    head: u64
+}
+
+fn Inbox.new() -> Inbox {
+    Inbox { bytes: std.bytes.Bytes.new(), head: 0 }
+}
+
+pub fn frame(body: str) -> str {
+    "Content-Length: ${body.len()}\r\n\r\n$body"
+}
+
+fn header_end(all: [u8], from: u64) -> Option<u64> {
+    if all.len < from + 4 { return .None }
+    for i in from..all.len - 3 {
+        if all[i] == '\r' && all[i + 1] == '\n' && all[i + 2] == '\r' && all[i + 3] == '\n' { return .Some(i) }
+    }
+    .None
+}
+
+fn content_length(header: str) -> u64 fails { Unavailable } {
+    for line in header.split("\r\n") {
+        if line.starts_with("Content-Length:") {
+            let digits = line[15..line.len()].trim().clone()
+            return std.num.parse_u64(digits) catch {
+                std.Malformed { .. } => fail Unavailable.Failed { what: "bad Content-Length" },
+                std.Overflow { .. } => fail Unavailable.Failed { what: "bad Content-Length" },
+            }
+        }
+    }
+    fail Unavailable.Failed { what: "a message without Content-Length" }
+}
+
+fn utf8(bytes: [u8]) -> str fails { Unavailable } {
+    std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => fail Unavailable.Failed { what: "a message that is not UTF-8" } }
+}
+
+/// The longest message accepted from a server.
+pub const MAX_FRAME: u64 = 67_108_864
+
+/// The next whole message, if one has arrived.
+fn take_frame(mut inbox: Inbox) -> Option<str> fails { Unavailable } {
+    let all = inbox.bytes.view_of()
+    let .Some(end) = header_end(all, inbox.head) else { return .None }
+    let len = content_length(utf8(all[inbox.head..end])?)?
+    if len > MAX_FRAME { fail Unavailable.Failed { what: "a message of $len bytes" } }
+    let start = end + 4
+    if all.len < start + len { return .None }
+    let body = utf8(all[start..start + len])?
+    let next = start + len
+    if next == all.len {
+        inbox.bytes.clear()
+        inbox.head = 0
+    } else if next > all.len / 2 {
+        let rest = std.bytes.Bytes.new()
+        rest.push_bytes(all[next..all.len])
+        inbox.bytes = rest
+        inbox.head = 0
+    } else {
+        inbox.head = next
+    }
+    .Some(body)
+}

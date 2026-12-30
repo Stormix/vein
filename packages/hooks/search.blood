@@ -1,0 +1,218 @@
+namespace vein.hooks
+
+pub const NAME_MIN_CHARS: u64 = 3
+pub const SEARCH_LIST_MAX: u64 = 20
+/// Lines the suggested read covers when a definition's end is unknown.
+const READ_LINES: u64 = 60
+
+/// An identifier with no `$`, which a search pattern reads as "end of line".
+pub fn is_bare_name(text: str) -> bool {
+    text.len() >= NAME_MIN_CHARS && vein.context.is_identifier(text) && !text.contains("$$")
+}
+
+/// The name, when a tool call is a search for one bare name across everything under the
+/// folder it runs in.
+pub fn search_name(tool: vein.protocol.ToolCall) -> Option<str> {
+    if tool.kind == .Search {
+        let .Some(pattern) = tool.pattern else { return .None }
+        return if !tool.narrowed && is_bare_name(pattern) { .Some(pattern.clone()) } else { .None }
+    }
+    if tool.kind != .Shell { return .None }
+    let .Some(command) = tool.command else { return .None }
+    command_name(command)
+}
+
+/// The same for command lines. Only the exact forms listed here are understood; anything
+/// else runs as it is.
+pub fn command_name(command: str) -> Option<str> {
+    let line = inside_shell(command.trim())
+    let marks: Vec<str> = [">", "<", "&", ";", "$$", "`", "(", ")", "{", "}", "\n"]
+    for mark in marks {
+        if line.contains(mark) { return .None }
+    }
+    if !line.contains("|") {
+        let words = vein.output.words(line)
+        if search_words(words) is .Some(name) { return .Some(name) }
+        // Select-String -Path files -Pattern name
+        return select_words(words, true)
+    }
+    // Get-ChildItem -Recurse | Select-String name
+    let parts = line.split("|")
+    if parts.len() != 2 { return .None }
+    if !lists_everything(vein.output.words(parts[0])) { return .None }
+    select_words(vein.output.words(parts[1]), false)
+}
+
+/// What `bash -lc '...'` or `pwsh -NoProfile -Command "..."` runs. Any other option, or
+/// anything after the quoted command, leaves the line as it is, which no search form matches.
+fn inside_shell(command: str) -> str {
+    let words = vein.output.words(command)
+    if words.len() < 3 { return command.clone() }
+    let program = vein.output.program_name(words[0])
+    if !one_of(program, ["bash", "sh", "zsh", "pwsh", "powershell"]) { return command.clone() }
+    let run = words[words.len() - 2].clone()
+    if !one_of(run, ["-c", "-lc", "-Command"]) { return command.clone() }
+    for i in 1..words.len() - 2 {
+        if !one_of(words[i], ["-NoProfile", "-NonInteractive", "-NoLogo", "-nop", "-l", "-i"]) { return command.clone() }
+    }
+    let inner = words[words.len() - 1].clone()
+    let quoted = command.ends_with("\"") || command.ends_with("'")
+    if quoted { inner } else { command.clone() }
+}
+
+fn one_of(word: str, known: Vec<str>) -> bool { known.contains(word) }
+
+fn lists_everything(words: Vec<str>) -> bool {
+    if words.is_empty() { return false }
+    let program = vein.output.program_name(words[0])
+    if !(program == "get-childitem" || program == "gci") { return false }
+    let recursive = false
+    for i in 1..words.len() {
+        let w = words[i].clone()
+        if w == "-Recurse" || w == "-r" { recursive = true }
+        else if !(w == "-File" || w == ".") { return false }
+    }
+    recursive
+}
+
+/// The name `Select-String` looks for. `with_path` asks for the form that names its files, with
+/// `-Path`; without it the files come through a pipe.
+fn select_words(words: Vec<str>, with_path: bool) -> Option<str> {
+    if words.is_empty() { return .None }
+    let program = vein.output.program_name(words[0])
+    if !(program == "select-string" || program == "sls") { return .None }
+    let names: Vec<str> = []
+    let has_path = false
+    let i: u64 = 1
+    while i < words.len() {
+        let w = std.text.ascii_lower_str(words[i])
+        if w == "-path" || w == "-literalpath" {
+            has_path = true
+            i += 1
+        } else if w.starts_with("-") {
+            if !one_of(w, ["-pattern", "-simplematch", "-casesensitive"]) { return .None }
+        } else {
+            names.push(words[i].clone())
+        }
+        i += 1
+    }
+    if has_path != with_path { return .None }
+    only_name(names)
+}
+
+fn only_name(names: Vec<str>) -> Option<str> {
+    if names.len() != 1 { return .None }
+    let name = names[0].clone()
+    if is_bare_name(name) { .Some(name) } else { .None }
+}
+
+/// `rg`, `grep -r` and `git grep` over the current folder.
+fn search_words(words: Vec<str>) -> Option<str> {
+    if words.is_empty() { return .None }
+    let program = vein.output.program_name(words[0])
+    let at: u64 = 1
+    if program == "git" {
+        if words.len() < 2 || words[1] != "grep" { return .None }
+        at = 2
+    }
+    if !(program == "rg" || program == "grep" || program == "git") { return .None }
+    let names: Vec<str> = []
+    let recursive = false
+    for i in at..words.len() {
+        let w = words[i].clone()
+        if w == "." || w == "./" { continue }
+        if !w.starts_with("-") {
+            names.push(w)
+            continue
+        }
+        if !plain_flag(program, w) { return .None }
+        if w == "--recursive" || (!w.starts_with("--") && (w.contains("r") || w.contains("R"))) { recursive = true }
+    }
+    // grep without -r reads what is piped to it, not the project.
+    if program == "grep" && !recursive { return .None }
+    only_name(names)
+}
+
+/// Options that change only how matches are printed, or that are already how the graph
+/// searches. In `rg`, `-r` means replace, so it is allowed for grep alone.
+fn plain_flag(program: str, flag: str) -> bool {
+    if flag.starts_with("--") {
+        if flag == "--recursive" { return program == "grep" }
+        return flag == "--line-number" || flag == "--no-heading" || flag == "--heading" || flag == "--color=never"
+            || flag == "--fixed-strings" || flag == "--word-regexp" || flag == "--with-filename"
+    }
+    for i in 1..flag.len() {
+        let b = flag.byte(i)
+        let printing = b == 'n' || b == 'w' || b == 'H' || b == 'I' || b == 'F'
+        let grep_only = program != "rg" && (b == 'r' || (program == "grep" && (b == 'R' || b == 's')))
+        if !(printing || grep_only) { return false }
+    }
+    flag.len() > 1
+}
+
+fn read_call(agent: vein.protocol.Agent, found: Found) -> str {
+    let lines = if found.end_line is .Some(end) { if end >= found.line { end - found.line + 1 } else { READ_LINES } } else { READ_LINES }
+    match agent {
+        .Claude => "Read(file_path=${std.json.encode(found.file)}, offset=${found.line}, limit=$lines)",
+        .Codex => "Get-Content -LiteralPath '${found.file.replace("'", "''")}' | Select-Object -Skip ${found.line - std.num.min(found.line, 1)} -First $lines",
+    }
+}
+
+fn listed(symbols: Vec<Found>) -> str {
+    let out = ""
+    let shown: u64 = 0
+    for s in symbols {
+        if shown == SEARCH_LIST_MAX {
+            out.push("\n- and ${symbols.len() - shown} more")
+            break
+        }
+        out.push("\n- ${s.name}: ${s.kind} at ${s.file}:${s.line}")
+        shown += 1
+    }
+    out
+}
+
+/// What the graph says about a searched name.
+@derive(Eq, Show)
+pub struct Answer {
+    pub text: str
+    /// The name itself is defined here. Names that only contain the searched one are not enough
+    /// to stand in for a search.
+    pub exact: bool
+}
+
+/// A path in one spelling: `/` between folders, and no case on a Windows drive.
+fn plain_path(path: str) -> str {
+    let out = path.replace("\\", "/")
+    if out.len() > 1 && out.byte(1) == ':' { out = std.text.ascii_lower_str(out) }
+    while out.ends_with("/") { out = out[0..out.len() - 1].clone() }
+    out
+}
+
+fn under(symbols: Vec<Found>, folder: str) -> Vec<Found> {
+    let start = plain_path(folder)
+    start.push("/")
+    let out: Vec<Found> = []
+    for s in symbols {
+        if plain_path(s.file).starts_with(start) { out.push(s.clone()) }
+    }
+    out
+}
+
+/// `folder` is where the search ran: only symbols under it answer it.
+pub fn answer(agent: vein.protocol.Agent, name: str, folder: str, facts: Facts) -> Option<Answer> {
+    if !facts.index_ready || folder.is_empty() { return .None }
+    let exact = under(facts.exact, folder)
+    if exact.len() == 1 {
+        let s = exact[0].clone()
+        let text = "[vein] Answered from the code graph, under $folder. $name is a ${s.kind} in ${s.file}, line ${s.line}.\nRead it with: ${read_call(agent, s)}"
+        return .Some(Answer { text, exact: true })
+    }
+    if exact.len() > 1 {
+        let text = "[vein] Answered from the code graph, under $folder. $name is defined ${exact.len()} times:${listed(exact)}"
+        return .Some(Answer { text, exact: true })
+    }
+    let similar = under(facts.similar, folder)
+    if similar.is_empty() { return .None }
+    .Some(Answer { text: "[vein] No symbol under $folder is named $name. Names containing it:${listed(similar)}", exact: false })
+}

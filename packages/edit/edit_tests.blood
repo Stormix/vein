@@ -1,0 +1,159 @@
+namespace vein.edit
+
+priv fn text(path: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text(path) ?? ""
+}
+
+priv fn shell(line: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.Command.win_shell("cmd.exe", line)
+    cmd.stdout = .Null
+    cmd.stderr = .Null
+    try {
+        let _ = std.sys.Process.run(cmd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+        std.sys.Nonzero { .. } => false
+    }
+}
+
+priv fn windows(path: str) -> str { path.replace("/", "\\") }
+
+priv fn put(path: str, before: str, after: str) -> vein.lsp.Rewrite {
+    vein.lsp.Rewrite { file: path.clone(), before: .Some(before.clone()), after: .Some(after.clone()) }
+}
+
+priv fn reason(out: Result<Vec<Change>, Refused>) -> str {
+    match out {
+        .Ok(changes) => "${changes.len()} changed",
+        .Err(e) => e.what.clone(),
+    }
+}
+
+test "a write that fails halfway puts the earlier files back and leaves nothing to undo" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-edit")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = vein.lsp.slashed(tmp.path())
+        let journal = Journal.new("$root/data")
+        std.sys.write_text("$root/h1.ts", "one\n")?
+        std.sys.write_text("$root/h2.ts", "two\n")?
+        let steps: Vec<vein.lsp.Rewrite> = [
+            put("$root/h1.ts", "one\n", "ONE\n"),
+            vein.lsp.Rewrite { file: "$root/h2.ts/x.ts", before: .None, after: .Some("x") },
+        ]
+        let out: Result<Vec<Change>, Refused> = try apply(journal, "s", "x", root, steps)
+        assert reason(out).contains("put back")
+        assert text("$root/h1.ts") == "one\n"
+        assert (try undo(journal, "s")).is_err()
+    }
+}
+
+test "an edit made by another tool can be undone and a later change is not overwritten" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-edit")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let journal = Journal.new(tmp.path())
+        let file = "${vein.lsp.slashed(tmp.path())}/new.txt"
+        std.sys.write_text(file, "made by a built-in edit")?
+        record_external(journal, "a/b:c", file, .None, .Some("made by a built-in edit"))?
+        std.sys.write_text(file, "changed since")?
+        assert (try undo(journal, "a/b:c")).is_err()
+        assert text(file) == "changed since"
+        std.sys.write_text(file, "made by a built-in edit")?
+        let done = undo(journal, "a/b:c")?
+        assert done.len() == 1 && done[0].deleted
+        assert !std.sys.Fs.exists(file)?
+        assert (try undo(journal, "a/b:c")).is_err()
+    }
+}
+
+test "a file that is not text is moved byte for byte and moved back by undo" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-edit")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = vein.lsp.slashed(tmp.path())
+        let journal = Journal.new("$root/data")
+        std.sys.Fs.write("$root/latin.ts", [233u8, 10u8])?
+        let planned = vein.lsp.preview(root, [vein.lsp.Step.Rename { from: "$root/latin.ts", to: "$root/sub/moved.ts" }])?
+        let done = apply(journal, "s", "move", root, planned)?
+        assert done.len() == 1 && done[0].moved_from == "$root/latin.ts"
+        assert !std.sys.Fs.exists("$root/latin.ts")?
+        assert std.sys.Fs.read("$root/sub/moved.ts")? == [233u8, 10u8]
+        let _ = undo(journal, "s")?
+        assert std.sys.Fs.read("$root/latin.ts")? == [233u8, 10u8]
+        assert !std.sys.Fs.exists("$root/sub/moved.ts")?
+    }
+}
+
+test "editing by name does not follow a junction out of the project" {
+    provide { std.sys.Host } {
+        provide { vein.grammars.TreeSitter } {
+            let tmp = std.r#test.TempDir.with_prefix("vein-edit")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let base = vein.lsp.slashed(tmp.path())
+            std.sys.Fs.make_dir_all("$base/proj")?
+            std.sys.Fs.make_dir_all("$base/outside")?
+            std.sys.write_text("$base/outside/out.ts", "function gone() {}\n")?
+            assert shell("mklink /J \"${windows("$base/proj/link")}\" \"${windows("$base/outside")}\"")
+            let target = Target { root: "$base/proj", file: "link/out.ts", name: "gone" }
+            let out: Result<Vec<Change>, Refused> = try edit_symbol(Journal.new("$base/data"), "s", target, .Delete)
+            assert reason(out).contains("junction")
+            assert text("$base/outside/out.ts") == "function gone() {}\n"
+        }
+    }
+}
+
+test "an edit of a file with a line break only some tools count is refused" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-edit")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = vein.lsp.slashed(tmp.path())
+        std.sys.write_text("$root/ls.ts", "export const s = \"a\u{2028}b\";\nexport const y = foo();\n")?
+        let change = vein.lsp.TextEdit { start_line: 2, start_char: 17, end_line: 2, end_char: 20, text: "baz" }
+        let planned: Result<Vec<vein.lsp.Rewrite>, vein.lsp.Unavailable> = try vein.lsp.preview(root, [vein.lsp.Step.Edit { file: "$root/ls.ts", edits: [change] }])
+        assert planned is .Err(why) && why.reason().contains("line break only some tools count")
+    }
+}
+
+priv fn fixtures() -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    loop (dir: str = vein.lsp.slashed(std.sys.Fs.resolve(".")?)) {
+        if std.sys.Fs.exists("$dir/tests/fixtures/lsp")? { break "$dir/tests/fixtures/lsp" }
+        let parent = vein.protocol.folder_of(dir)
+        if parent.len() >= dir.len() || parent.is_empty() { break "tests/fixtures/lsp" }
+        continue(parent)
+    }
+}
+
+priv fn fake_pool(data: str) -> vein.lsp.Pool needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let script = "${fixtures() catch { std.sys.IoError { .. } => "fixtures-not-found" }}/fake/server.js"
+    let config = vein.lsp.Config.new(data)
+    config.overrides = [vein.lsp.Override {
+        language: "typescript",
+        spec: vein.lsp.Spec {
+            name: "fake",
+            program: std.sys.which("node", .BinaryOnly) ?? "node",
+            args: [script],
+            ready: .Initialized,
+            options: "",
+            settle_ms: 100,
+        },
+    }]
+    vein.lsp.Pool.new(move config)
+}
+
+test "safe delete refuses a symbol another file still uses" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-edit")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = vein.lsp.slashed(tmp.path())
+        std.sys.write_text("$root/math.ts", "export function helper() {}\n")?
+        std.sys.write_text("$root/use.ts", "helper();\n")?
+        let pool = fake_pool("$root/data")
+        let job = Job { root: root.clone(), session: "s", journal: Journal.new("$root/data"), budget_ms: 20_000 }
+        let deleted: Result<Vec<Change>, Refused> = try safe_delete(job, mut pool, "math.ts", "helper")
+        pool.close()
+        assert reason(deleted).contains("still used at use.ts:1")
+        assert text("$root/math.ts") == "export function helper() {}\n"
+    }
+}

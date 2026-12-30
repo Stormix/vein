@@ -1,0 +1,74 @@
+namespace vein.replay
+
+/// The kinds of tool a report row can name. Tool names from a session are never shown,
+/// because a server or a tool name can name a project.
+@derive(Eq, Show, Copy)
+pub enum Bucket { Shell, Read, Search, List, Edit, Write, Patch, Mcp, Other }
+
+pub fn Bucket.all() -> Vec<Bucket> { [.Shell, .Read, .Search, .List, .Edit, .Write, .Patch, .Mcp, .Other] }
+
+pub fn Bucket.label(b: Bucket) -> str {
+    match b {
+        .Shell => "shell", .Read => "read", .Search => "search", .List => "list", .Edit => "edit",
+        .Write => "write", .Patch => "patch", .Mcp => "mcp", .Other => "other",
+    }
+}
+
+pub fn Bucket.of(kind: vein.protocol.ToolKind) -> Bucket {
+    match kind {
+        .Shell => .Shell, .Read => .Read, .Search => .Search, .List => .List, .Edit => .Edit,
+        .Write => .Write, .Patch => .Patch, .Mcp => .Mcp, .Other => .Other,
+    }
+}
+
+/// How a result reached the model. Only `Direct` results can be replaced by a hook.
+/// `Script` is what a Codex script printed, and `Inner` is a call made from inside one,
+/// replayed to show what direct mode would save.
+@derive(Eq, Show, Copy)
+pub enum Mode { Direct, Script, Inner }
+
+/// One tool result as a transcript recorded it.
+pub struct Result {
+    /// The call's id, so that history copied into a resumed session counts once.
+    pub id: str
+    pub mode: Mode
+    pub bucket: Bucket
+    /// Characters the model received, without images.
+    pub visible: u64
+    /// The hook message the agent would have sent, or empty when nothing can be replayed.
+    pub hook: str
+}
+
+/// What the agent wrote or asked for after a result. It is only ever compared by hash.
+pub struct Reply {
+    pub text: str
+    /// The tool calls in it: each one's input, and the file it reads, when it reads one.
+    pub calls: Vec<Call>
+}
+
+@derive(Eq, Show)
+pub struct Call {
+    pub input: str
+    pub file: str
+}
+
+/// One model request's cost in the provider's own units. `group` is the Claude model family,
+/// which units cannot be compared across.
+pub struct Request {
+    pub group: str
+    pub units: f64
+}
+
+/// What the user typed. It only ever goes to the local service.
+pub struct Prompt {
+    pub cwd: str
+    pub text: str
+}
+
+pub enum Item {
+    Result(Result),
+    Reply(Reply),
+    Request(Request),
+    Prompt(Prompt),
+    Compact,
+}

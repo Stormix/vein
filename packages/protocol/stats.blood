@@ -1,0 +1,24 @@
+namespace vein.protocol
+
+/// Asks the service what Vein has saved since it started counting. Takes `{}`, answers `Stats`.
+pub const METHOD_STATS: str = "stats"
+
+/// How much was cut from one tool's results.
+@derive(std.Json, Eq, Show)
+pub struct Trimmed {
+    pub tool: str
+    pub results: u64
+    pub chars_before: u64
+    pub chars_after: u64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Stats {
+    /// When counting started, ISO 8601.
+    pub since: str
+    pub trimmed: Vec<Trimmed>
+    pub searches_answered: u64
+    pub hints_given: u64
+    pub hints_followed: u64
+    pub notes_recalled: u64
+}

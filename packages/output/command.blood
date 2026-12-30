@@ -1,0 +1,191 @@
+namespace vein.output
+
+/// What a shell command line is for.
+@derive(Eq, Show, Copy)
+pub enum Command { Git, Test, Build, Search, Listing, Read, Other }
+
+/// Reads Bash, PowerShell and the command strings Codex runs. Of several commands on one
+/// line, a test or build wins, then the first that is more than changing folder.
+pub fn classify(command: str) -> Command {
+    let text = unwrap_shell(command.trim())
+    let found: Command = .Other
+    for part in split_commands(text) {
+        let kind = one(part)
+        if kind == .Test || kind == .Build { return kind }
+        if found == .Other { found = kind }
+    }
+    found
+}
+
+/// The kind of a line that is one command, or several of the same kind.
+pub fn only_kind(command: str) -> Command {
+    let found: Option<Command> = .None
+    for part in split_commands(unwrap_shell(command.trim())) {
+        if program_name(words(part).get_cloned(0) ?? "") == "cd" { continue }
+        let kind = one(part)
+        if found is .Some(before) {
+            if before != kind { return .Other }
+        }
+        found = .Some(kind)
+    }
+    found ?? .Other
+}
+
+/// `bash -lc '...'` and `pwsh -NoProfile -Command "..."` run what is inside the quotes.
+pub fn unwrap_shell(command: str) -> str {
+    for flag in [" -lc ", " -c ", " -Command ", " /c "] {
+        let found: Option<u64> = try command.find(flag)
+        let .Some(at) = found else { continue }
+        let program = program_name(words(command[0..at].clone()).get_cloned(0) ?? "")
+        if program == "bash" || program == "sh" || program == "zsh" || program == "pwsh" || program == "powershell" || program == "cmd" {
+            return unquote(command[at + flag.len()..command.len()].trim())
+        }
+    }
+    command.clone()
+}
+
+pub fn unquote(text: str) -> str {
+    if text.len() >= 2 {
+        let first = text.byte(0)
+        if (first == '"' || first == '\'') && text.byte(text.len() - 1) == first {
+            return text[1..text.len() - 1].clone()
+        }
+    }
+    text.clone()
+}
+
+/// The commands on a line, split at `&&`, `||`, `;`, `|` and new lines outside quotes.
+pub fn split_commands(line: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    let quote: u8 = 0
+    let from: u64 = 0
+    for i in 0..line.len() {
+        let b = line.byte(i)
+        if quote != 0 {
+            if b == quote { quote = 0 }
+        } else if b == '"' || b == '\'' {
+            quote = b
+        } else if b == ';' || b == '|' || b == '\n' || (b == '&' && i + 1 < line.len() && line.byte(i + 1) == '&') {
+            let part = line[from..i].trim()
+            if !part.is_empty() && part != "&" { parts.push(part.clone()) }
+            from = i + 1
+        }
+    }
+    let part = line[from..line.len()].trim()
+    let part = if part.starts_with("& ") && from > 0 { part[2..part.len()].trim() } else { part }
+    if !part.is_empty() { parts.push(part.clone()) }
+    parts
+}
+
+/// The words of one command, with quotes removed.
+pub fn words(command: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let quote: u8 = 0
+    let word = std.bytes.Bytes.new()
+    let started = false
+    for i in 0..command.len() {
+        let b = command.byte(i)
+        if quote != 0 {
+            if b == quote { quote = 0 } else { word.push_byte(b) }
+        } else if b == '"' || b == '\'' {
+            quote = b
+            started = true
+        } else if b == ' ' || b == '\t' || b == '\r' {
+            if started { out.push(word.to_str() ?? "") }
+            word.clear()
+            started = false
+        } else {
+            word.push_byte(b)
+            started = true
+        }
+    }
+    if started { out.push(word.to_str() ?? "") }
+    out
+}
+
+/// The program's own name: no folder, no `.exe` or `.cmd`, lower case.
+pub fn program_name(word: str) -> str {
+    let trimmed = unquote(word.trim())
+    let from = loop (i: u64 = trimmed.len()) {
+        if i == 0 { break 0 }
+        let b = trimmed.byte(i - 1)
+        if b == '/' || b == '\\' { break i }
+        continue(i - 1)
+    }
+    let out = std.bytes.Bytes.new()
+    for i in from..trimmed.len() {
+        let b = trimmed.byte(i)
+        out.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
+    }
+    let name = out.to_str() ?? ""
+    for ending in [".exe", ".cmd", ".bat", ".ps1"] {
+        if name.ends_with(ending) { return name[0..name.len() - ending.len()].clone() }
+    }
+    name
+}
+
+fn one(command: str) -> Command {
+    let all = words(command)
+    // Skip what only changes how the real program runs.
+    let at: u64 = 0
+    while at < all.len() {
+        let w = all[at].clone()
+        let name = program_name(w)
+        if w == "&" || name == "sudo" || name == "time" || name == "env" || name == "npx" || (w.contains("=") && !w.starts_with("-")) {
+            at += 1
+        } else if name == "uv" && at + 1 < all.len() && all[at + 1] == "run" {
+            at += 2
+        } else {
+            break
+        }
+    }
+    if at >= all.len() { return .Other }
+    let program = program_name(all[at])
+    let args: Vec<str> = []
+    for i in at + 1..all.len() {
+        if !all[i].starts_with("-") { args.push(all[i].clone()) }
+    }
+    let first = args.get_cloned(0) ?? ""
+    let second = args.get_cloned(1) ?? ""
+    if program == "git" {
+        return if git_subcommand(all, at) == "grep" { .Search } else { .Git }
+    }
+    if is_one(program, ["rg", "grep", "select-string", "sls", "findstr", "ag"]) { return .Search }
+    if is_one(program, ["ls", "dir", "get-childitem", "gci", "tree", "find", "fd"]) { return .Listing }
+    if is_one(program, ["cat", "type", "bat", "get-content", "gc", "head"]) || (program == "sed" && all.contains("-n")) { return .Read }
+    if is_one(program, ["pytest", "jest", "vitest", "mocha"]) { return .Test }
+    if is_one(program, ["python", "python3", "py"]) {
+        return if all.contains("pytest") || all.contains("unittest") { .Test } else { .Other }
+    }
+    if is_one(program, ["npm", "pnpm", "yarn", "bun"]) {
+        let script = if first == "run" { second } else { first }
+        if script.starts_with("test") { return .Test }
+        for name in ["install", "ci", "build", "lint", "typecheck", "check", "add"] {
+            if script.starts_with(name) { return .Build }
+        }
+        return .Other
+    }
+    if is_one(program, ["cargo", "go", "dotnet", "mvn", "gradle", "gradlew", "blood", "make", "pip", "uv", "docker"]) {
+        if first == "test" || first == "nextest" || (program == "blood" && all.contains("check") && first == "run") { return .Test }
+        if program == "make" { return .Build }
+        for name in ["build", "check", "clippy", "vet", "install", "restore", "lint", "package", "compile", "sync"] {
+            if first == name { return .Build }
+        }
+        return .Other
+    }
+    if program == "tsc" || program == "eslint" || program == "ninja" || program == "cmake" { return .Build }
+    .Other
+}
+
+fn git_subcommand(all: Vec<str>, at: u64) -> str {
+    let i = at + 1
+    while i < all.len() {
+        let w = all[i].clone()
+        if w == "-C" || w == "-c" { i += 2 }
+        else if w.starts_with("-") { i += 1 }
+        else { return w }
+    }
+    ""
+}
+
+fn is_one(name: str, list: Vec<str>) -> bool { list.contains(name) }

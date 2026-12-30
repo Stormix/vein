@@ -1,0 +1,32 @@
+namespace vein.protocol
+
+/// Result is the MCP `tools` array, as JSON text.
+pub const METHOD_TOOLS_LIST: str = "tools.list"
+pub const METHOD_TOOLS_CALL: str = "tools.call"
+/// Stops a running `tools.call`; `params` is a `ToolCancel`.
+pub const METHOD_TOOLS_CANCEL: str = "tools.cancel"
+
+@derive(std.Json, Eq, Show)
+pub struct ToolCancel { pub id: str }
+
+/// The longest a tool call may take, so the longest `vein.exe` waits for one.
+pub const TOOL_CALL_MAX_MS: u64 = 600000
+
+/// `params` of `tools.call`. `id` names the call so that it can be cancelled. `arguments` is the tool's input as JSON text; `cwd` is where the client runs.
+@derive(std.Json, Eq, Show)
+pub struct ToolRequest {
+    pub name: str
+    pub arguments: str
+    pub cwd: str
+    pub id: str
+    /// The same for every call of one client session.
+    pub session: str
+}
+
+/// `result` of `tools.call`. `busy` means nothing ran and the caller should ask again.
+@derive(std.Json, Eq, Show)
+pub struct ToolReply {
+    pub text: str
+    pub is_error: bool
+    pub busy: bool
+}

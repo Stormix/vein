@@ -1,0 +1,22 @@
+{
+  "session_id": "<session_id>",
+  "turn_id": "<turn_id>",
+  "transcript_path": "C:\\fixture\\home\\sessions\\2026\\12\\29\\rollout-<time>-<id>.jsonl",
+  "cwd": "C:\\fixture\\repo",
+  "hook_event_name": "PostToolUse",
+  "model": "gpt-6-luna",
+  "permission_mode": "bypassPermissions",
+  "tool_name": "mcp__probe__lookup",
+  "tool_input": {
+    "name": "x"
+  },
+  "tool_response": {
+    "content": [
+      {
+        "type": "text",
+        "text": "fixture value for x is 41"
+      }
+    ]
+  },
+  "tool_use_id": "<tool_use_id>"
+}

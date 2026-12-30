@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 384" fill="#f4f0ee" font-family="'Special Gothic', 'Segoe UI', system-ui, sans-serif" font-size="16">
+  <rect width="760" height="384" fill="#131212"/>
+  <text x="28" y="92" font-size="20" font-weight="500">Do the work</text>
+  <text x="28" y="114" fill="#969090" font-size="14">or fix the findings</text>
+  <path d="M168 86H288" fill="none" stroke="#df1f3a" stroke-width="2.25"/><path d="M280 81L288 86L280 91" fill="none" stroke="#df1f3a" stroke-width="2"/>
+  <text x="300" y="92" font-size="20" font-weight="500">Fresh reviewer</text>
+  <text x="300" y="114" fill="#969090" font-size="14">gives a verdict</text>
+  <path d="M450 86H568" fill="none" stroke="#df1f3a" stroke-width="2.25"/><path d="M560 81L568 86L560 91" fill="none" stroke="#df1f3a" stroke-width="2"/>
+  <text x="580" y="92" font-size="20" font-weight="500">Done</text>
+  <text x="509" y="74" fill="#969090" font-size="14" text-anchor="middle">passes</text>
+  <path d="M368 128C368 176 84 176 84 128" fill="none" stroke="#5a5452" stroke-width="1.5"/>
+  <path d="M79 136L84 128L89 136" fill="none" stroke="#5a5452" stroke-width="2"/>
+  <text x="226" y="184" fill="#969090" font-size="14" text-anchor="middle">fails</text>
+  <path d="M72 246H688" fill="none" stroke="#df1f3a" stroke-width="2.25"/>
+  <circle cx="72" cy="246" r="5" fill="#df1f3a"/>
+  <text x="72" y="230" font-weight="500" text-anchor="middle">Round 1</text>
+  <circle cx="226" cy="246" r="5" fill="#df1f3a"/>
+  <text x="226" y="230" font-weight="500" text-anchor="middle">Round 2</text>
+  <circle cx="380" cy="246" r="5" fill="#df1f3a"/>
+  <text x="380" y="230" font-weight="500" text-anchor="middle">Round 3</text>
+  <text x="380" y="274" fill="#969090" font-size="14" text-anchor="middle">Stronger</text>
+  <text x="380" y="291" fill="#969090" font-size="14" text-anchor="middle">reviewer</text>
+  <circle cx="534" cy="246" r="5" fill="#df1f3a"/>
+  <text x="534" y="230" font-weight="500" text-anchor="middle">Round 4</text>
+  <text x="534" y="274" fill="#969090" font-size="14" text-anchor="middle">Stronger</text>
+  <text x="534" y="291" fill="#969090" font-size="14" text-anchor="middle">coder too</text>
+  <circle cx="688" cy="246" r="5" fill="#df1f3a"/>
+  <text x="688" y="230" font-weight="500" text-anchor="middle">Round 5</text>
+  <text x="688" y="274" fill="#969090" font-size="14" text-anchor="middle">Rethink</text>
+  <text x="688" y="291" fill="#969090" font-size="14" text-anchor="middle">first</text>
+  <text x="28" y="338">It also stops after round 5, at the token cap, or when two reviews in a row fail</text>
+  <text x="28" y="359">for the same reason or give no clear verdict.</text>
+</svg>

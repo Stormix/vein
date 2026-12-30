@@ -1,0 +1,88 @@
+namespace vein.grammars
+
+// Vue and Svelte files: the script blocks are TypeScript, and the markup names components.
+
+fn component_facts(source: str) -> Facts needs { TreeSitter } fails { vein.protocol.NotReady } {
+    let out = no_facts()
+    let from: u64 = 0
+    loop {
+        let rest = source[from..source.len()]
+        let opening: Option<u64> = try rest.find("<script")
+        let .Some(tag) = opening else { break }
+        let after = source[from + tag..source.len()]
+        let closing_tag: Option<u64> = try after.find(">")
+        let .Some(end_of_tag) = closing_tag else { break }
+        let start = from + tag + end_of_tag + 1
+        let body_rest = source[start..source.len()]
+        let closing: Option<u64> = try body_rest.find("</script>")
+        let .Some(length) = closing else { break }
+        let script: str = source[start..start + length].clone()
+        let lines_before = newlines(source, 0, start)
+        let facts = parse_grammar(.TypeScript, script)?
+        for d in facts.definitions {
+            let moved = d.clone()
+            moved.first_line += lines_before
+            moved.last_line += lines_before
+            out.definitions.push(moved)
+        }
+        for i in facts.imports {
+            let moved = i.clone()
+            moved.line += lines_before
+            out.imports.push(moved)
+        }
+        for m in facts.mentions { out.mentions.push(Mention { name: m.name.clone(), line: m.line + lines_before, kind: m.kind }) }
+        from = start + length
+    }
+    element_mentions(source, mut out.mentions)
+    markup_mentions(source, mut out.mentions)
+    out
+}
+
+fn newlines(source: str, from: u64, to: u64) -> u64 {
+    let n: u64 = 0
+    for i in from..to {
+        if source.byte(i) == '\n' { n += 1 }
+    }
+    n
+}
+
+/// `<UserCard` in the markup uses the component `UserCard`.
+fn element_mentions(source: str, mut out: Vec<Mention>) {
+    let line: u64 = 1
+    for i in 0..source.len() {
+        let b = source.byte(i)
+        if b == '\n' { line += 1 }
+        if b != '<' || i + 1 >= source.len() || source.byte(i + 1) < 'A' || source.byte(i + 1) > 'Z' { continue }
+        let end = loop (j: u64 = i + 1) {
+            if j >= source.len() || !is_word(source.byte(j)) { break j }
+            continue(j + 1)
+        }
+        out.push(Mention { name: source[i + 1..end].clone(), line, kind: .Call })
+    }
+}
+
+/// Every word of the markup, so that a handler used only there counts as used.
+fn markup_mentions(source: str, mut out: Vec<Mention>) {
+    let line: u64 = 1
+    let inside_script = false
+    let i: u64 = 0
+    while i < source.len() {
+        let b = source.byte(i)
+        if b == '\n' { line += 1 }
+        if b == '<' {
+            let rest = source[i..source.len()]
+            if rest.starts_with("<script") || rest.starts_with("<style") { inside_script = true }
+            if rest.starts_with("</script") || rest.starts_with("</style") { inside_script = false }
+        }
+        if !is_word(b) {
+            i += 1
+            continue
+        }
+        let end = loop (j: u64 = i) {
+            if j >= source.len() || !is_word(source.byte(j)) { break j }
+            continue(j + 1)
+        }
+        if !inside_script && !(b >= '0' && b <= '9') { out.push(Mention { name: source[i..end].clone(), line, kind: .Name }) }
+        i = end
+    }
+}

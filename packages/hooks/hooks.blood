@@ -1,0 +1,227 @@
+namespace vein.hooks
+
+/// Where trimmed results are saved, and the time, which names them.
+pub struct Store {
+    pub dir: str
+    pub now_ms: u64
+}
+
+/// A full result to write before the trimmed one is sent.
+@derive(Eq, Show)
+pub struct Save {
+    pub path: str
+    pub text: str
+}
+
+/// Context is measured in bytes, which is never less than characters.
+const MAP_MIN_SIZE: u64 = 300
+
+pub struct Outcome {
+    pub decision: vein.protocol.HookDecision
+    pub save: Option<Save>
+    /// Saved notes whose files were now opened.
+    pub notes_used: Vec<u64> = []
+}
+
+/// What to do about one event. The rules are the same for every agent, and none of them can
+/// approve a call: the reply has no way to say so.
+pub fn decide(event: vein.protocol.HookEvent, facts: Facts, switches: vein.protocol.Settings, store: Store, mut session: Session, mut follow: Follow) -> Outcome {
+    session.touched_ms = store.now_ms
+    let out = Outcome { decision: vein.protocol.HookDecision.none(), save: .None }
+    match event.kind {
+        .SessionStart => {
+            let source: vein.protocol.SessionSource = event.source ?? .Startup
+            if source == .Compact || source == .Clear { session.forget_reads() }
+            // A new conversation gets the map with its first message, which orders it.
+            if source == .Startup || source == .Clear { session.map_due = true }
+            let head = if source != .Resume && noted(event.agent, switches) { note(store.dir) } else { "" }
+            // The log is the only copy of what was compacted away, so the map gets what it leaves.
+            let used: u64 = if head.is_empty() { 0 } else { head.len() + 2 }
+            let first: Vec<str> = if head.is_empty() { [] } else { [head] }
+            if fit(facts.log, event.agent, mut used) is .Some(log) { first.push(log) }
+            let shown: Option<str> = if source == .Compact && switches.map { map(facts, "", left(event.agent, used)) } else { .None }
+            if shown.is_some() { session.map_due = false }
+            out.decision.add_context = joined(std.text.join(first, "\n\n"), shown, [])
+        }
+        .SubagentStart => {
+            let head = if noted(event.agent, switches) { note(store.dir) } else { "" }
+            let shown: Option<str> = if switches.map { map(facts, "", left(event.agent, head.len())) } else { .None }
+            out.decision.add_context = joined(head, shown, [])
+        }
+        .Prompt => {
+            let prompt = event.prompt ?? ""
+            // Claude Code also submits notices about background work as prompts.
+            if prompt.starts_with("<task-notification>") { return out }
+            out.decision.add_context = prompt_parts(event.agent, prompt, facts, switches, mut session)
+            for note in facts.shown_notes { note_shown(mut session, note) }
+            session.changed_from_ms = if facts.git_busy { session.news_from() } else { 0 }
+            session.prompt_ms = store.now_ms
+            session.edited = []
+        }
+        .Compact => session.forget_reads(),
+        .BeforeTool => {
+            if switches.search && switches.search_deny {
+                if event.tool is .Some(tool) {
+                    if fresh_answer(event.agent, event.cwd, tool, facts, mut session) is .Some(found) {
+                        if found.exact { out.decision.deny = .Some("${found.text}\nFor the text matches, run the same search again.") }
+                    }
+                }
+            }
+        }
+        .AfterTool => {
+            if event.tool is .Some(tool) { out = after_tool(event.agent, event.cwd, tool, facts, switches, store, mut session, mut follow) }
+        }
+        .Stop | .SubagentStop | .SessionEnd => {}
+    }
+    out
+}
+
+/// Codex runs most calls from scripts, where nothing can be cut, and does not say so at the
+/// start. So only Claude is told that results are cut.
+fn noted(agent: vein.protocol.Agent, switches: vein.protocol.Settings) -> bool {
+    agent == .Claude && switches.note && switches.trim
+}
+
+fn note(dir: str) -> str {
+    "[vein] Long tool results are cut to keep the conversation small. Where one is cut, the full text is saved under ${vein.output.outputs_dir(dir)} and linked."
+}
+
+/// The room left for more context once `used` is taken.
+fn left(agent: vein.protocol.Agent, used: u64) -> u64 {
+    let room = match agent { .Claude => vein.protocol.CLAUDE_CONTEXT_MAX_CHARS, .Codex => vein.protocol.CODEX_TEXT_MAX_BYTES }
+    let taken = used + 2
+    if room > taken { room - taken } else { 0 }
+}
+
+/// The lookup, notes and changed files are small and about this message, so they are placed
+/// first and the map gets the room that is left.
+fn prompt_parts(agent: vein.protocol.Agent, prompt: str, facts: Facts, switches: vein.protocol.Settings, mut session: Session) -> Option<str> {
+    let used: u64 = 0
+    let scout: Option<str> = fit(facts.scout, agent, mut used)
+    let lookup: Option<str> = if switches.lookup { fit(vein.context.prompt_lookup(facts.lookup_files, facts.lookup_names), agent, mut used) } else { .None }
+    let notes: Option<str> = if switches.recall { fit(vein.context.recalled(facts.notes), agent, mut used) } else { .None }
+    let changes: Option<str> = if switches.changed { fit(if facts.git_busy { .Some(vein.context.GIT_BUSY.clone()) } else { vein.context.changed_files(facts.changed) }, agent, mut used) } else { .None }
+    let shown: Option<str> = .None
+    if switches.map {
+        if session.map_due {
+            shown = map(facts, prompt, left(agent, used))
+            if shown.is_some() { session.map_due = false }
+        } else {
+            shown = vein.context.map_delta(facts.map_delta, left(agent, used))
+        }
+    }
+    let rest: Vec<str> = []
+    for part in [scout, lookup, changes, notes] {
+        if part is .Some(text) { rest.push(text.clone()) }
+    }
+    joined("", shown, rest)
+}
+
+const SHOWN_NOTES_MAX: u64 = 20
+
+fn note_shown(mut session: Session, note: ShownNote) {
+    for old in session.notes {
+        if old.id == note.id { return }
+    }
+    if session.notes.len() < SHOWN_NOTES_MAX { session.notes.push(note.clone()) }
+}
+
+/// Cuts a part at a line so it fits in what is left, and counts it.
+fn fit(part: Option<str>, agent: vein.protocol.Agent, mut used: u64) -> Option<str> {
+    let .Some(text) = part else { return .None }
+    let room = left(agent, used)
+    let out = ""
+    if text.len() <= room {
+        out = text.clone()
+    } else {
+        for line in text.lines() {
+            if out.len() + line.len() + 1 > room { break }
+            if !out.is_empty() { out.push("\n") }
+            out.push(line)
+        }
+    }
+    if out.is_empty() { return .None }
+    used += out.len() + 2
+    .Some(out)
+}
+
+fn map(facts: Facts, prompt: str, room: u64) -> Option<str> {
+    let size = std.num.min(vein.context.MAP_TOKENS * vein.context.CHARS_PER_TOKEN, room)
+    if size < MAP_MIN_SIZE { return .None }
+    vein.context.session_map(vein.context.reorder(facts.map, prompt), facts.folders, size)
+}
+
+fn joined(head: str, map: Option<str>, rest: Vec<str>) -> Option<str> {
+    let parts: Vec<str> = []
+    if !head.is_empty() { parts.push(head.clone()) }
+    if map is .Some(text) { parts.push(text.clone()) }
+    for text in rest { parts.push(text.clone()) }
+    if parts.is_empty() { return .None }
+    .Some(std.text.join(parts, "\n\n"))
+}
+
+/// The graph's answer for a search, unless this search was already answered and is being repeated.
+fn fresh_answer(agent: vein.protocol.Agent, folder: str, tool: vein.protocol.ToolCall, facts: Facts, mut session: Session) -> Option<Answer> {
+    let .Some(name) = search_name(tool) else { return .None }
+    let key = "search:$name"
+    if session.refused.contains(key) { return .None }
+    let .Some(found) = answer(agent, name, folder, facts) else { return .None }
+    if found.exact { remember(mut session.refused, key, REFUSED_MAX) }
+    .Some(found)
+}
+
+fn add_context(mut out: Outcome, more: Option<str>) {
+    let .Some(text) = more else { return }
+    let both = if out.decision.add_context is .Some(before) { "$before\n$text" } else { text.clone() }
+    out.decision.add_context = .Some(both)
+}
+
+fn after_tool(agent: vein.protocol.Agent, folder: str, tool: vein.protocol.ToolCall, facts: Facts, switches: vein.protocol.Settings, store: Store, mut session: Session, mut follow: Follow) -> Outcome {
+    let out = Outcome { decision: vein.protocol.HookDecision.none(), save: .None }
+    let edits = !tool.failed && (tool.kind == .Edit || tool.kind == .Write || tool.kind == .Patch)
+    let reads = read_paths(folder, tool)
+    let touched: Vec<str> = if edits { tool.files.clone() } else { reads.clone() }
+    for path in touched {
+        for id in session.take_notes(path) { out.notes_used.push(id) }
+        note_opened(path, mut session, mut follow)
+        if edits { remember(mut session.edited, path, OPENED_MAX) }
+    }
+    // The answer goes beside the search's own matches, so a wrong one hides nothing.
+    if switches.search {
+        if fresh_answer(agent, folder, tool, facts, mut session) is .Some(found) { out.decision.add_context = .Some(found.text.clone()) }
+    }
+    if tool.kind == .Read {
+        if !tool.failed && tool.replaceable {
+            let result = read_rules(tool, facts, switches, store, mut session)
+            out.decision.replace_output = result.text
+            out.decision.first_line = result.first_line
+            out.save = result.save
+        }
+    } else if switches.trim && tool.replaceable {
+        if tool.text is .Some(text) {
+            let command = tool.command ?? ""
+            if vein.output.class_of(tool.kind, tool.name, command) is .Some(class) {
+                let saved = vein.output.saved_path(store.dir, text, store.now_ms)
+                let codex = agent == .Codex
+                let options = vein.output.Options { noise: switches.noise, max_bytes: if codex { .Some(vein.output.CODEX_BODY_BYTES) } else { .None }, as_received: codex }
+                if tool.entries {
+                    if vein.output.trim_list(text, class, saved) is .Some(cut) {
+                        out.decision.replace_output = .Some(cut.entries.clone())
+                        add_context(mut out, .Some(cut.note.clone()))
+                        out.save = .Some(Save { path: saved, text: text.clone() })
+                    }
+                } else if vein.output.trim(text, class, command, options, saved) is .Some(cut) {
+                    out.decision.replace_output = .Some(cut)
+                    out.save = .Some(Save { path: saved, text: text.clone() })
+                }
+            }
+        }
+    }
+    if touched.get_view(0) is .Some(file) {
+        if switches.outline && tool.kind == .Shell {
+            add_context(mut out, outline_beside(file, facts, mut session))
+        }
+        if switches.hints { add_context(mut out, hints(file, edits, facts, mut session, mut follow)) }
+    }
+    out
+}

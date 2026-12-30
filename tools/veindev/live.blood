@@ -1,0 +1,337 @@
+namespace veindev
+
+/// The user allowed 48 real runs, and 6 short ones on a made-up task while building this.
+pub const REAL_RUNS_MAX: u64 = 48
+pub const TOY_RUNS_MAX: u64 = 6
+/// A run that crashed or was rate limited is tried again this often, and every try is listed.
+pub const RETRIES: u64 = 2
+
+/// One run of one agent on one task.
+@derive(std.Json, Eq, Show)
+pub struct RunRecord {
+    pub task: str
+    pub agent: str
+    /// "with" or "without" Vein.
+    pub side: str
+    pub attempt: u64
+    /// "ok", "crash", "rate-limited" or "timeout". Only "ok" runs are judged.
+    pub status: str
+    pub passed: bool
+    pub models: str
+    /// The reasoning effort the run used, empty when the home sets none.
+    pub effort: str
+    pub input: u64
+    pub cache_write: u64
+    pub cached: u64
+    pub output: u64
+    pub plan_units: f64
+    pub wall_ms: u64
+    pub turns: u64
+    pub tool_calls: u64
+    /// Calls to Vein's own tools.
+    pub vein_calls: u64
+    /// Results the agent saw that Vein had cut, and calls that went back for what was cut.
+    pub cut_results: u64
+    pub asked_again: u64
+    /// Time to build the code graph before the run, when it is measured.
+    pub graph_ms: Option<u64>
+    /// The agent named the repository the task was copied from.
+    pub looked_outside: bool
+}
+
+/// Which side of a pair goes first. It alternates from task to task and between agents.
+pub fn with_first(task_index: u64, agent_index: u64) -> bool { (task_index + agent_index) % 2 == 0 }
+
+pub struct Planned {
+    pub task: u64
+    pub agent: str
+    pub side: str
+}
+
+/// Every run in the order it happens: each pair back to back.
+pub fn run_order(tasks: u64, agents: Vec<str>) -> Vec<Planned> {
+    let out: Vec<Planned> = []
+    for t in 0..tasks {
+        for a in 0..agents.len() {
+            let first = if with_first(t, a) { "with" } else { "without" }
+            let second = if with_first(t, a) { "without" } else { "with" }
+            out.push(Planned { task: t, agent: agents[a].clone(), side: first })
+            out.push(Planned { task: t, agent: agents[a].clone(), side: second })
+        }
+    }
+    out
+}
+
+@derive(Eq, Show, Copy)
+pub struct Side {
+    pub solved: u64
+    pub judged: u64
+    pub units: f64
+    pub wall_ms: u64
+}
+
+/// Totals of the judged runs of one agent on one side. Failed attempts count in the cost.
+pub fn side_of(records: Vec<RunRecord>, agent: str, side: str) -> Side {
+    let out = Side { solved: 0, judged: 0, units: 0.0, wall_ms: 0 }
+    for r in records {
+        if r.agent != agent || r.side != side || r.status != "ok" { continue }
+        out.judged += 1
+        if r.passed { out.solved += 1 }
+        out.units = out.units + r.plan_units
+        out.wall_ms += r.wall_ms
+    }
+    out
+}
+
+pub fn units_per_solved(s: Side) -> Option<f64> {
+    if s.solved == 0 { return .None }
+    .Some(s.units / s.solved.to_f64())
+}
+
+/// The pass bar: at least as many tasks solved, and no more plan use per solved task.
+pub fn passes_bar(with_vein: Side, without: Side) -> bool {
+    if with_vein.judged == 0 || with_vein.judged != without.judged { return false }
+    if with_vein.solved < without.solved { return false }
+    let .Some(mine) = units_per_solved(with_vein) else { return without.solved == 0 }
+    let .Some(theirs) = units_per_solved(without) else { return true }
+    mine <= theirs
+}
+
+/// Codex credits for a short run are far below 1, so small numbers keep three places.
+fn whole(x: f64) -> str {
+    if x >= 100.0 { return "${(x + 0.5).to_u64()}" }
+    let n = (x * 1000.0 + 0.5).to_u64()
+    let part = "00${n % 1000}"
+    "${n / 1000}.${part[part.len() - 3..part.len()]}"
+}
+
+fn side_line(label: str, s: Side) -> str {
+    let per = if units_per_solved(s) is .Some(u) { whole(u) } else { "none solved" }
+    let time = if s.solved > 0 { "${s.wall_ms / s.solved / 1000} s" } else { "-" }
+    "  $label: solved ${s.solved} of ${s.judged}, plan units per solved task $per, time per solved task $time"
+}
+
+pub fn summary(records: Vec<RunRecord>) -> str {
+    let out = ""
+    for agent in ["claude", "codex"] {
+        let with_vein = side_of(records, agent, "with")
+        let without = side_of(records, agent, "without")
+        if with_vein.judged + without.judged == 0 { continue }
+        out.push("$agent\n${side_line("with Vein", with_vein)}\n${side_line("without", without)}\n")
+        out.push("  bar: ${if passes_bar(with_vein, without) { "passed" } else { "not passed" }}\n")
+    }
+    let again: Vec<str> = []
+    for r in records {
+        if r.status != "ok" { again.push("${r.task} ${r.agent} ${r.side} attempt ${r.attempt}: ${r.status}") }
+    }
+    if !again.is_empty() { out.push("rerun:\n  ${std.text.join(again, "\n  ")}\n") }
+    out
+}
+
+/// How many toy or real runs the results folder has already spent.
+pub fn read_records(file: str) -> Vec<RunRecord> needs { std.sys.Fs } {
+    let out: Vec<RunRecord> = []
+    let text = std.sys.Fs.read_text(file) ?? ""
+    for line in text.lines() {
+        let found: Option<RunRecord> = try std.json.decode(line)
+        if found is .Some(r) { out.push(r) }
+    }
+    out
+}
+
+fn save_records(file: str, records: Vec<RunRecord>) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let out = ""
+    for r in records {
+        out.push(std.json.encode(r))
+        out.push("\n")
+    }
+    try {
+        std.sys.Fs.write_atomic(file, std.bytes.of_str(out))?
+        true
+    } catch {
+        std.sys.IoError { path, .. } => {
+            say("could not write $path")
+            false
+        }
+    }
+}
+
+/// Whether this pair side already has a judged run, or has used all its tries.
+pub fn settled(records: Vec<RunRecord>, task: str, agent: str, side: str) -> bool {
+    let tries: u64 = 0
+    for r in records {
+        if r.task != task || r.agent != agent || r.side != side { continue }
+        if r.status == "ok" { return true }
+        tries += 1
+    }
+    tries > RETRIES
+}
+
+/// What a run is paid from. `Refused` is a real run nobody has allowed.
+@derive(Eq, Show, Copy)
+pub enum Spend { Toy, Real, Refused }
+
+/// Whether one more run is allowed. Every attempt is spent quota, judged or not.
+pub fn may_spend(records: Vec<RunRecord>, spend: Spend) -> Option<str> {
+    // A run that stopped before its first model request cost nothing. Every other one is spent,
+    // judged or not.
+    let spent: u64 = 0
+    for r in records {
+        if r.turns > 0 || r.input > 0 || r.status != "crash" { spent += 1 }
+    }
+    if spend == .Toy {
+        if spent >= TOY_RUNS_MAX { return .Some("all $TOY_RUNS_MAX toy runs are used") }
+        return .None
+    }
+    if spend != .Real { return .Some("real runs spend quota: pass --allow-real-runs to start them") }
+    if spent >= REAL_RUNS_MAX { return .Some("all $REAL_RUNS_MAX real runs are used") }
+    .None
+}
+
+pub struct LiveOptions {
+    pub tasks: str
+    pub out: str
+    pub agents: Vec<str>
+    pub only: str
+    pub claude_from: str
+    pub codex_from: str
+    pub claude_model: str
+    pub codex_model: str
+    pub vein: str
+    pub env_key: str
+    pub toy: bool
+    pub allow_real: bool
+    pub side: str
+}
+
+pub fn live_options(args: Vec<str>) -> Option<LiveOptions> {
+    let out = LiveOptions {
+        tasks: "", out: "", agents: ["claude", "codex"], only: "", claude_from: "", codex_from: "",
+        claude_model: "", codex_model: "", vein: "dist/vein.exe", env_key: "ANTHROPIC_AUTH_TOKEN",
+        toy: false, allow_real: false, side: "",
+    }
+    let i: u64 = 0
+    while i < args.len() {
+        let flag = args[i].clone()
+        if flag == "--toy" {
+            out.toy = true
+            i += 1
+            continue
+        }
+        if flag == "--allow-real-runs" {
+            out.allow_real = true
+            i += 1
+            continue
+        }
+        let .Some(value) = args.get_cloned(i + 1) else { return .None }
+        if flag == "--tasks" { out.tasks = value }
+        else if flag == "--out" { out.out = value }
+        else if flag == "--agent" { out.agents = [value] }
+        else if flag == "--task" { out.only = value }
+        else if flag == "--side" { out.side = value }
+        else if flag == "--claude-from" { out.claude_from = value }
+        else if flag == "--codex-from" { out.codex_from = value }
+        else if flag == "--claude-model" { out.claude_model = value }
+        else if flag == "--codex-model" { out.codex_model = value }
+        else if flag == "--vein" { out.vein = value }
+        else if flag == "--env-key" { out.env_key = value }
+        else { return .None }
+        i += 2
+    }
+    if out.out.is_empty() { return .None }
+    if !out.toy && out.tasks.is_empty() { return .None }
+    for agent in out.agents {
+        if agent != "claude" && agent != "codex" { return .None }
+        if agent == "claude" && out.claude_from.is_empty() { return .None }
+        if agent == "codex" && out.codex_from.is_empty() { return .None }
+    }
+    // A toy run is for building the harness, so it takes the cheapest models.
+    if out.toy {
+        if out.claude_model.is_empty() { out.claude_model = "claude-haiku-5-5" }
+        if out.codex_model.is_empty() { out.codex_model = "gpt-6-luna" }
+    }
+    .Some(out)
+}
+
+const LIVE_USAGE: str = "usage: veindev live run --tasks FILE --out DIR [--agent claude|codex] [--task ID] [--side with|without] --claude-from HOME --codex-from HOME [--claude-model M] [--codex-model M] [--vein PATH] [--env-key NAME] [--toy | --allow-real-runs]\n       veindev live verify --tasks FILE --out DIR [--task ID]\n       veindev live report --out DIR\n       veindev live home claude|codex FROM TO"
+
+pub fn live(args: Vec<str>) -> bool needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let action = args.get_cloned(1) ?? ""
+    let rest: Vec<str> = []
+    for i in 2..args.len() { rest.push(args[i].clone()) }
+    if action == "report" && rest.len() == 2 && rest[0] == "--out" {
+        say(summary(read_records(std.path.join(rest[1], "results.jsonl"))))
+        return true
+    }
+    // Makes the baseline home alone, to look at or to check for free before spending a run.
+    if action == "home" && rest.len() == 3 {
+        return make_home(Home { agent: rest[0].clone(), from: rest[1].clone(), to: rest[2].clone(), env_key: "ANTHROPIC_AUTH_TOKEN" })
+    }
+    if action == "verify" {
+        return verify_tasks(rest)
+    }
+    if action != "run" {
+        say(LIVE_USAGE)
+        return false
+    }
+    let .Some(options) = live_options(rest) else {
+        say(LIVE_USAGE)
+        return false
+    }
+    live_run(options)
+}
+
+fn live_run(options: LiveOptions) -> bool needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let tasks: Vec<Task> = if options.toy {
+        let .Some(toy) = toy_task(options.out) else {
+            say("could not make the toy task")
+            return false
+        }
+        [toy]
+    } else {
+        let .Some(found) = load_tasks(options.tasks) else {
+            say("could not read the task file")
+            return false
+        }
+        found
+    }
+    let ledger = std.path.join(options.out, if options.toy { "toy-ledger.jsonl" } else { "results.jsonl" })
+    // The order is the same whichever agent is asked for, so who goes first still alternates.
+    for planned in run_order(tasks.len(), ["claude", "codex"]) {
+        if !options.agents.contains(planned.agent) { continue }
+        let task = tasks[planned.task].clone()
+        if !options.only.is_empty() && task.id != options.only { continue }
+        if !options.side.is_empty() && planned.side != options.side { continue }
+        loop {
+            let records = read_records(ledger)
+            if !options.toy && settled(records, task.id, planned.agent, planned.side) { break }
+            let why: Option<str> = may_spend(records, if options.toy { .Toy } else if options.allow_real { .Real } else { .Refused })
+            if why is .Some(reason) {
+                say("stopped: $reason")
+                return false
+            }
+            let attempt = attempts(records, task.id, planned.agent, planned.side)
+            say("running ${task.id} ${planned.agent} ${planned.side} Vein, attempt $attempt")
+            let record = one_run(options, task, planned.agent, planned.side, attempt)
+            records.push(record.clone())
+            if !save_records(ledger, records) { return false }
+            say("  ${record.status}, passed ${record.passed}, ${whole(record.plan_units)} plan units, ${record.wall_ms / 1000} s, ${record.turns} turns, ${record.tool_calls} tool calls")
+            // A rate limit or a proxy fault would hit the next run too, so a person looks first.
+            if record.status != "ok" && !options.toy {
+                say("stopped after a run that did not finish; start again to retry it")
+                return false
+            }
+            break
+        }
+    }
+    say(summary(read_records(ledger)))
+    true
+}
+
+fn attempts(records: Vec<RunRecord>, task: str, agent: str, side: str) -> u64 {
+    let n: u64 = 0
+    for r in records {
+        if r.task == task && r.agent == agent && r.side == side { n += 1 }
+    }
+    n
+}

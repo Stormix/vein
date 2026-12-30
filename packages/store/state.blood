@@ -1,0 +1,24 @@
+namespace vein.store
+
+// Small JSON values, one for each owner and key.
+
+pub fn set_state(mut s: Store, session: str, key: str, value: str, now_ms: u64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    s.db.transaction { mut db =>
+        let which: Vec<bsqlite.OwnedVal> = [text(session), text(key)]
+        let _ = db.exec_params("delete from session_state where session = ? and key = ?", which.view_of())?
+        let row: Vec<bsqlite.OwnedVal> = [text(session), text(key), text(value), int(now_ms)]
+        let _ = db.exec_params("insert into session_state (session, key, value, at_ms) values (?, ?, ?, ?)", row.view_of())?
+    }?
+}
+
+pub fn state(mut s: Store, session: str, key: str) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let which: Vec<bsqlite.OwnedVal> = [text(session), text(key)]
+    let rows = s.db.query_params("select value from session_state where session = ? and key = ?", which.view_of())?
+    if rows.is_empty() { .None } else { .Some(cell_text(rows, 0, 0)) }
+}
+
+/// Drops values not written for 30 days.
+pub fn forget_state(mut s: Store, now_ms: u64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let limit: Vec<bsqlite.OwnedVal> = [int(now_ms.saturating_sub(LOG_KEEP_DAYS * DAY_MS))]
+    let _ = s.db.exec_params("delete from session_state where at_ms < ?", limit.view_of())?
+}

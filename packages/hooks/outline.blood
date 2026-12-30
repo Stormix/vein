@@ -1,0 +1,25 @@
+namespace vein.hooks
+
+/// The file a read touched, when a rule could use its outline: the file is long, or only a part of
+/// it was asked for.
+pub fn outline_wanted(event: vein.protocol.HookEvent) -> Option<str> {
+    if event.kind != .AfterTool { return .None }
+    let .Some(tool) = event.tool else { return .None }
+    let ranged = tool.offset.is_some() || tool.limit.is_some()
+    // A shell read does not say how long its file is; the rule checks that against the outline.
+    let wanted = tool.kind == .Shell || (tool.kind == .Read && (ranged || tool.total_lines > OUTLINE_MIN_LINES))
+    if !wanted || tool.total_lines > MAX_READ_LINE { return .None }
+    let .Some(path) = read_paths(event.cwd, tool).get_cloned(0) else { return .None }
+    let .Some(language) = vein.grammars.language_for(path) else { return .None }
+    if vein.grammars.supported(language) { .Some(path) } else { .None }
+}
+
+/// Whether the range a read asked for cuts a definition, so that the rest of the file is needed.
+pub fn cuts_definition(tool: vein.protocol.ToolCall, outline: Vec<Span>) -> bool {
+    if tool.kind != .Read || (tool.offset.is_none() && tool.limit.is_none()) { return false }
+    let .Some(text) = tool.text else { return false }
+    let from = std.num.max(tool.start_line, 1)
+    if from > MAX_READ_LINE { return false }
+    let range = Range { from, to: from + std.num.max(text.lines().len(), 1) - 1 }
+    grown(range, outline, std.num.max(tool.total_lines, range.to)) != range
+}

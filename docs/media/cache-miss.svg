@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 356" fill="#f4f0ee" font-family="'Special Gothic', 'Segoe UI', system-ui, sans-serif" font-size="16">
+  <rect width="760" height="356" fill="#131212"/>
+  <text x="28" y="42" font-size="17" font-weight="500">Next request, nothing changed</text>
+  <rect x="28" y="56" width="107" height="36" fill="#3a3736"/>
+  <text x="38" y="79" font-size="14">Tools</text>
+  <rect x="138" y="56" width="127" height="36" fill="#3a3736"/>
+  <text x="148" y="79" font-size="14">System</text>
+  <rect x="268" y="56" width="361" height="36" fill="#3a3736"/>
+  <text x="278" y="79" font-size="14">Messages</text>
+  <rect x="632" y="56" width="97" height="36" fill="#df1f3a"/>
+  <text x="642" y="79" fill="#fff" font-size="14">New</text>
+  <text x="28" y="136" font-size="17" font-weight="500">A message was edited</text>
+  <text x="732" y="136" fill="#969090" font-family="'Commit Mono', 'Cascadia Mono', Consolas, Menlo, monospace" font-size="13" text-anchor="end">message-edited</text>
+  <rect x="28" y="150" width="107" height="36" fill="#3a3736"/>
+  <text x="38" y="173" font-size="14">Tools</text>
+  <rect x="138" y="150" width="127" height="36" fill="#3a3736"/>
+  <text x="148" y="173" font-size="14">System</text>
+  <rect x="268" y="150" width="147" height="36" fill="#3a3736"/>
+  <text x="278" y="173" font-size="14">Messages</text>
+  <rect x="418" y="150" width="311" height="36" fill="#df1f3a"/>
+  <text x="428" y="173" fill="#fff" font-size="14">Edited message, and all after it</text>
+  <text x="28" y="230" font-size="17" font-weight="500">A tool was added</text>
+  <text x="732" y="230" fill="#969090" font-family="'Commit Mono', 'Cascadia Mono', Consolas, Menlo, monospace" font-size="13" text-anchor="end">tool-added</text>
+  <rect x="28" y="244" width="67" height="36" fill="#3a3736"/>
+  <text x="38" y="267" font-size="14">Tools</text>
+  <rect x="98" y="244" width="631" height="36" fill="#df1f3a"/>
+  <text x="108" y="267" fill="#fff" font-size="14">New tool, and all after it</text>
+  <rect x="28" y="312" width="14" height="14" fill="#3a3736"/>
+  <text x="50" y="324" fill="#969090" font-size="14">can come from the cache</text>
+  <rect x="236" y="312" width="14" height="14" fill="#df1f3a"/>
+  <text x="258" y="324" fill="#969090" font-size="14">not read from the cache</text>
+</svg>

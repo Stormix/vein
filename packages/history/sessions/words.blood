@@ -1,0 +1,24 @@
+namespace vein.history.sessions
+
+const STOPWORDS: str = " the and for with that this from have has are was were will can could should would not but you your our its into out use using used when then than what which who how why all any some one two new old get set let make add fix please also just like more most need want now here there them they been being does did done see look file files code "
+
+/// The distinct lowercase words of at least 3 characters, without very common ones.
+pub fn words(text: str) -> Vec<str> {
+    let clean = std.text.ascii_lower_str(strip_images(text))
+    let found: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let start: u64 = 0
+    for i in 0..=clean.len() {
+        if i < clean.len() && is_word_byte(clean.byte(i)) { continue }
+        if i - start >= 3 && i - start <= 40 {
+            let word = clean[start..i].clone()
+            if !STOPWORDS.contains(" $word ") && seen.insert(word.clone()) { found.push(word) }
+        }
+        start = i + 1
+    }
+    found
+}
+
+fn is_word_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c >= 128
+}

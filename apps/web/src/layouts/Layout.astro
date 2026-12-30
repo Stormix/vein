@@ -1,0 +1,45 @@
+---
+import mono from '../assets/fonts/commit-mono-latin-400-normal.woff2?url';
+import sans from '../assets/fonts/special-gothic-latin-wdth-normal.woff2?url';
+
+interface Props {
+  title: string;
+  description: string;
+  /** The same page as Markdown. */
+  markdown?: string;
+}
+const { title, description, markdown } = Astro.props;
+const search = new URL('/.well-known/search', Astro.site);
+const url = new URL(Astro.url.pathname, Astro.site);
+---
+
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>{title}</title>
+    <meta name="description" content={description} />
+    <meta name="theme-color" content="#090909" />
+    <link rel="canonical" href={url} />
+    {markdown && <link rel="alternate" type="text/markdown" href={markdown} />}
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <link rel="preload" href={sans} as="font" type="font/woff2" crossorigin />
+    <link rel="preload" href={mono} as="font" type="font/woff2" crossorigin />
+    <meta property="og:type" content="website" />
+    <meta property="og:title" content={title} />
+    <meta property="og:description" content={description} />
+    <meta property="og:url" content={url} />
+    <meta property="og:image" content={new URL('/share.png', Astro.site)} />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="agent:instructions" content="Search this site with keywords instead of crawling its pages. The results are Markdown." />
+    <meta name="agent:endpoint" content={`${search}?q={query}`} />
+    <meta name="agent:method" content="GET" />
+    <script>
+      import '../lib/webmcp';
+    </script>
+  </head>
+  <body>
+    <slot />
+  </body>
+</html>

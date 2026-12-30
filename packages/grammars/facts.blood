@@ -1,0 +1,885 @@
+namespace vein.grammars
+
+/// Larger files are not parsed. Generated declaration files of a few megabytes parse quickly.
+pub const MAX_SOURCE_BYTES: u64 = 8000000
+/// A file this long whose lines average more than `MINIFIED_LINE_BYTES` is a bundle, not source.
+pub const MINIFIED_MIN_BYTES: u64 = 20000
+pub const MINIFIED_LINE_BYTES: u64 = 300
+/// Rust `use` trees nested deeper than this are cut off.
+const MAX_NESTING: u64 = 64
+/// How far back a definition's first line is looked for.
+const MAX_LOOKBACK_BYTES: u64 = 500
+const MAX_SIGNATURE_BYTES: u64 = 200
+
+/// Something a file defines. `kind` is function, method, class, struct, enum, trait, interface, type,
+/// constant, variable, module, macro or impl. Lines count from 1.
+@derive(std.Json, Eq, Show)
+pub struct Definition {
+    pub name: str
+    pub kind: str
+    pub first_line: u64
+    pub last_line: u64
+    pub exported: bool
+    pub signature: str
+    /// Something outside the code calls it: a test, Go's `init` or `main`.
+    pub entry: bool = false
+    /// A hash of the body without comments and indentation, and how many lines it has. 0 for
+    /// definitions that are not functions.
+    pub fingerprint: u64 = 0
+    pub body_lines: u64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ImportedName {
+    /// The name as the other file exports it.
+    pub name: str
+    /// The name this file uses for it.
+    pub local: str
+    pub type_only: bool
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Import {
+    /// What was written: `./widget`, `react`, `crate::store` or, for a Rust `mod` line, the module name.
+    pub source: str
+    pub names: Vec<ImportedName>
+    pub line: u64
+    /// The names are passed on to whoever imports this file.
+    pub reexport: bool
+    /// Everything (`*`) is taken.
+    pub star: bool
+    /// A Rust `mod name;` line.
+    pub child_module: bool
+    /// How many inline `mod name { }` blocks surround a Rust `use`.
+    pub inline_depth: u64 = 0
+}
+
+@derive(std.Json, Eq, Show, Copy)
+pub enum MentionKind { Call, Type, Name }
+
+@derive(std.Json, Eq, Show)
+pub struct Mention {
+    pub name: str
+    pub line: u64
+    pub kind: MentionKind
+}
+
+/// What one file says about itself.
+@derive(std.Json, Eq, Show)
+pub struct Facts {
+    pub definitions: Vec<Definition>
+    pub imports: Vec<Import>
+    pub mentions: Vec<Mention>
+    /// Names listed in `export { .. }` or `export default name`.
+    pub exported_names: Vec<str>
+    /// The name of the default export, when it has one.
+    pub default_name: str = ""
+    /// Why the file was not read, or empty.
+    pub skipped: str = ""
+}
+
+/// The language of a file, using its text where the name is not enough: a `.h` with C++ in it.
+pub fn language_of(path: str, source: str) -> Option<Language> {
+    let .Some(language) = language_for(path) else { return .None }
+    if language == .C && path.ends_with(".h") && looks_like_cpp(source) { return .Some(.Cpp) }
+    .Some(language)
+}
+
+fn looks_like_cpp(source: str) -> bool {
+    for line in source.lines() {
+        let line = line.trim()
+        if line.starts_with("class ") || line.starts_with("namespace ") || line.starts_with("template<")
+            || line.starts_with("template <") || line == "public:" || line == "private:" || line.contains("std::") {
+            return true
+        }
+    }
+    false
+}
+
+fn newline_count(source: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..source.len() {
+        if source.byte(i) == '\n' { n += 1 }
+    }
+    n
+}
+
+fn skipped_for(reason: str) -> Facts {
+    let out = no_facts()
+    out.skipped = reason.clone()
+    out
+}
+
+fn grammar_for(language: Language) -> Option<u32> {
+    match language {
+        .TypeScript => .Some(0), .Tsx => .Some(1), .Rust => .Some(2), .JavaScript => .Some(3), .Python => .Some(4),
+        .Go => .Some(5), .C => .Some(6), .Cpp => .Some(7), .CSharp => .Some(8), .Java => .Some(9), .Kotlin => .Some(10),
+        .Swift => .Some(11), .Php => .Some(12), .Ruby => .Some(13), .Lua => .Some(14), .Bash => .Some(15),
+        .Sql => .Some(16), .Html => .Some(17), .Css => .Some(18), .Json => .Some(19), .Yaml => .Some(20),
+        .Toml => .Some(21),
+        .Vue | .Svelte | .Markdown | .Blood => .None,
+    }
+}
+
+/// Whether `parse` and `outline` work for this language. Vue and Svelte are read through their script
+/// blocks and Blood by its own reader, so they need no grammar.
+pub fn supported(language: Language) -> bool {
+    grammar_for(language).is_some() || language == .Vue || language == .Svelte || language == .Blood
+}
+
+fn query_text(language: Language) -> str {
+    let query: str = match language {
+        .TypeScript => TYPESCRIPT_QUERY.clone(), .Tsx => TYPESCRIPT_QUERY.clone(), .Rust => RUST_QUERY.clone(),
+        .JavaScript => JAVASCRIPT_QUERY.clone(), .Python => PYTHON_QUERY.clone(), .Go => GO_QUERY.clone(),
+        .C => C_QUERY.clone(), .Cpp => C_QUERY.clone(), .CSharp => CSHARP_QUERY.clone(), .Java => JAVA_QUERY.clone(),
+        .Kotlin => KOTLIN_QUERY.clone(), .Swift => SWIFT_QUERY.clone(), .Php => PHP_QUERY.clone(),
+        .Ruby => RUBY_QUERY.clone(), .Lua => LUA_QUERY.clone(), .Bash => BASH_QUERY.clone(), .Sql => SQL_QUERY.clone(),
+        .Html => HTML_QUERY.clone(), .Css => CSS_QUERY.clone(), .Json => JSON_QUERY.clone(), .Yaml => YAML_QUERY.clone(),
+        .Toml => TOML_QUERY.clone(),
+        .Vue | .Svelte | .Markdown | .Blood => "",
+    }
+    if language == .Tsx { query.push(TSX_QUERY_EXTRA) }
+    if language == .Cpp { query.push(CPP_QUERY_EXTRA) }
+    query.push(comment_query(language))
+    // Queries name literal tokens in double quotes, which a raw string cannot hold.
+    query.replace("'", "\"")
+}
+
+fn comment_query(language: Language) -> str {
+    let query: str = match language {
+        .Rust | .Java => "(line_comment) @comment (block_comment) @comment",
+        .Kotlin => "(line_comment) @comment (multiline_comment) @comment",
+        .Swift => "(comment) @comment (multiline_comment) @comment",
+        .TypeScript | .Tsx | .JavaScript | .Python | .Go | .C | .Cpp | .CSharp | .Php | .Ruby | .Lua | .Bash => "(comment) @comment",
+        .Sql | .Html | .Css | .Json | .Toml | .Yaml | .Vue | .Svelte | .Markdown | .Blood => "",
+    }
+    query
+}
+
+/// Definitions, imports and mentions of one file. A file that is too large, minified or too slow to
+/// parse gives nothing and says why in `skipped`.
+/// Syntax errors do not fail: whatever parsed is returned.
+pub fn parse(language: Language, source: str) -> Facts needs { TreeSitter } fails { vein.protocol.NotReady } {
+    if !supported(language) { fail vein.protocol.NotReady { what: "grammar for this language" } }
+    if source.len() > MAX_SOURCE_BYTES { return skipped_for("too large") }
+    if source.len() > MINIFIED_MIN_BYTES && source.len() / (newline_count(source) + 1) > MINIFIED_LINE_BYTES {
+        return skipped_for("minified")
+    }
+    if language == .Blood { return blood_facts(source) }
+    if language == .Vue || language == .Svelte { return component_facts(source)? }
+    parse_grammar(language, source)?
+}
+
+fn no_facts() -> Facts { Facts { definitions: [], imports: [], mentions: [], exported_names: [] } }
+
+fn parse_grammar(language: Language, source: str) -> Facts needs { TreeSitter } fails { vein.protocol.NotReady } {
+    let .Some(grammar) = grammar_for(language) else { fail vein.protocol.NotReady { what: "grammar for this language" } }
+    match run_query(grammar, source, query_text(language)) {
+        .Ok(found) => collect(language, source, found),
+        .Err(reason) => skipped_for(reason),
+    }
+}
+
+/// The named pieces of a file with the lines they cover, in file order.
+pub fn outline(language: Language, source: str) -> Vec<Outline> needs { TreeSitter } fails { vein.protocol.NotReady } {
+    let facts = parse(language, source)?
+    let out: Vec<Outline> = []
+    for d in facts.definitions {
+        out.push(Outline { name: d.name.clone(), kind: d.kind.clone(), first_line: d.first_line, last_line: d.last_line })
+    }
+    out
+}
+
+struct Parts {
+    /// Definitions keyed by start and end byte, so two patterns on one node give one definition.
+    defs: Map<str, RawDef>
+    export_ranges: Set<str>
+    export_marks: Set<u64>
+    import_ranges: Vec<Span>
+    type_only: Vec<u64>
+    names: Vec<RawName>
+    aliases: Vec<Span>
+    stars: Vec<u64>
+    required: Vec<Span>
+    uses: Vec<Span>
+    mods: Vec<Span>
+    refs: Map<u64, RawRef>
+    skipped: Set<u64>
+    exported_names: Vec<str>
+    /// `import.path` matches: the module, the names taken from it and the line.
+    paths: Vec<PathImport>
+    /// Where each import statement's source string is.
+    sources: Vec<Span>
+    comments: Vec<Span>
+    /// Bodies of inline Rust modules.
+    modules: Vec<Span>
+    default_name: str
+}
+
+struct PathImport {
+    source: str
+    name: str
+    local: str
+    line: u64
+}
+
+@derive(Copy)
+struct Span {
+    start: u64
+    end: u64
+    row: u64
+}
+
+struct RawDef {
+    name: str
+    kind: str
+    start: u64
+    end: u64
+    first_row: u64
+    last_row: u64
+    name_row: u64
+}
+
+@derive(Copy)
+struct RawName {
+    at: Span
+    type_only: bool
+    whole_module: bool
+    default_import: bool
+}
+
+@derive(Copy)
+struct RawRef {
+    at: Span
+    kind: MentionKind
+}
+
+fn collect(language: Language, source: str, found: Captured) -> Facts {
+    let parts = Parts {
+        defs: Map.new(), export_ranges: Set.new(), export_marks: Set.new(), import_ranges: [], type_only: [],
+        names: [], aliases: [], stars: [], required: [], uses: [], mods: [], refs: Map.new(), skipped: Set.new(),
+        exported_names: [], paths: [],
+        sources: [], comments: [], modules: [], default_name: "",
+    }
+    loop (i: u64 = 0) {
+        if i >= found.captures.len() { break }
+        let number = found.captures[i].match_number
+        let end = loop (j: u64 = i + 1) {
+            if j >= found.captures.len() || found.captures[j].match_number != number { break j }
+            continue(j + 1)
+        }
+        one_match(mut parts, source, found, i, end)
+        continue(end)
+    }
+    Facts {
+        definitions: definitions(language, source, parts),
+        imports: imports(source, parts),
+        mentions: mentions(source, parts),
+        exported_names: parts.exported_names.clone(),
+        default_name: parts.default_name.clone(),
+    }
+}
+
+fn one_match(mut parts: Parts, source: str, found: Captured, from: u64, to: u64) {
+    let def_kind: Option<str> = .None
+    let def_at = Span { start: 0, end: 0, row: 0 }
+    let def_last_row: u64 = 0
+    let def_name: Option<Span> = .None
+    let require_fn: Option<Span> = .None
+    let id_attribute = true
+    let path: str = ""
+    let taken: str = ""
+    let path_line: u64 = 0
+    let alias: str = ""
+    let cjs_left: str = ""
+    let export_as: str = ""
+    for i in from..to {
+        let c = found.captures[i]
+        let at = Span { start: c.start, end: c.end, row: c.first_row }
+        let capture = found.names[c.name].clone()
+        if capture.starts_with("def.") {
+            def_kind = .Some(capture[4..capture.len()].clone())
+            def_at = at
+            def_last_row = c.last_row
+        } else if capture == "name" {
+            def_name = .Some(at)
+        } else if capture == "export" {
+            let _ = parts.export_ranges.insert("${c.start}:${c.end}")
+        } else if capture == "export.mark" {
+            let _ = parts.export_marks.insert(c.start)
+        } else if capture == "export.name" {
+            parts.exported_names.push(source[c.start..c.end].clone())
+        } else if capture == "import" {
+            parts.import_ranges.push(at)
+        } else if capture == "import.typeonly" {
+            parts.type_only.push(c.start)
+        } else if capture == "import.typename" {
+            parts.names.push(RawName { at, type_only: true, whole_module: false, default_import: false })
+        } else if capture == "import.name" || capture == "import.reexport" {
+            parts.names.push(RawName { at, type_only: false, whole_module: false, default_import: false })
+        } else if capture == "import.default" {
+            parts.names.push(RawName { at, type_only: false, whole_module: false, default_import: true })
+        } else if capture == "import.namespace" {
+            parts.names.push(RawName { at, type_only: false, whole_module: true, default_import: false })
+        } else if capture == "import.star" {
+            parts.stars.push(c.start)
+        } else if capture == "require.fn" {
+            require_fn = .Some(at)
+        } else if capture == "require.source" {
+            if require_fn is .Some(f) {
+                let called = source[f.start..f.end]
+                if called == "require" { parts.required.push(at) }
+                if called == "require_relative" {
+                    let written: str = source[at.start..at.end].clone()
+                    let relative = unquoted(written)
+                    parts.paths.push(PathImport { source: "./$relative", name: "", local: "", line: at.row + 1 })
+                }
+                if called == "source" || called == "." {
+                    let written: str = source[at.start..at.end].clone()
+                    let file: str = if written.starts_with("\"") || written.starts_with("'") { unquoted(written) } else { written }
+                    parts.paths.push(PathImport { source: file, name: "", local: "", line: at.row + 1 })
+                }
+            }
+        } else if capture == "id.attribute" {
+            id_attribute = source[c.start..c.end] == "id"
+        } else if capture == "import.path" {
+            let written: str = source[c.start..c.end].clone()
+            // `<..>` stays marked: it names a system header, not a file of the project.
+            path = if written.starts_with("\"") || written.starts_with("'") { unquoted(written) } else { written }
+            path_line = c.first_row + 1
+        } else if capture == "import.source" {
+            parts.sources.push(at)
+        } else if capture == "import.alias" {
+            alias = source[c.start..c.end].clone()
+        } else if capture == "comment" {
+            parts.comments.push(at)
+        } else if capture == "mod.body" {
+            parts.modules.push(at)
+        } else if capture == "export.self" {
+            let _ = parts.export_marks.insert(c.start)
+        } else if capture == "export.default" {
+            parts.default_name = source[c.start..c.end].clone()
+        } else if capture == "export.as" {
+            export_as = source[c.start..c.end].clone()
+        } else if capture == "cjs.left" {
+            cjs_left = source[c.start..c.end].clone()
+        } else if capture == "cjs.value" || capture == "cjs.whole" {
+            if exports_of_commonjs(cjs_left) {
+                let value: str = source[c.start..c.end].clone()
+                if capture == "cjs.whole" && cjs_left == "module.exports" { parts.default_name = value.clone() }
+                parts.exported_names.push(value)
+            }
+        } else if capture == "use" {
+            parts.uses.push(at)
+        } else if capture == "mod" {
+            parts.mods.push(at)
+        } else if capture.starts_with("ref.") {
+            let kind: MentionKind = if capture == "ref.type" { .Type } else if capture == "ref.name" { .Name } else { .Call }
+            // A lowercase element name is an HTML tag, not a component.
+            if capture == "ref.element" && source.byte(c.start) >= 'a' && source.byte(c.start) <= 'z' { continue }
+            let better = match parts.refs.lookup(c.start) {
+                .Some(old) => old.kind == .Name,
+                .None => true,
+            }
+            if better { parts.refs.insert(c.start, RawRef { at, kind }) }
+        }
+    }
+    // `export { Thing as default }`.
+    if export_as == "default" {
+        for i in from..to {
+            let c = found.captures[i]
+            if found.names[c.name] == "export.listed" { parts.default_name = source[c.start..c.end].clone() }
+        }
+    }
+    if !path.is_empty() {
+        for i in from..to {
+            let c = found.captures[i]
+            if found.names[c.name] == "import.name" { taken = source[c.start..c.end].clone() }
+        }
+        let local: str = if alias.is_empty() { taken.clone() } else { alias.clone() }
+        parts.paths.push(PathImport { source: path, name: taken, local, line: path_line })
+    }
+    let .Some(kind) = def_kind else { return }
+    let .Some(name) = def_name else { return }
+    if !id_attribute { return }
+    if !cjs_left.is_empty() {
+        if !exports_of_commonjs(cjs_left) { return }
+        parts.exported_names.push(source[name.start..name.end].clone())
+    }
+    // `const x = require(..)` is an import, not something this file defines.
+    if kind == "variable" && binds_require(source, name.start) { return }
+    // Only custom properties are things a style sheet defines.
+    if kind == "property" && !source[name.start..name.end].starts_with("--") { return }
+    let _ = parts.skipped.insert(name.start)
+    let key = "${def_at.start}:${def_at.end}"
+    let keep = match parts.defs.lookup(key) {
+        .Some(old) => old.kind == "variable" || old.kind == "field" || (old.kind == "type" && kind != "type"),
+        .None => true,
+    }
+    if keep {
+        parts.defs.insert(key, RawDef {
+            name: source[name.start..name.end].clone(),
+            kind,
+            start: def_at.start,
+            end: def_at.end,
+            first_row: def_at.row,
+            last_row: def_last_row,
+            name_row: name.row,
+        })
+    }
+}
+
+fn binds_require(source: str, at: u64) -> bool {
+    let end = loop (i: u64 = at) {
+        if i >= source.len() || i - at > MAX_LOOKBACK_BYTES || source.byte(i) == '\n' || source.byte(i) == ';' { break i }
+        continue(i + 1)
+    }
+    let from = line_start(source, at)
+    let line: str = source[from..std.num.max(from, source.floor_char_boundary(end))].clone()
+    line.contains("= require(")
+}
+
+fn exports_of_commonjs(left: str) -> bool {
+    left == "module.exports" || left.starts_with("module.exports.") || left.starts_with("exports.")
+}
+
+/// Where the bracket opened at `at` closes, strings passed over.
+fn past_brackets(source: str, at: u64) -> u64 {
+    let depth: u64 = 0
+    let quote: u8 = 0
+    let i = at
+    while i < source.len() {
+        let b = source.byte(i)
+        if quote != 0 {
+            if b == '\\' { i += 1 } else if b == quote { quote = 0 }
+        } else if b == '"' || b == '\'' {
+            quote = b
+        } else if b == '(' || b == '[' {
+            depth += 1
+        } else if b == ')' || b == ']' {
+            if depth <= 1 { return i + 1 }
+            depth -= 1
+        }
+        i += 1
+    }
+    source.len()
+}
+
+/// The first byte after the annotations and comments that open a definition.
+fn after_annotations(language: Language, source: str, start: u64) -> u64 {
+    if language != .Java && language != .Kotlin && language != .CSharp && language != .Swift && language != .Php { return start }
+    let i = start
+    while i < source.len() {
+        let b = source.byte(i)
+        let next: u8 = if i + 1 < source.len() { source.byte(i + 1) } else { 0 }
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            i += 1
+        } else if b == '/' && next == '/' {
+            while i < source.len() && source.byte(i) != '\n' { i += 1 }
+        } else if b == '/' && next == '*' {
+            i += 2
+            while i + 1 < source.len() && !(source.byte(i) == '*' && source.byte(i + 1) == '/') { i += 1 }
+            i += 2
+        } else if b == '@' && language != .CSharp && language != .Php {
+            i += 1
+            while i < source.len() && (is_word(source.byte(i)) || source.byte(i) == '.' || source.byte(i) == ':') { i += 1 }
+            if i < source.len() && source.byte(i) == '(' { i = past_brackets(source, i) }
+        } else if b == '[' && language == .CSharp {
+            i = past_brackets(source, i)
+        } else if b == '#' && next == '[' && language == .Php {
+            i = past_brackets(source, i + 1)
+        } else {
+            return i
+        }
+    }
+    start
+}
+
+fn line_start(source: str, at: u64) -> u64 {
+    let lowest = if at > MAX_LOOKBACK_BYTES { at - MAX_LOOKBACK_BYTES } else { 0 }
+    let i = at
+    while i > lowest && source.byte(i - 1) != '\n' { i -= 1 }
+    while i < source.len() && source.byte(i) >= 128 && source.byte(i) < 192 { i += 1 }
+    i
+}
+
+/// From the start of the definition's first line to its body, on one line.
+fn signature(source: str, start: u64) -> str {
+    let from = line_start(source, start)
+    let out = std.bytes.Bytes.new()
+    let depth: u64 = 0
+    for i in from..source.len() {
+        let b = source.byte(i)
+        if b == '(' || b == '[' { depth += 1 }
+        if (b == ')' || b == ']') && depth > 0 { depth -= 1 }
+        if depth == 0 && (b == '{' || b == ';') { break }
+        if depth == 0 && b == '\n' && out.len() > 0 { break }
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            if out.len() > 0 && out.view_of()[out.len() - 1] != ' ' { out.push_byte(' ') }
+        } else {
+            out.push_byte(b)
+        }
+        if out.len() >= MAX_SIGNATURE_BYTES { break }
+    }
+    // A cut inside a multi-byte character drops that character.
+    let length = out.len()
+    let text = loop (n: u64 = length) {
+        if std.bytes.is_valid_utf8_range(out.view_of(), 0, n) { break std.text.from_utf8_slice(out.view_range(0, n)) ?? "" }
+        continue(n - 1)
+    }
+    text.trim().clone()
+}
+
+/// Bodies larger than this are not compared.
+const MAX_BODY_BYTES: u64 = 100000
+
+/// Hashes the lines after the one that names a function, without comments, indentation and blank
+/// lines. Returns the hash and the number of lines hashed.
+fn fingerprint(source: str, lines: Vec<u64>, comments: Vec<Span>, first_row: u64, last_row: u64) -> (u64, u64) {
+    let hash: u64 = 14695981039346656037
+    let count: u64 = 0
+    if first_row + 1 > last_row || last_row >= lines.len() { return (0, 0) }
+    let from = lines[first_row + 1]
+    let to = if last_row + 1 < lines.len() { lines[last_row + 1] } else { source.len() }
+    if to - from > MAX_BODY_BYTES { return (0, 0) }
+    // The first comment that ends after the body starts.
+    let low: u64 = 0
+    let high = comments.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if comments[middle].end <= from { low = middle + 1 } else { high = middle }
+    }
+    let next = low
+    let in_line: u64 = 0
+    let held_space = false
+    for i in from..to {
+        let b = source.byte(i)
+        while next < comments.len() && comments[next].end <= i { next += 1 }
+        if b == '\n' {
+            if in_line > 0 {
+                count += 1
+                hash = (hash ^ 10).wrapping_mul(1099511628211)
+            }
+            in_line = 0
+            held_space = false
+        } else if next < comments.len() && i >= comments[next].start {
+            continue
+        } else if b == ' ' || b == '\t' || b == '\r' {
+            held_space = in_line > 0
+        } else {
+            if held_space { hash = (hash ^ 32).wrapping_mul(1099511628211) }
+            held_space = false
+            in_line += 1
+            hash = (hash ^ b.to_u64()).wrapping_mul(1099511628211)
+        }
+    }
+    if in_line > 0 { count += 1 }
+    (hash, count)
+}
+
+fn is_entry(language: Language, source: str, name: str, start: u64) -> bool {
+    if language == .Go { return name == "init" || name == "main" }
+    if language != .Rust { return false }
+    // Attributes are the lines above; `#[test]`, `#[tokio::test]` and `#[bench]` run by themselves.
+    let at = line_start(source, start)
+    for _ in 0..6 {
+        if at == 0 { break }
+        let above = line_start(source, at - 1)
+        let line = source[above..at - 1].trim()
+        if line.starts_with("#[") && (line.contains("test") || line.starts_with("#[bench")) && !line.starts_with("#[cfg") {
+            return true
+        }
+        if !line.starts_with("#[") && !line.starts_with("//") { break }
+        at = above
+    }
+    false
+}
+
+fn span_of(parts: Parts, key: str) -> Span {
+    match parts.defs.get_view(key) {
+        .Some(d) => Span { start: d.start, end: d.end, row: d.first_row },
+        .None => Span { start: 0, end: 0, row: 0 },
+    }
+}
+
+fn definitions(language: Language, source: str, parts: Parts) -> Vec<Definition> {
+    let containers: Vec<Span> = []
+    let enums: Vec<Span> = []
+    let lines: Vec<u64> = [0]
+    for i in 0..source.len() {
+        if source.byte(i) == '\n' { lines.push(i + 1) }
+    }
+    let comments: Vec<Span> = []
+    for c in parts.comments { comments.push(c) }
+    comments.sort_by { a, b => a.start.cmp(b.start) }
+    let raw: Vec<str> = []
+    for key in parts.defs.keys_view() {
+        raw.push(key.clone())
+        if parts.defs.get_view(key) is .Some(d) {
+            if d.kind == "impl" || d.kind == "trait" || d.kind == "class" || d.kind == "interface" { containers.push(Span { start: d.start, end: d.end, row: 0 }) }
+            if d.kind == "enum" { enums.push(Span { start: d.start, end: d.end, row: 0 }) }
+        }
+    }
+    raw.sort_by { a, b =>
+        let x = span_of(parts, a)
+        let y = span_of(parts, b)
+        if x.start != y.start { x.start.cmp(y.start) } else { y.end.cmp(x.end) }
+    }
+    let out: Vec<Definition> = []
+    for key in raw {
+        let .Some(d) = parts.defs.get_view(key) else { continue }
+        let kind = d.kind.clone()
+        if kind == "function" {
+            for c in containers {
+                if c.start < d.start && d.end <= c.end { kind = "method" }
+            }
+        }
+        let start = after_annotations(language, source, d.start)
+        let first_row = loop (row: u64 = d.first_row) {
+            if row + 1 >= lines.len() || lines[row + 1] > start { break row }
+            continue(row + 1)
+        }
+        let text = signature(source, start)
+        let marked = parts.export_ranges.contains("${d.start}:${d.end}")
+            || parts.export_marks.contains(d.start)
+            || parts.exported_names.contains(d.name)
+        let exported: bool = visible(language, d.name, text, marked) || (language == .Rust && kind == "macro")
+        // An enum's members are as visible as the enum.
+        if kind == "constant" && !exported {
+            for e in enums {
+                if e.start < d.start && d.end <= e.end && parts.export_ranges.contains("${e.start}:${e.end}") { exported = true }
+            }
+        }
+        let print: (u64, u64) = if kind == "function" || kind == "method" {
+            fingerprint(source, lines, comments, d.name_row, d.last_row)
+        } else {
+            (0, 0)
+        }
+        let entry = is_entry(language, source, d.name, d.start)
+        out.push(Definition {
+            name: d.name.clone(), kind, first_line: first_row + 1, last_line: d.last_row + 1, exported, signature: text,
+            entry, fingerprint: print.0, body_lines: print.1,
+        })
+    }
+    out
+}
+
+/// Whether other files can see a definition. TypeScript, JavaScript and Rust say so in the syntax
+/// the query marked; the rest go by their own rules.
+fn visible(language: Language, name: str, signature: str, marked: bool) -> bool {
+    match language {
+        .TypeScript | .Tsx | .JavaScript | .Rust | .Vue | .Svelte => marked,
+        .Python => !name.starts_with("_"),
+        .Go => !name.is_empty() && name.byte(0) >= 'A' && name.byte(0) <= 'Z',
+        .C | .Cpp => !signature.starts_with("static "),
+        .CSharp | .Java => signature.contains("public "),
+        .Kotlin | .Php => !signature.contains("private "),
+        .Swift => !signature.contains("private ") && !signature.contains("fileprivate "),
+        .Lua => !signature.starts_with("local "),
+        .Ruby | .Bash | .Sql | .Html | .Css | .Json | .Toml | .Yaml | .Markdown | .Blood => true,
+    }
+}
+
+fn unquoted(text: str) -> str {
+    if text.len() < 2 { return text.clone() }
+    text[1..text.len() - 1].clone()
+}
+
+fn within(range: Span, at: u64) -> bool { at >= range.start && at < range.end }
+
+fn imports(source: str, parts: Parts) -> Vec<Import> {
+    let out: Vec<Import> = []
+    let seen: Set<u64> = Set.new()
+    for range in parts.import_ranges {
+        if !seen.insert(range.start) { continue }
+        let statement = source[range.start..range.end]
+        let written = loop (i: u64 = 0) {
+            if i >= parts.sources.len() { break "" }
+            if within(range, parts.sources[i].start) { break source[parts.sources[i].start..parts.sources[i].end].clone() }
+            continue(i + 1)
+        }
+        if written.is_empty() { continue }
+        let from = unquoted(written)
+        let all_types = parts.type_only.filter { at => within(range, at) }.len() > 0
+        let names: Vec<ImportedName> = []
+        let taken: Set<u64> = Set.new()
+        // A type-only specifier is also captured as a plain name; the type-only one wins.
+        let type_names: Set<u64> = Set.new()
+        for n in parts.names {
+            if n.type_only && within(range, n.at.start) { let _ = type_names.insert(n.at.start) }
+        }
+        let star = parts.stars.filter { at => within(range, at) }.len() > 0
+        for n in parts.names {
+            if !within(range, n.at.start) || !taken.insert(n.at.start) { continue }
+            let text = source[n.at.start..n.at.end].clone()
+            let name: str = if n.default_import { "default" } else if n.whole_module { "*" } else { text.clone() }
+            names.push(ImportedName {
+                name,
+                local: alias_after(source, n.at.end, range.end) ?? text,
+                type_only: all_types || type_names.contains(n.at.start),
+            })
+        }
+        out.push(Import {
+            source: from,
+            names,
+            line: range.row + 1,
+            reexport: statement.starts_with("export"),
+            star,
+            child_module: false,
+        })
+    }
+    for at in parts.required {
+        let written: str = source[at.start..at.end].clone()
+        let literal = unquoted(written)
+        out.push(Import { source: literal, names: [], line: at.row + 1, reexport: false, star: false, child_module: false })
+    }
+    for at in parts.mods {
+        out.push(Import { source: source[at.start..at.end].clone(), names: [], line: at.row + 1, reexport: false, star: false, child_module: true })
+    }
+    for p in parts.paths {
+        let names: Option<ImportedName> = if p.name.is_empty() { .None }
+            else { .Some(ImportedName { name: p.name.clone(), local: p.local.clone(), type_only: false }) }
+        add_use(mut out, p.source.clone(), move names, p.line, false, p.name == "*")
+    }
+    for at in parts.uses {
+        let depth = (parts.modules.filter { m => within(m, at.start) }).len()
+        rust_use(mut out, source[at.start..at.end], at.row + 1, depth)
+    }
+    out
+}
+
+fn is_word(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '$' || b >= 128
+}
+
+/// The `b` of an `a as b` that starts at `at`.
+fn alias_after(source: str, at: u64, end: u64) -> Option<str> {
+    let rest = source[at..end].trim()
+    if !rest.starts_with("as ") { return .None }
+    let tail = rest[3..rest.len()].trim()
+    let length = loop (i: u64 = 0) {
+        if i >= tail.len() || !is_word(tail.byte(i)) { break i }
+        continue(i + 1)
+    }
+    if length == 0 { .None } else { .Some(tail[0..length].clone()) }
+}
+
+fn mentions(source: str, parts: Parts) -> Vec<Mention> {
+    let skipped_ranges: Vec<Span> = []
+    for r in parts.import_ranges { skipped_ranges.push(r) }
+    for r in parts.uses { skipped_ranges.push(r) }
+    skipped_ranges.sort_by { a, b => a.start.cmp(b.start) }
+    let starts: Vec<u64> = []
+    for start in parts.refs.keys_view() { starts.push(start) }
+    starts.sort()
+    let out: Vec<Mention> = Vec.with_capacity(starts.len())
+    let next: u64 = 0
+    for start in starts {
+        while next < skipped_ranges.len() && skipped_ranges[next].end <= start { next += 1 }
+        if next < skipped_ranges.len() && within(skipped_ranges[next], start) { continue }
+        if parts.skipped.contains(start) { continue }
+        let .Some(r) = parts.refs.lookup(start) else { continue }
+        out.push(Mention { name: source[r.at.start..r.at.end].clone(), line: r.at.row + 1, kind: r.kind })
+    }
+    out
+}
+
+/// Turns `pub use a::{b, c as d, e::*};` into one import per module path.
+fn rust_use(mut out: Vec<Import>, declaration: str, line: u64, inline_depth: u64) {
+    let found: Option<u64> = try declaration.find("use")
+    let .Some(keyword) = found else { return }
+    let body = declaration[keyword + 3..declaration.len()].trim()
+    let paths = if body.ends_with(";") { body[0..body.len() - 1].trim() } else { body }
+    let added = out.len()
+    use_tree(mut out, paths, line, declaration.starts_with("pub"))
+    for i in added..out.len() { out[i].inline_depth = inline_depth }
+}
+
+/// One pass over the tree with a stack of prefixes, so no input can exhaust the call stack. Groups
+/// nested deeper than `MAX_NESTING` are left out.
+fn use_tree(mut out: Vec<Import>, tree: str, line: u64, reexport: bool) {
+    let prefixes: Vec<str> = [""]
+    let item = std.bytes.Bytes.new()
+    let ignored: u64 = 0
+    for i in 0..tree.len() + 1 {
+        let b: u8 = if i < tree.len() { tree.byte(i) } else { ',' }
+        if ignored > 0 {
+            if b == '{' { ignored += 1 }
+            if b == '}' { ignored -= 1 }
+        } else if b == '{' {
+            if prefixes.len() > MAX_NESTING {
+                ignored = 1
+            } else {
+                let head: str = (item.to_str() ?? "").trim().clone()
+                let path: str = if head.ends_with("::") { head[0..head.len() - 2].trim().clone() } else { head }
+                let top: str = prefixes[prefixes.len() - 1].clone()
+                prefixes.push(join_path(top, path))
+            }
+            item.clear()
+        } else if b == ',' || b == '}' {
+            let written: str = (item.to_str() ?? "").trim().clone()
+            if !written.is_empty() {
+                let top: str = prefixes[prefixes.len() - 1].clone()
+                use_item(mut out, top, written, line, reexport)
+            }
+            item.clear()
+            if b == '}' && prefixes.len() > 1 { prefixes.truncate(prefixes.len() - 1) }
+        } else {
+            item.push_byte(if b == '\n' || b == '\r' || b == '\t' { 32 } else { b })
+        }
+    }
+}
+
+fn use_item(mut out: Vec<Import>, prefix: str, tree: str, line: u64, reexport: bool) {
+    let alias: Option<str> = .None
+    let path: str = tree.clone()
+    let renamed: Option<u64> = try tree.find(" as ")
+    if renamed is .Some(at) {
+        path = tree[0..at].trim().clone()
+        alias = .Some(tree[at + 4..tree.len()].trim().clone())
+    }
+    let cut = loop (i: u64 = path.len()) {
+        if i < 2 { break 0 }
+        if path.byte(i - 1) == ':' && path.byte(i - 2) == ':' { break i }
+        continue(i - 1)
+    }
+    let last: str = path[cut..path.len()].clone()
+    let parent: str = if cut >= 2 { path[0..cut - 2].clone() } else { "" }
+    let module = join_path(prefix, parent)
+    if last == "*" {
+        add_use(mut out, module, .None, line, reexport, true)
+    } else if last == "self" {
+        let local = alias ?? last_segment(module)
+        add_use(mut out, module, .Some(ImportedName { name: "self", local, type_only: false }), line, reexport, false)
+    } else {
+        let local = alias ?? last.clone()
+        add_use(mut out, module, .Some(ImportedName { name: last, local, type_only: false }), line, reexport, false)
+    }
+}
+
+fn join_path(a: str, b: str) -> str {
+    if a.is_empty() { return b.clone() }
+    if b.is_empty() { return a.clone() }
+    "$a::$b"
+}
+
+fn last_segment(path: str) -> str {
+    let cut = loop (i: u64 = path.len()) {
+        if i == 0 || path.byte(i - 1) == ':' { break i }
+        continue(i - 1)
+    }
+    path[cut..path.len()].clone()
+}
+
+priv fn add_use(mut out: Vec<Import>, move module: str, move name: Option<ImportedName>, line: u64, reexport: bool, star: bool) {
+    let names: Vec<ImportedName> = []
+    if name is .Some(n) { names.push(n.clone()) }
+    for i in 0..out.len() {
+        if out[i].line == line && out[i].source == module && !out[i].child_module {
+            for n in names { out[i].names.push(n.clone()) }
+            if star { out[i].star = true }
+            return
+        }
+    }
+    out.push(Import { source: module, names, line, reexport, star, child_module: false })
+}

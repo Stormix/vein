@@ -1,0 +1,167 @@
+namespace vein.edit
+
+fn planned(root: str, steps: Result<Vec<vein.lsp.Step>, vein.lsp.Unavailable>) -> Vec<vein.lsp.Rewrite> needs { std.sys.Fs } fails { Refused } {
+    let found = match steps {
+        .Ok(s) => s.clone(),
+        .Err(why) => fail refused(why),
+    }
+    vein.lsp.preview(root, found) catch { why => fail refused(why) }
+}
+
+fn finish(job: Job, label: str, rewrites: Vec<vein.lsp.Rewrite>) -> Vec<Change> needs { std.sys.Fs } fails { Refused } {
+    if rewrites.is_empty() { fail Refused { what: "$label changes nothing" } }
+    apply(job.journal, job.session, label, job.root, rewrites)?
+}
+
+/// Where a refactoring runs: the project and the undo session.
+pub struct Job {
+    pub root: str
+    pub session: str
+    pub journal: Journal
+    pub budget_ms: u64
+}
+
+/// Renames the symbol at `at` everywhere the server knows about.
+pub fn rename(job: Job, mut pool: vein.lsp.Pool, at: vein.lsp.Location, new_name: str) -> Vec<Change> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { Refused } {
+    let others = mentioning(job.root, at.file, word_at(job.root, at)?)?
+    let steps = try vein.lsp.rename(mut pool, job.root, at, new_name, others, job.budget_ms)
+    finish(job, "rename to $new_name", planned(job.root, steps)?)?
+}
+
+/// Moves or renames a file and updates the imports that pointed at it.
+pub fn move_file(job: Job, mut pool: vein.lsp.Pool, from: str, to: str) -> Vec<Change> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { Refused } {
+    for end in [from.clone(), to.clone()] {
+        let _ = vein.lsp.confine(job.root, end) catch { vein.lsp.Outside { why } => fail Refused { what: why.clone() } }
+    }
+    if there(vein.lsp.full_path(job.root, to)) { fail Refused { what: "$to already exists" } }
+    let steps = try vein.lsp.rename_file(mut pool, job.root, from, to, job.budget_ms)
+    finish(job, "move of $from", planned(job.root, steps)?)?
+}
+
+fn words(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    loop (i: u64 = 0, start: u64 = 0) {
+        let inside = i < text.len() && is_word(text.byte(i))
+        if !inside {
+            if i > start { out.push(text[start..i].clone()) }
+            if i >= text.len() { break }
+            continue(i + 1, i + 1)
+        }
+        continue(i + 1, start)
+    }
+    out
+}
+
+fn is_word(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '$' || b >= 0x80
+}
+
+/// Extracts `selection` into a function or variable called `name`.
+pub fn extract(job: Job, mut pool: vein.lsp.Pool, selection: vein.lsp.Selection, kind: vein.lsp.Extract, name: str) -> Vec<Change> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { Refused } {
+    let steps = try vein.lsp.extract(mut pool, job.root, selection, kind, name, job.budget_ms)
+    finish(job, "extraction of $name", planned(job.root, steps)?)?
+}
+
+/// Puts each run of one-line `use` statements in order.
+fn sort_uses(content: str) -> str {
+    let lines = lines_of(content)
+    let out: Vec<str> = []
+    let run: Vec<str> = []
+    for line in lines {
+        if line.starts_with("use ") && line.trim_end().ends_with(";") {
+            run.push(line.clone())
+            continue
+        }
+        run.sort()
+        for u in run {
+            out.push(u.clone())
+        }
+        run.clear()
+        out.push(line.clone())
+    }
+    run.sort()
+    for u in run {
+        out.push(u.clone())
+    }
+    joined(content, out)
+}
+
+/// Sorts the imports of `file` and drops the unused ones.
+pub fn organize_imports(job: Job, mut pool: vein.lsp.Pool, file: str) -> Vec<Change> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { Refused } {
+    let steps = try vein.lsp.organize_imports(mut pool, job.root, file, job.budget_ms)
+    let rewrites = planned(job.root, steps)?
+    if vein.lsp.language_of(file) == .Some("rust") {
+        let path = vein.lsp.full_path(job.root, file)
+        if rewrites.is_empty() {
+            let content = read_file(path)?
+            rewrites.push(vein.lsp.Rewrite { file: path.clone(), before: content.clone(), after: content })
+        }
+        for r in mut rewrites {
+            if vein.lsp.path_key(r.file) == vein.lsp.path_key(path) {
+                let current = r.after.clone() ?? ""
+                r.after = .Some(sort_uses(current))
+            }
+        }
+        rewrites.retain { r => r.before != r.after }
+    }
+    finish(job, "organized imports in $file", rewrites)?
+}
+
+/// Where `name` is defined in `file`, according to the server.
+fn span_of(job: Job, mut pool: vein.lsp.Pool, file: str, name: str) -> vein.lsp.SymbolSpan needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { Refused } {
+    vein.lsp.symbol(mut pool, job.root, file, name, job.budget_ms) catch { why => fail refused(why) }
+}
+
+/// Deletes the definition of `name` in `file`, unless something outside it still uses it.
+pub fn safe_delete(job: Job, mut pool: vein.lsp.Pool, file: str, name: str) -> Vec<Change> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { Refused } {
+    let span = span_of(job, mut pool, file, name)?
+    let others = mentioning(job.root, file, name)?
+    let uses = vein.lsp.references(mut pool, job.root, span.name_at, others, job.budget_ms) catch { why => fail refused(why) }
+    let outside: Vec<str> = []
+    for u in uses {
+        let within = vein.lsp.path_key(u.file) == vein.lsp.path_key(span.name_at.file) && u.line >= span.first_line && u.line <= span.last_line
+        if !within { outside.push("${u.file}:${u.line}") }
+    }
+    if !outside.is_empty() { fail Refused { what: "$name is still used at ${std.text.join(outside, ", ")}" } }
+    // An import the server cannot resolve is not among its references, but still breaks.
+    for other in others {
+        let lines = lines_of(read_file(vein.lsp.full_path(job.root, other))?  ?? "")
+        let whole = std.text.join(lines, "\n")
+        for i in 0..lines.len() {
+            if words(lines[i]).contains(name) && vein.lsp.in_import(whole, i) {
+                if vein.lsp.path_key(vein.lsp.full_path(job.root, other)) != vein.lsp.path_key(vein.lsp.full_path(job.root, file)) {
+                    fail Refused { what: "$name is still imported at $other:${i + 1}" }
+                }
+            }
+        }
+    }
+    let path = vein.lsp.full_path(job.root, file)
+    let .Some(content) = read_file(path)? else { fail Refused { what: "$file does not exist" } }
+    whole_lines(content, span)?
+    let after = without_span(content, span, Target { root: job.root.clone(), file: file.clone(), name: name.clone() })?
+    finish(job, "deletion of $name", [vein.lsp.Rewrite { file: path, before: .Some(content), after: .Some(after) }])?
+}
+
+/// `content` without the definition a server located, and the comments on it.
+fn without_span(content: str, span: vein.lsp.SymbolSpan, target: Target) -> str fails { Refused } {
+    let outline: Vec<vein.grammars.Outline> = [vein.grammars.Outline { name: target.name.clone(), kind: "", first_line: span.first_line, last_line: span.last_line }]
+    apply_symbol_action(content, outline, target, .Delete)?
+}
+
+/// Refuses when the definition shares its first or last line with other code.
+fn whole_lines(content: str, span: vein.lsp.SymbolSpan) fails { Refused } {
+    let lines = lines_of(content)
+    if span.last_line > lines.len() { fail Refused { what: "the server's view of the file is out of date" } }
+    let first = lines[span.first_line - 1].clone()
+    let last = lines[span.last_line - 1].clone()
+    let head = first[0..first.floor_char_boundary(span.first_column - 1)].clone()
+    let tail = last[last.floor_char_boundary(span.last_column - 1)..last.len()].clone()
+    for word in words(head) {
+        let keyword = word == "export" || word == "default" || word == "declare" || word == "const" || word == "let" || word == "var" || word == "async" || word == "pub"
+        if !keyword { fail Refused { what: "the definition shares its first line with other code" } }
+    }
+    let rest = tail.trim()
+    if !rest.is_empty() && rest != ";" && rest != "," && !rest.starts_with("//") {
+        fail Refused { what: "the definition shares its last line with other code" }
+    }
+}

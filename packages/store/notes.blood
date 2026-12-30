@@ -1,0 +1,147 @@
+namespace vein.store
+
+/// A note as stored. `project` is empty for a global one; `embedding` is empty without one.
+pub struct NoteRow {
+    pub id: u64
+    pub project: str
+    pub kind: str
+    pub body: str
+    pub pinned: bool
+    pub created_ms: u64
+    pub used_ms: u64
+    pub used_count: u64
+    pub shown_count: u64
+    pub agent: str
+    pub embedding: str
+}
+
+pub struct WordHits {
+    pub word: str
+    pub hits: u64
+}
+
+/// The search index of a note: its words and its three-letter pieces.
+pub struct NoteIndex {
+    pub files: Vec<str>
+    pub words: Vec<WordHits>
+    pub grams: Vec<str>
+}
+
+/// A note that holds one of the searched words or pieces.
+pub struct Match {
+    pub note: u64
+    pub term: str
+    pub hits: u64
+}
+
+/// Saves the note with its index and returns its id. `row.id` is ignored.
+pub fn add_note(mut s: Store, row: NoteRow, index: NoteIndex) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    s.db.transaction { mut db =>
+        let values: Vec<bsqlite.OwnedVal> = [text(row.project), text(row.kind), text(row.body), flag(row.pinned), int(row.created_ms), int(row.used_ms), int(row.used_count), int(row.shown_count), text(row.agent), text(row.embedding)]
+        let _ = db.exec_params("insert into note (project, kind, body, pinned, created_ms, used_ms, used_count, shown_count, agent, embedding) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", values.view_of())?
+        let id = db.last_insert_rowid().to_u64()
+        for path in index.files {
+            let v: Vec<bsqlite.OwnedVal> = [int(id), text(path)]
+            let _ = db.exec_params("insert into note_file (note_id, path) values (?, ?)", v.view_of())?
+        }
+        for w in index.words {
+            let v: Vec<bsqlite.OwnedVal> = [text(w.word), int(id), int(w.hits)]
+            let _ = db.exec_params("insert into note_word (word, note_id, hits) values (?, ?, ?)", v.view_of())?
+        }
+        for gram in index.grams {
+            let v: Vec<bsqlite.OwnedVal> = [text(gram), int(id)]
+            let _ = db.exec_params("insert into note_gram (gram, note_id) values (?, ?)", v.view_of())?
+        }
+        id
+    }?
+}
+
+/// The notes of a project and the global ones, oldest first.
+pub fn notes(mut s: Store, project: str) -> Vec<NoteRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let which: Vec<bsqlite.OwnedVal> = [text(project)]
+    let rows = s.db.query_params("select id, project, kind, body, pinned, created_ms, used_ms, used_count, shown_count, agent, embedding from note where project = ? or project = '' order by id", which.view_of())?
+    let out: Vec<NoteRow> = []
+    for i in 0..rows.len() {
+        out.push(NoteRow {
+            id: cell_int(rows, i, 0),
+            project: cell_text(rows, i, 1),
+            kind: cell_text(rows, i, 2),
+            body: cell_text(rows, i, 3),
+            pinned: cell_int(rows, i, 4) == 1,
+            created_ms: cell_int(rows, i, 5),
+            used_ms: cell_int(rows, i, 6),
+            used_count: cell_int(rows, i, 7),
+            shown_count: cell_int(rows, i, 8),
+            agent: cell_text(rows, i, 9),
+            embedding: cell_text(rows, i, 10),
+        })
+    }
+    out
+}
+
+pub fn note_files(mut s: Store, id: u64) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let which: Vec<bsqlite.OwnedVal> = [int(id)]
+    let rows = s.db.query_params("select path from note_file where note_id = ?", which.view_of())?
+    let out: Vec<str> = []
+    for i in 0..rows.len() { out.push(cell_text(rows, i, 0)) }
+    out
+}
+
+pub fn word_matches(mut s: Store, words: Vec<str>) -> Vec<Match> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out: Vec<Match> = []
+    for word in words {
+        let which: Vec<bsqlite.OwnedVal> = [text(word)]
+        let rows = s.db.query_params("select note_id, hits from note_word where word = ?", which.view_of())?
+        for i in 0..rows.len() { out.push(Match { note: cell_int(rows, i, 0), term: word.clone(), hits: cell_int(rows, i, 1) }) }
+    }
+    out
+}
+
+pub fn gram_matches(mut s: Store, grams: Vec<str>) -> Vec<Match> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out: Vec<Match> = []
+    for gram in grams {
+        let which: Vec<bsqlite.OwnedVal> = [text(gram)]
+        let rows = s.db.query_params("select note_id from note_gram where gram = ?", which.view_of())?
+        for i in 0..rows.len() { out.push(Match { note: cell_int(rows, i, 0), term: gram.clone(), hits: 1 }) }
+    }
+    out
+}
+
+/// Whether the project can see this note.
+fn visible(mut s: Store, project: str, id: u64) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let which: Vec<bsqlite.OwnedVal> = [int(id), text(project)]
+    !s.db.query_params("select id from note where id = ? and (project = ? or project = '')", which.view_of())?.is_empty()
+}
+
+pub fn set_pinned(mut s: Store, project: str, id: u64, pinned: bool) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !visible(mut s, project, id)? { return false }
+    let v: Vec<bsqlite.OwnedVal> = [flag(pinned), int(id)]
+    let _ = s.db.exec_params("update note set pinned = ? where id = ?", v.view_of())?
+    true
+}
+
+pub fn remove_note(mut s: Store, project: str, id: u64) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !visible(mut s, project, id)? { return false }
+    s.db.transaction { mut db =>
+        let key: Vec<bsqlite.OwnedVal> = [int(id)]
+        let _ = db.exec_params("delete from note_file where note_id = ?", key.view_of())?
+        let _ = db.exec_params("delete from note_word where note_id = ?", key.view_of())?
+        let _ = db.exec_params("delete from note_gram where note_id = ?", key.view_of())?
+        let _ = db.exec_params("delete from note where id = ?", key.view_of())?
+    }?
+    true
+}
+
+pub fn count_shown(mut s: Store, ids: Vec<u64>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    s.db.transaction { mut db =>
+        for id in ids {
+            let v: Vec<bsqlite.OwnedVal> = [int(id)]
+            let _ = db.exec_params("update note set shown_count = shown_count + 1 where id = ?", v.view_of())?
+        }
+    }?
+}
+
+pub fn count_used(mut s: Store, id: u64, now_ms: u64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let v: Vec<bsqlite.OwnedVal> = [int(now_ms), int(id)]
+    let _ = s.db.exec_params("update note set used_count = used_count + 1, used_ms = ? where id = ?", v.view_of())?
+}

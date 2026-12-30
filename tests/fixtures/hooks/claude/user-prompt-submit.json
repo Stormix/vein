@@ -1,0 +1,9 @@
+{
+  "session_id": "session-001",
+  "transcript_path": "C:\\fixture\\home\\projects\\C--fixture-repo\\session-001.jsonl",
+  "cwd": "C:\\fixture\\repo",
+  "prompt_id": "prompt-003",
+  "permission_mode": "default",
+  "hook_event_name": "UserPromptSubmit",
+  "prompt": "This is a tool test. Do each step with exactly one tool call, in order, no commentary, never skip: 1 Read src/small.ts. 2 Read big.txt with offset 10 limit 5. 3 Read big.txt with no offset or limit. 4 Grep pattern greet with output_mode content. 5 Grep pattern greet with output_mode files_with_matches. 6 Grep pattern greet with output_mode count. 7 Glob **/*.ts. 8 Bash: echo ok. 9 Bash: exit 3. 10…[trimmed from 651 chars]"
+}

@@ -1,0 +1,244 @@
+namespace vein.cli
+
+// `vein uninstall`. The manifest is a file anyone can edit, so it only says where to look: every
+// path it names must be one that install could have written.
+
+pub fn uninstall(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Process } {
+    try { run_uninstall(parse_options(args)?)? } catch { Unsafe { why } => {
+        std.sys.Stdio.eprintln("vein: $why")
+        1
+    } }
+}
+
+fn same_path(a: str, b: str) -> bool { lower_ascii(slashes(a)) == lower_ascii(slashes(b)) }
+
+/// Whether `path` is inside one of the four skill folders of `home`.
+fn in_skill_folder(home: str, path: str) -> bool {
+    let low = lower_ascii(slashes(path))
+    let found = false
+    for name in SKILL_NAMES {
+        if low.starts_with(lower_ascii("${slashes(home)}\\skills\\$name\\")) { found = true }
+    }
+    let climbs = false
+    for part in low.split("\\") {
+        if part == ".." || part == "." { climbs = true }
+    }
+    found && !climbs
+}
+
+/// Whether a record names a file that install writes for that home.
+fn is_installable(record: Record) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let home = record.home.clone()
+    let path = record.path.clone()
+    if is_work_home(home) || is_work_home(path) || is_work_home(full_path(path)) { return false }
+    match record.role {
+        .ClaudeSettings => same_path(path, "$home\\settings.json")
+        .ClaudeConfig => same_path(path, "$home\\.claude.json")
+            || (same_path(home, default_claude_home()) && same_path(path, "${std.sys.Env.var("USERPROFILE") ?? ""}\\.claude.json"))
+        .CodexHooks => same_path(path, "$home\\hooks.json")
+        .CodexConfig => same_path(path, "$home\\config.toml")
+        .Skill => in_skill_folder(home, path)
+    }
+}
+
+/// Whether install could have made this folder: a home itself, its `skills`, or one of ours in it.
+fn is_installable_folder(records: Vec<Record>, folder: str) -> bool needs { std.sys.Fs } {
+    if is_work_home(folder) || is_work_home(full_path(folder)) { return false }
+    let found = false
+    for i in 0..records.len() {
+        let .Some(record) = records.get_view(i) else { continue }
+        let home = record.home.clone()
+        let above = lower_ascii(slashes(home)).starts_with(lower_ascii("${slashes(folder)}\\"))
+        if above || same_path(folder, home) || same_path(folder, "$home\\skills") || in_skill_folder(home, "$folder\\x") { found = true }
+    }
+    found
+}
+
+/// Takes Vein out of a file's text. `.None` means the file holds nothing more and Vein made it.
+fn without_vein(record: Record, text: str) -> Option<str> needs { std.sys.Stdio, std.sys.Env } fails { Unsafe } {
+    let path = record.path.clone()
+    let next = match record.role {
+        .ClaudeSettings => remove_hooks(text, record.created, .Claude) catch { Unsafe { why } => fail in_file(path, why) }
+        .CodexHooks => remove_hooks(text, record.created, .Codex) catch { Unsafe { why } => fail in_file(path, why) }
+        .ClaudeConfig => remove_claude_server(text, record.created) catch { Unsafe { why } => fail in_file(path, why) }
+        .CodexConfig => remove_codex_server(text) catch { Unsafe { why } => fail in_file(path, why) }
+        .Skill => {
+            if hash_of(text) == record.written { return .None }
+            say("kept $path: it was edited since Vein installed it")
+            return .Some(text.clone())
+        }
+    }
+    if lower_ascii(next).contains("vein.exe") { say("kept: $path still has an entry that runs vein.exe, changed since Vein added it") }
+    let bare = next.trim()
+    if (bare.is_empty() || bare == "{}") && !record.existed { .None } else { .Some(next) }
+}
+
+/// Takes Vein out of one file. A file nobody touched since gets its old bytes back, and its copy goes.
+priv fn undo(record: Record, listed: bool, dry_run: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { Unsafe } {
+    let path = record.path.clone()
+    let copy = backup_of(path)
+    let tries: u64 = 0
+    loop {
+        tries += 1
+        let found = current_text(path)?
+        let .Some(text) = found else { break }
+        let untouched = record.restorable && hash_of(text) == record.written
+        let next: Option<str> = if untouched && record.existed && (std.sys.Fs.exists(copy) ?? false) {
+            .Some(read_file(copy)?)
+        } else {
+            without_vein(record, text)?
+        }
+        if next is .Some(after) {
+            if after == text { break }
+            say("${if dry_run { "would change" } else { "changed" }} $path")
+            if dry_run || replace_file(path, after, .Some(text))? { break }
+        } else {
+            say("${if dry_run { "would remove" } else { "removed" }} $path")
+            if dry_run { break }
+            if current_text(path)? == .Some(text) {
+                delete_file(path)?
+                break
+            }
+        }
+        if tries >= WRITE_TRIES { fail Unsafe { why: "$path keeps changing while Vein writes it; close the agent and run this again" } }
+    }
+    if dry_run || !(std.sys.Fs.exists(copy) ?? false) { return }
+    let edited_skill = record.role == .Skill && (std.sys.Fs.exists(path) ?? false)
+    if listed && !edited_skill { delete_file(copy)? } else { say("left $copy: delete it once you have what you need from it") }
+}
+
+/// What can be taken out of a named home that the manifest says nothing about.
+fn recognised(home: str, claude: bool, source: Option<str>, mut out: Vec<Record>) needs { std.sys.Env, std.sys.Fs } fails { Unsafe } {
+    let files: Vec<str> = if claude { ["$home\\settings.json", claude_config_path(home)] } else { ["$home\\hooks.json", "$home\\config.toml"] }
+    let roles: Vec<FileRole> = if claude { [.ClaudeSettings, .ClaudeConfig] } else { [.CodexHooks, .CodexConfig] }
+    for i in 0..files.len() {
+        let path = files.get_cloned(i) ?? ""
+        if !(std.sys.Fs.exists(path) ?? false) { continue }
+        // Emptied containers go too: with no manifest there is no telling who made them.
+        let created: Vec<str> = ["hooks", "mcpServers"]
+        for group in own_groups("", if claude { .Claude } else { .Codex })? { created.push("hooks.${group.event}") }
+        out.push(Record { home: home.clone(), path, role: roles.get_cloned(i) ?? .Skill, existed: true, written: 0, restorable: false, created })
+    }
+    let .Some(from) = source else { return }
+    for name in SKILL_NAMES {
+        let folder = "$home\\skills\\$name"
+        if !(std.sys.Fs.exists(folder) ?? false) || !(std.sys.Fs.exists("$from\\$name") ?? false) { continue }
+        for file in files_under(folder)? {
+            let ours = current_text("$from\\$name\\$file")?
+            if ours is .Some(text) {
+                out.push(Record { home: home.clone(), path: "$folder\\$file", role: .Skill, existed: false, written: hash_of(text), restorable: true, created: [] })
+            }
+        }
+    }
+}
+
+fn run_uninstall(options: InstallOptions) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { Unsafe } {
+    let data = full_path(vein.protocol.data_dir())
+    let claude = if options.claude.is_empty() { "" } else { home_of(options.claude)? }
+    let codex = if options.codex.is_empty() { "" } else { home_of(options.codex)? }
+    let named = !claude.is_empty() || !codex.is_empty()
+    let preview = options.dry_run || !confirmed(options)
+
+    let damaged = false
+    let read: Result<Manifest, Unsafe> = try read_manifest(data)
+    let manifest = match read {
+        .Ok(found) => found
+        .Err(Unsafe { why }) => {
+            if !named { fail Unsafe { why: "$why; name the homes with --claude-home and --codex-home to remove what Vein added there" } }
+            std.sys.Stdio.eprintln("vein: $why; removing what is recognisably Vein's from the homes you named")
+            damaged = true
+            Manifest.empty()
+        }
+    }
+
+    let chosen: Vec<Record> = []
+    let kept: Vec<Record> = []
+    let status: u8 = 0
+    for i in 0..manifest.records.len() {
+        let .Some(record) = manifest.records.get_cloned(i) else { continue }
+        if !is_installable(record) {
+            std.sys.Stdio.eprintln("vein: ignored: the manifest lists ${record.path}, which install does not write")
+            status = 1
+        } else if !named || same_path(record.home, claude) || same_path(record.home, codex) {
+            chosen.push(record)
+        } else {
+            kept.push(record)
+        }
+    }
+    // Entries after these are only recognised, so their earlier copies are not ours to delete.
+    let from_manifest = chosen.len()
+    let source = skills_source(own_program()?)
+    let listed: Vec<str> = []
+    for i in 0..chosen.len() {
+        if chosen.get_view(i) is .Some(record) { listed.push(record.home.clone()) }
+    }
+    if !claude.is_empty() && !holds_path(listed, claude) { recognised(claude, true, source, mut chosen)? }
+    if !codex.is_empty() && !holds_path(listed, codex) { recognised(codex, false, source, mut chosen)? }
+
+    let task = task_name(data)
+    if !manifest.task.is_empty() && manifest.task != task {
+        std.sys.Stdio.eprintln("vein: ignored: the manifest names the task ${manifest.task}, which is not this data folder's")
+        status = 1
+    }
+    // With no record of the other home, only naming both shows that nothing still needs the service.
+    let last = kept.is_empty() && (!manifest.records.is_empty() || !manifest.task.is_empty() || !named || (!claude.is_empty() && !codex.is_empty()))
+    let has_task = task_exists(task)
+    if chosen.is_empty() && !has_task && manifest.records.is_empty() {
+        say("nothing to remove: Vein is not installed")
+        return status
+    }
+
+    for i in 0..chosen.len() {
+        let .Some(record) = chosen.get_cloned(i) else { continue }
+        if !preview { sweep_temps(record.path) }
+        let undone: Result<(), Unsafe> = try undo(record, i < from_manifest, preview)
+        if undone is .Err(Unsafe { why }) {
+            std.sys.Stdio.eprintln("vein: $why")
+            status = 1
+            kept.push(record)
+        }
+    }
+    if !kept.is_empty() { last = false }
+    if last && has_task { say("${if preview { "would remove" } else { "removed" }} the scheduled task $task") }
+    if !last && has_task && manifest.records.is_empty() {
+        say("the scheduled task $task stays; name both homes to remove it too")
+    }
+    if last && manifest.servers { say("${if preview { "would remove" } else { "removed" }} the TypeScript language server in ${servers_dir(data)}") }
+    if options.dry_run { return status }
+    if preview {
+        say("nothing was changed. Run `vein uninstall --yes` to do this, or name the homes with --claude-home and --codex-home.")
+        return 1
+    }
+
+    let folders: Vec<str> = []
+    for folder in manifest.folders {
+        if is_installable_folder(chosen, folder) || is_installable_folder(kept, folder) {
+            folders.push(folder.clone())
+        } else {
+            std.sys.Stdio.eprintln("vein: ignored: the manifest lists the folder $folder, which install does not make")
+            status = 1
+        }
+    }
+    remove_folders(folders)
+    if last && has_task {
+        let _ = stop(vein.protocol.data_dir())
+        remove_task(task)?
+    }
+    if last && manifest.servers {
+        if !has_task { let _ = stop(vein.protocol.data_dir()) }
+        remove_servers(data)?
+    }
+    let path = manifest_path(data)
+    if damaged {
+        try { std.sys.Fs.rename(path, "$path.damaged")? } catch { std.sys.IoError { .. } => fail Unsafe { why: "cannot set aside $path" } }
+    } else if kept.is_empty() && last {
+        if std.sys.Fs.exists(path) ?? false { delete_file(path)? }
+    } else {
+        let left: Vec<str> = []
+        for folder in folders {
+            if std.sys.Fs.exists(folder) ?? false { left.push(folder.clone()) }
+        }
+        save_manifest(data, Manifest { records: kept, folders: left, task: manifest.task.clone(), program: manifest.program.clone(), servers: manifest.servers })?
+    }
+    status
+}

@@ -1,0 +1,64 @@
+@font-face {
+  font-family: 'Special Gothic';
+  src: url('../assets/fonts/special-gothic-latin-wdth-normal.woff2') format('woff2');
+  font-weight: 400 700;
+  font-stretch: 75% 125%;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'Commit Mono';
+  src: url('../assets/fonts/commit-mono-latin-400-normal.woff2') format('woff2');
+  font-display: swap;
+}
+
+:root {
+  --ground: #090909;
+  --bone: #f4f0ee;
+  --grey: #969090;
+  --faint: #3a3736;
+  --lift: #131212;
+  --chip: #1c1a1a;
+  --red: #df1f3a;
+  --red-text: #ff5168;
+  /* Code, in the colors of blood: arterial, venous, plasma, bone. */
+  --code-keyword: #f0485f;
+  --code-type: #c4808a;
+  --code-text: #e8bd78;
+  --code-name: #cfc7c4;
+  --code-mark: #8f8583;
+  --edge: clamp(20px, 3.35vw, 72px);
+  --sans: 'Special Gothic', sans-serif;
+  --mono: 'Commit Mono', monospace;
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.red {
+  color: var(--red-text);
+}
+.grey {
+  color: var(--grey);
+}
+.t {
+  transition: color 0.55s;
+}
+.keyword {
+  color: var(--code-keyword);
+}
+.type {
+  color: var(--code-type);
+}
+.text,
+.number {
+  color: var(--code-text);
+}
+.name {
+  color: var(--code-name);
+}
+.call,
+.path {
+  color: #fff;
+}
+.mark,
+.gap {
+  color: var(--code-mark);
+}

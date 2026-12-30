@@ -1,0 +1,75 @@
+namespace veindev
+
+const QUICKJS_DIR: str = "packages/script/vendor/quickjs"
+const QUICKJS_URL: str = "https://github.com/quickjs-ng/quickjs/archive/refs/tags/v0.19.0.tar.gz"
+const QUICKJS_SHA256: str = "99e20b45dc75293abad3a795957de1a5302e16bdbc707c93550aaf20c9891baf"
+
+/// Marks which edits the unpacked source carries, so changing them refetches it.
+const QUICKJS_STAMP: str = "99e20b45dc75293abad3a795957de1a5302e16bdbc707c93550aaf20c9891baf+polls1"
+
+/// Downloads the pinned script engine (QuickJS-NG, MIT licence) when it is not already unpacked, and
+/// does nothing, offline included, when it is. Run from the repo root.
+pub fn quickjs() -> bool needs { std.sys.Process, std.sys.Stdio, std.sys.Fs } {
+    let stamp = "$QUICKJS_DIR/.vein-sha256"
+    if (std.sys.Fs.read_text(stamp) ?? "") == QUICKJS_STAMP { return true }
+    let archive = "$QUICKJS_DIR.tar.gz"
+    try {
+        std.sys.Fs.make_dir_all(QUICKJS_DIR)?
+        if !passes(["curl", "-sSfL", "--retry", "3", "-o", archive.clone(), QUICKJS_URL]) { return false }
+        let found = quickjs_sha256(std.sys.Fs.read(archive)?.view_of())
+        if found != QUICKJS_SHA256 {
+            std.sys.Fs.remove(archive)?
+            say("quickjs: the download does not match its pinned hash (got $found)")
+            return false
+        }
+        if !passes(["tar", "-xzf", archive.clone(), "-C", QUICKJS_DIR, "--strip-components=1"]) { return false }
+        std.sys.Fs.remove(archive)?
+        if !quickjs_add_polls()? { return false }
+        std.sys.write_text(stamp, QUICKJS_STAMP)?
+        true
+    } catch {
+        std.Malformed { .. } => {
+            say("quickjs: the source is not text")
+            false
+        }
+        std.sys.IoError { path, .. } => {
+            say("could not write $path")
+            false
+        }
+    }
+}
+
+/// The engine only checks its time limit while it runs script code, so a built-in such as `join` over
+/// a huge array-like object never stops. Every such loop reads or writes elements through these four
+/// functions; this adds the check to each.
+fn quickjs_add_polls() -> bool needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let file = "$QUICKJS_DIR/quickjs.c"
+    let source = std.sys.Fs.read_text(file)?
+    let edits: Vec<(str, str)> = [
+        ("static int JS_TryGetPropertyInt64(JSContext *ctx, JSValueConst obj, int64_t idx, JSValue *pval)\n{\n", "    if (unlikely(js_poll_interrupts(ctx))) { *pval = JS_EXCEPTION; return -1; }\n"),
+        ("JSValue JS_GetPropertyInt64(JSContext *ctx, JSValueConst obj, int64_t idx)\n{\n", "    if (unlikely(js_poll_interrupts(ctx))) return JS_EXCEPTION;\n"),
+        ("int JS_SetPropertyInt64(JSContext *ctx, JSValueConst this_obj,\n                        int64_t idx, JSValue val)\n{\n", "    if (unlikely(js_poll_interrupts(ctx))) { JS_FreeValue(ctx, val); return -1; }\n"),
+        ("int JS_DeletePropertyInt64(JSContext *ctx, JSValueConst obj, int64_t idx, int flags)\n{\n", "    if (unlikely(js_poll_interrupts(ctx))) return -1;\n"),
+    ]
+    for edit in edits {
+        let parts = source.split(edit.0)
+        if parts.len() != 2 {
+            say("quickjs: the source does not have the function the time limit is added to")
+            return false
+        }
+        source = "${parts[0]}${edit.0}${edit.1}${parts[1]}"
+    }
+    std.sys.write_text(file, source)?
+    true
+}
+
+fn quickjs_sha256(bytes: [u8]) -> str {
+    let hash = std.crypto.Sha256.new()
+    hash.update(bytes)
+    let out = std.bytes.Bytes.new()
+    for b in hash.finish() {
+        out.push_byte(std.enc.hex_digit_lower((b / 16).to_u64()))
+        out.push_byte(std.enc.hex_digit_lower((b % 16).to_u64()))
+    }
+    out.to_str() ?? ""
+}

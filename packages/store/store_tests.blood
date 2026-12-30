@@ -1,0 +1,18 @@
+namespace vein.store
+
+test "a database from a newer Vein is refused" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-store")?
+        defer std.r#test.TempDir.close(move tmp)?
+        {
+            let s = open(tmp.path())?
+            defer Store.close(move s)
+            let _ = s.db.exec("insert into schema_version (version) values (99)")?
+        }
+        let again: Option<u8> = try {
+            Store.close(open(tmp.path())?)
+            1
+        }
+        assert again.is_none()
+    }
+}

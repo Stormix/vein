@@ -1,0 +1,94 @@
+namespace vein.script
+
+pub const OUTPUT_CAP: u64 = 12000
+/// Time spent running JavaScript. Time inside a tool does not count; the caller's deadline covers it.
+pub const TIME_LIMIT_MS: u64 = 10000
+pub const MEMORY_LIMIT_BYTES: u64 = 67108864
+pub const MAX_CALLS: u64 = 500
+
+/// The C engine. Each script has its own runtime, so threads share nothing. Blood lets only a
+/// program's `main` or a test provide it, so callers list it in `needs`.
+pub shareable extern service Engine {
+    fn create(memory_bytes: u64, time_ms: u64, max_calls: u32) -> u64 = "vein_js_new";
+    fn start(handle: u64, names: [u8], source: [u8]) -> u32 = "vein_js_start";
+    fn resume(handle: u64, text: [u8], failed: u32) -> u32 = "vein_js_resume";
+    fn len(handle: u64) -> u64 = "vein_js_len";
+    fn copy(handle: u64, mut out: [u8]) -> u64 = "vein_js_copy";
+    fn free(handle: u64) = "vein_js_free";
+}
+
+@derive(Eq, Show, Copy)
+pub struct Limits {
+    pub time_ms: u64
+    pub memory_bytes: u64
+    pub max_calls: u64
+}
+
+pub fn Limits.default() -> Limits {
+    Limits { time_ms: TIME_LIMIT_MS, memory_bytes: MEMORY_LIMIT_BYTES, max_calls: MAX_CALLS }
+}
+
+/// Where a script stands. On `Call` the script waits for `resume`; every other step ends it.
+@derive(Eq, Show)
+pub enum Step {
+    Call { name: str, arguments: str },
+    Done { output: str },
+    Failed { message: str },
+    TimedOut { printed: str },
+    TooManyCalls { printed: str },
+}
+
+/// One running script. Always `close` it.
+pub linear struct Script {
+    priv handle: u64
+}
+
+/// Starts `source` as the body of an async function. It sees `vein.<name>(arguments)` for each of
+/// `names`, plus `print` and `console`, and nothing else from outside: no files and no network.
+pub fn start(names: Vec<str>, source: str, limits: Limits) -> (Script, Step) needs { Engine } {
+    let list = std.text.join(names, ",")
+    let handle = Engine.create(limits.memory_bytes, limits.time_ms, limits.max_calls.to_u32())
+    if handle == 0 { return (Script { handle }, Step.Failed { message: "the script engine could not start" }) }
+    let names_bytes = std.bytes.of_str(list)
+    let source_bytes = std.bytes.of_str(source)
+    let state = Engine.start(handle, names_bytes.view_of(), source_bytes.view_of())
+    (Script { handle }, step(handle, state))
+}
+
+/// Answers the waiting call with `text`. With `failed`, the call throws an `Error` with that message.
+pub fn resume(script: Script, text: str, failed: bool) -> Step needs { Engine } {
+    if script.handle == 0 { return .Failed { message: "the script engine could not start" } }
+    let bytes = std.bytes.of_str(text)
+    let state = Engine.resume(script.handle, bytes.view_of(), if failed { 1 } else { 0 })
+    step(script.handle, state)
+}
+
+pub fn close(move script: Script) needs { Engine } {
+    let Script { handle } = script
+    if handle != 0 {
+        Engine.free(handle)
+    }
+}
+
+fn step(handle: u64, state: u32) -> Step needs { Engine } {
+    let text = payload(handle)
+    if state == 3 { return .TimedOut { printed: text } }
+    if state == 4 { return .TooManyCalls { printed: text } }
+    if state == 0 { return .Done { output: text } }
+    if state == 1 {
+        let cut: Option<u64> = try text.find("\n")
+        let .Some(at) = cut else { return .Failed { message: "a tool call arrived without arguments" } }
+        return .Call { name: text[0..at].clone(), arguments: text[at + 1..text.len()].clone() }
+    }
+    .Failed { message: text }
+}
+
+/// The engine's text is UTF-8 except where a script printed half a surrogate pair or the output was
+/// cut mid-character.
+fn payload(handle: u64) -> str needs { Engine } {
+    let n = Engine.len(handle)
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for _ in 0..n { out.push(0) }
+    let _ = Engine.copy(handle, mut out.items.slice_mut(0, n))
+    std.text.from_utf8_lossy(out.view_of())
+}

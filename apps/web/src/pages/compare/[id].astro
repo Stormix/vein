@@ -1,0 +1,81 @@
+---
+import Footer from '../../components/Footer.astro';
+import { GitHub } from '../../components/GitHub';
+import { Wordmark } from '../../components/Logo';
+import { COMPARISONS, NO_BENCHMARK } from '../../data/compare';
+import Layout from '../../layouts/Layout.astro';
+import '../../styles/compare.css';
+
+export const getStaticPaths = () => COMPARISONS.map((comparison) => ({ params: { id: comparison.id }, props: comparison }));
+/** Whether an answer says the product doesn't have the thing. */
+const lacks = (answer: string) => /^(No\b|Not among)/.test(answer);
+const { id, name, description, lead, rows, pickVein, pickOther, together, sources, checked } = Astro.props;
+---
+
+<Layout title={`Vein or ${name}? How they differ`} description={description} markdown={`/compare/${id}.md`}>
+  <header class="top">
+    <a href="/" aria-label="Vein, front page"><Wordmark /></a>
+    <nav aria-label="Main">
+      <a href="/docs/">Docs</a>
+      <GitHub />
+    </nav>
+  </header>
+  <main class="compare">
+    <svg id="string" aria-hidden="true"><path></path><circle r="4"></circle></svg>
+    <div class="versus">
+      <h1>
+        <span>Vein</span><span class="sr"> or </span><span>{name}</span><span class="sr">?</span>
+      </h1>
+      <section class="vein">
+        <h2>Pick Vein if</h2>
+        <ul>{pickVein.map((reason) => <li>{reason}</li>)}</ul>
+      </section>
+      <section class="other">
+        <h2>Pick {name} if</h2>
+        <ul>{pickOther.map((reason) => <li>{reason}</li>)}</ul>
+      </section>
+    </div>
+
+    <div class="gist">
+      <p>{lead}</p>
+      <a class="install" href="/#install">Install Vein</a>
+    </div>
+
+    <table>
+      <caption class="sr">Vein and {name}, feature by feature</caption>
+      <thead>
+        <tr><td class="sr"></td><th scope="col">Vein</th><th scope="col">{name}</th></tr>
+      </thead>
+      <tbody>
+        {
+          rows.map(([what, vein, other]) => (
+            <tr>
+              <th scope="row">{what}</th>
+              <td class:list={{ lacks: lacks(vein) }}>{vein}</td>
+              <td class:list={{ lacks: lacks(other) }}>{other}</td>
+            </tr>
+          ))
+        }
+      </tbody>
+    </table>
+
+    <div class="notes">
+      <section>
+        <h2>Can you use both?</h2>
+        <p>{together}</p>
+      </section>
+      <section>
+        <h2>Sources</h2>
+        <p>
+          We make Vein. What we say about {name} comes from its own public pages, read on {checked}. {NO_BENCHMARK}
+        </p>
+        <ul>{sources.map(({ title, url }) => <li><a href={url}>{title}</a></li>)}</ul>
+      </section>
+    </div>
+  </main>
+  <Footer />
+  <script>
+    import { stringThrough } from '../../lib/string';
+    stringThrough(document.querySelector('main')!);
+  </script>
+</Layout>

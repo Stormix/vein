@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 330" fill="#f4f0ee" font-family="'Special Gothic', 'Segoe UI', system-ui, sans-serif" font-size="16">
+  <rect width="760" height="330" fill="#131212"/>
+  <text x="28" y="44" font-size="17" font-weight="500">A shell command prints 40,000 characters</text>
+  <rect x="28" y="60" width="88.0" height="40" fill="#df1f3a"/>
+  <rect x="116.0" y="60" width="457.6" height="40" fill="#3a3736"/>
+  <rect x="573.6" y="60" width="158.4" height="40" fill="#df1f3a"/>
+  <text x="344.8" y="85" text-anchor="middle">26,000 left out</text>
+  <text x="72.0" y="85" fill="#fff" text-anchor="middle">5,000</text>
+  <text x="652.8000000000001" y="85" fill="#fff" text-anchor="middle">9,000</text>
+  <path d="M28 100H116V100L116 196H28Z" fill="#df1f3a" opacity=".16"/>
+  <path d="M573.6 100H732L286.4 196H128Z" fill="#df1f3a" opacity=".16"/>
+  <rect x="28" y="196" width="88.0" height="40" fill="#df1f3a"/>
+  <rect x="120.0" y="196" width="4" height="40" fill="#f4f0ee"/>
+  <rect x="128.0" y="196" width="158.4" height="40" fill="#df1f3a"/>
+  <text x="28" y="266" font-size="17" font-weight="500">The agent gets the start, the end,</text>
+  <text x="28" y="288">and one line about the cut</text>
+  <path d="M448 100V200" fill="none" stroke="#969090" stroke-width="1.5"/>
+  <path d="M443 192L448 200L453 192" fill="none" stroke="#969090" stroke-width="2"/>
+  <text x="440" y="222" fill="#f4f0ee" font-family="'Commit Mono', 'Cascadia Mono', Consolas, Menlo, monospace" font-size="15">outputs/</text>
+  <text x="440" y="266" font-size="17" font-weight="500">The full text is saved here</text>
+  <text x="440" y="288">for 7 days, and the line links to it</text>
+</svg>

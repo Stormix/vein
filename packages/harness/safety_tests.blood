@@ -1,0 +1,58 @@
+namespace vein.harness
+
+fn call_of(e: vein.protocol.HookEvent) -> vein.protocol.ToolCall fails { Unsupported } {
+    let .Some(t) = e.tool else { fail Unsupported { what: "no tool" } }
+    t.clone()
+}
+
+fn refused(agent: vein.protocol.Agent, json: str) -> bool {
+    let e: Option<vein.protocol.HookEvent> = try parse(agent, json)
+    e.is_none()
+}
+
+test "codex is never told to block, approve or rewrite" {
+    provide { std.sys.Host } {
+        let all = vein.protocol.HookDecision { replace_output: .Some("r"), add_context: .Some("c"), deny: .Some("d"), first_line: .None }
+        for name in ["PreToolUse-Bash", "PostToolUse-Bash", "codemode-PostToolUse-Bash"] {
+            let out = reply(codex(name)?, all)
+            assert !out.contains("allow") && !out.contains("block") && !out.contains("updatedInput")
+        }
+    }
+}
+
+test "claude deny names its reason and never allows" {
+    let d = vein.protocol.HookDecision { deny: .Some("answered from the graph"), ..vein.protocol.HookDecision.none() }
+    let pre = r#"{"session_id":"s1","cwd":"C:/fixture/demo","hook_event_name":"PreToolUse","tool_name":"Grep","tool_input":{"pattern":"makeWidget"}}"#
+    let out = reply(parse(.Claude, pre)?, d)
+    assert out.contains(r#""permissionDecision":"deny""#) && out.contains("answered from the graph")
+    assert !out.contains("allow")
+}
+
+test "bad input is refused, not trapped" {
+    assert refused(.Claude, "nope")
+    assert refused(.Codex, r#"{"hook_event_name":"Mystery"}"#)
+    assert refused(.Claude, "{}")
+}
+
+test "a result with bytes that are not text does nothing" {
+    let bad = "{\"session_id\":\"s\",\"cwd\":\"/r\",\"hook_event_name\":\"PostToolUse\",\"tool_name\":\"Bash\",\"tool_input\":{},\"tool_response\":{\"stdout\":\"\\udc00\",\"stderr\":\"\"}}"
+    let parsed: Option<vein.protocol.HookEvent> = try parse(.Claude, bad)
+    let .Some(e) = parsed else { assert false; return }
+    let text = call_of(e)?.text ?? "none"
+    std.bytes.validate_utf8(text)?
+    assert text != "none"
+}
+
+const CODEX_DIR: str = "tests/fixtures/hooks/codex"
+
+fn recorded(dir: str, name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("$dir/$name.json")?
+}
+
+fn read_recorded(agent: vein.protocol.Agent, dir: str, name: str) -> vein.protocol.HookEvent needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, Unsupported } {
+    parse(agent, recorded(dir, name)?)?
+}
+
+fn codex(name: str) -> vein.protocol.HookEvent needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, Unsupported } {
+    read_recorded(.Codex, CODEX_DIR, name)?
+}

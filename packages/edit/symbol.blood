@@ -1,0 +1,196 @@
+namespace vein.edit
+
+/// What to do with a definition found by name.
+@derive(Eq, Show)
+pub enum SymbolAction {
+    Replace { source: str }
+    InsertBefore { source: str }
+    InsertAfter { source: str }
+    Delete
+}
+
+/// The lines of `content`. A line that ends `\r\n` keeps its `\r`, so joining them again
+/// changes no ending.
+fn lines_of(content: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in content.split("\n") {
+        out.push(line.clone())
+    }
+    if content.ends_with("\n") { out.truncate(out.len() - 1) }
+    out
+}
+
+fn joined(content: str, lines: Vec<str>) -> str {
+    let out = std.text.join(lines, "\n")
+    if content.ends_with("\n") && !lines.is_empty() { out.push("\n") }
+    out
+}
+
+/// What a new line needs to end like `neighbour`.
+fn carriage(neighbour: str) -> str {
+    if neighbour.ends_with("\r") { "\r" } else { "" }
+}
+
+fn indent_of(line: str) -> str {
+    let end = loop (i: u64 = 0) {
+        if i >= line.len() || (line.byte(i) != ' ' && line.byte(i) != '\t') { break i }
+        continue(i + 1)
+    }
+    line[0..end].clone()
+}
+
+/// `source` moved to sit at `indent`, keeping its own inner indentation.
+fn reindent(source: str, indent: str) -> Vec<str> {
+    let lines = lines_of(source)
+    let first: u64 = 0
+    let end = lines.len()
+    while first < end && lines[first].trim().is_empty() { first += 1 }
+    while end > first && lines[end - 1].trim().is_empty() { end -= 1 }
+    let common: Option<u64> = .None
+    for i in first..end {
+        if lines[i].trim().is_empty() { continue }
+        let width = indent_of(lines[i]).len()
+        common = .Some(std.num.min(common ?? width, width))
+    }
+    let strip = common ?? 0
+    let out: Vec<str> = []
+    for i in first..end {
+        let line = lines[i].clone()
+        if line.trim().is_empty() {
+            out.push("")
+        } else {
+            out.push("$indent${line[strip..line.len()]}")
+        }
+    }
+    out
+}
+
+fn is_attached(line: str) -> bool {
+    let t = line.trim()
+    t.starts_with("///") || t.starts_with("#[") || t.starts_with("@") || t.starts_with("//")
+        || t.starts_with("/*") || t.starts_with("*") || t.starts_with("# ")
+}
+
+/// The first line (from 0) of the comments and attributes sitting on the definition at `first`.
+fn attached_start(lines: Vec<str>, first: u64) -> u64 {
+    loop (i: u64 = first) {
+        if i == 0 || !is_attached(lines[i - 1]) || lines[i - 1].trim().starts_with("//!") { break i }
+        continue(i - 1)
+    }
+}
+
+/// The one definition called `name`, or `Outer.name` for a member of `Outer`.
+fn find_definition(outline: Vec<vein.grammars.Outline>, name: str, file: str) -> (u64, u64) fails { Refused } {
+    let found: Vec<(u64, u64)> = []
+    for o in outline {
+        if o.name == name { found.push((o.first_line, o.last_line)) }
+    }
+    let parts = name.split(".")
+    if found.is_empty() && parts.len() > 1 {
+        let outer = parts[0].clone()
+        let inner = name[outer.len() + 1..name.len()].clone()
+        for o in outline {
+            if o.name != outer { continue }
+            for m in outline {
+                if m.name == inner && m.first_line >= o.first_line && m.last_line <= o.last_line {
+                    found.push((m.first_line, m.last_line))
+                }
+            }
+        }
+    }
+    if found.is_empty() { fail Refused { what: "$file has no definition named $name" } }
+    if found.len() > 1 {
+        let at: Vec<str> = []
+        for f in found {
+            at.push("${f.0}")
+        }
+        fail Refused { what: "$file has ${found.len()} definitions named $name, at lines ${std.text.join(at, ", ")}; name the outer one too" }
+    }
+    found[0]
+}
+
+/// The file's content after `action` on the definition `target` names. `outline` describes
+/// `content`.
+pub fn apply_symbol_action(content: str, outline: Vec<vein.grammars.Outline>, target: Target, action: SymbolAction) -> str fails { Refused } {
+    let (first_line, last_line) = find_definition(outline, target.name, target.file)?
+    // A byte order mark stays at the front whatever happens to the first line.
+    let mark = if content.starts_with("\u{feff}") { "\u{feff}" } else { "" }
+    let body = content[mark.len()..content.len()].clone()
+    let lines = lines_of(body)
+    if first_line == 0 || last_line > lines.len() || first_line > last_line {
+        fail Refused { what: "the outline does not match ${target.file}" }
+    }
+    let first = first_line - 1
+    let top = attached_start(lines, first)
+    let indent = indent_of(lines[first])
+    let out: Vec<str> = []
+    let before: u64 = match action {
+        .Replace(source) => {
+            // Comments stay unless the new source brings its own.
+            if is_attached(source.trim()) { top } else { first }
+        }
+        .InsertBefore(_) => top,
+        .InsertAfter(_) => last_line,
+        .Delete => top,
+    }
+    for i in 0..before {
+        out.push(lines[i].clone())
+    }
+    // The last line of a file may have no ending, so the line above speaks for it.
+    let cr = if first + 1 < lines.len() || content.ends_with("\n") { carriage(lines[first]) } else if first > 0 { carriage(lines[first - 1]) } else { "" }
+    let after: u64 = match action {
+        .Replace(source) => {
+            for line in reindent(source, indent) {
+                out.push("$line$cr")
+            }
+            // Without a final newline the last line ends without a `\r` too.
+            if last_line == lines.len() && !content.ends_with("\n") {
+                let tail = out.len() - 1
+                out[tail] = out[tail].trim_end().clone()
+            }
+            last_line
+        }
+        .InsertBefore(source) => {
+            for line in reindent(source, indent) {
+                out.push("$line$cr")
+            }
+            out.push(cr.clone())
+            before
+        }
+        .InsertAfter(source) => {
+            // The definition may have been the unterminated last line.
+            let tail = out.len() - 1
+            if !cr.is_empty() && !out[tail].ends_with("\r") { out[tail].push("\r") }
+            out.push(cr.clone())
+            for line in reindent(source, indent) {
+                out.push("$line$cr")
+            }
+            if before == lines.len() && !content.ends_with("\n") {
+                let end = out.len() - 1
+                out[end] = out[end].trim_end().clone()
+            }
+            before
+        }
+        .Delete => {
+            let above: view str = if before == 0 { "" } else { lines[before - 1].trim() }
+            let blank_above = above.is_empty() || above.ends_with(":") || above.ends_with("{")
+            if blank_above && last_line < lines.len() && lines[last_line].trim().is_empty() { last_line + 1 } else { last_line }
+        }
+    }
+    for i in after..lines.len() {
+        out.push(lines[i].clone())
+    }
+    "$mark${joined(content, out)}"
+}
+
+/// Replaces, deletes or adds beside the definition `target` names, in any language with a grammar.
+pub fn edit_symbol(journal: Journal, session: str, target: Target, action: SymbolAction) -> Vec<Change> needs { std.sys.Fs, vein.grammars.TreeSitter } fails { Refused } {
+    let path = vein.lsp.confine(target.root, target.file) catch { vein.lsp.Outside { why } => fail Refused { what: why.clone() } }
+    let .Some(content) = read_file(path)? else { fail Refused { what: "${target.file} does not exist" } }
+    let .Some(language) = vein.grammars.language_for(path) else { fail Refused { what: "there is no grammar for ${target.file}" } }
+    let outline = vein.grammars.outline(language, content) catch {
+        vein.protocol.NotReady { what } => fail Refused { what: "no grammar yet: $what" }
+    }
+    let after = apply_symbol_action(content, outline, target, action)?
+    apply(journal, session, "edit of ${target.name}", target.root, [vein.lsp.Rewrite { file: path, before: .Some(content), after: .Some(after) }])?
+}

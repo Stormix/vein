@@ -1,0 +1,142 @@
+namespace veindev
+
+fn record(task: str, agent: str, side: str, status: str, passed: bool, units: f64) -> RunRecord {
+    RunRecord {
+        task: task.clone(), agent: agent.clone(), side: side.clone(), attempt: 0, status: status.clone(), passed, models: "", effort: "",
+        input: 0, cache_write: 0, cached: 0, output: 0, plan_units: units, wall_ms: 10000, turns: 1, tool_calls: 0, vein_calls: 0,
+        cut_results: 0, asked_again: 0, graph_ms: .None, looked_outside: false,
+    }
+}
+
+test "each pair runs back to back and the side that goes first alternates" {
+    let order = run_order(2, ["claude", "codex"])
+    let seen: Vec<str> = []
+    for p in order { seen.push("${p.task} ${p.agent} ${p.side}") }
+    assert(std.text.join(seen, ", ") == "0 claude with, 0 claude without, 0 codex without, 0 codex with, 1 claude without, 1 claude with, 1 codex with, 1 codex without")
+}
+
+test "plan use per solved task counts failed attempts and leaves out reruns" {
+    let records: Vec<RunRecord> = [
+        record("a", "claude", "with", "ok", true, 100.0),
+        record("b", "claude", "with", "ok", false, 50.0),
+        record("c", "claude", "with", "rate-limited", false, 999.0),
+        record("a", "claude", "without", "ok", true, 160.0),
+        record("b", "claude", "without", "ok", false, 0.0),
+    ]
+    let with_vein = side_of(records, "claude", "with")
+    assert(with_vein == Side { solved: 1, judged: 2, units: 150.0, wall_ms: 20000 })
+    assert(units_per_solved(with_vein) == .Some(150.0))
+    assert(passes_bar(with_vein, side_of(records, "claude", "without")))
+    assert(summary(records).contains("plan units per solved task 150, time per solved task 20 s"))
+    assert(summary(records).contains("c claude with attempt 0: rate-limited"))
+}
+
+test "the bar needs as many tasks solved and no more plan use per solved task" {
+    let base = Side { solved: 2, judged: 3, units: 200.0, wall_ms: 0 }
+    assert(passes_bar(base, base))
+    assert(!passes_bar(Side { units: 201.0, ..base }, base))
+    assert(!passes_bar(Side { solved: 1, units: 10.0, ..base }, base))
+    assert(passes_bar(Side { solved: 3, units: 300.0, ..base }, base))
+    assert(!passes_bar(Side { judged: 2, ..base }, base))
+}
+
+test "real runs need to be allowed, and both allowances run out" {
+    let none: Vec<RunRecord> = []
+    assert(may_spend(none, .Refused).is_some())
+    assert(may_spend(none, .Real).is_none())
+    assert(may_spend(none, .Toy).is_none())
+    let toys: Vec<RunRecord> = []
+    for _ in 0..6 { toys.push(record("toy", "claude", "with", "crash", false, 0.0)) }
+    assert(may_spend(toys, .Toy).is_some())
+    let unstarted: Vec<RunRecord> = []
+    for _ in 0..6 { unstarted.push(RunRecord { turns: 0, ..record("toy", "codex", "with", "crash", false, 0.0) }) }
+    assert(TOY_RUNS_MAX == 6 && may_spend(unstarted, .Toy).is_none())
+    let real: Vec<RunRecord> = []
+    for _ in 0..48 { real.push(record("a", "claude", "with", "ok", true, 1.0)) }
+    assert(REAL_RUNS_MAX == 48 && may_spend(real, .Real).is_some())
+}
+
+test "a crashed run is tried again twice and a finished one never" {
+    let records: Vec<RunRecord> = [record("a", "claude", "with", "crash", false, 0.0), record("a", "claude", "with", "timeout", false, 0.0)]
+    assert(!settled(records, "a", "claude", "with"))
+    records.push(record("a", "claude", "with", "crash", false, 0.0))
+    assert(settled(records, "a", "claude", "with"))
+    assert(settled([record("a", "codex", "with", "ok", false, 0.0)], "a", "codex", "with"))
+}
+
+test "the throwaway claude settings drop the environment block and keep the rest" {
+    let out = claude_settings("{\"env\":{\"ANTHROPIC_AUTH_TOKEN\":\"MARKERSECRET\"},\"apiKeyHelper\":\"MARKERSECRET\",\"model\":\"opus\",\"hooks\":{\"Stop\":[]}}")?
+    assert(out == "{\"model\":\"opus\",\"hooks\":{\"Stop\":[]}}\n")
+}
+
+test "the throwaway codex config keeps only headers and keys that hold no secret" {
+    let config = "model = \"gpt-6-sol\"\napi_key = \"MARKERSECRET\"\n[model_providers.proxy]\nbase_url = \"http://localhost:1\"\nexperimental_bearer_token = \"MARKERSECRET\"\nwire_api = \"responses\"\n[mcp_servers.x]\ncommand = \"node\"\nargs = [\n  \"a.js\",\n]\nenv = { TOKEN = \"MARKERSECRET\" }\n"
+    let out = codex_config(config, "MY_KEY")
+    assert(!out.contains("MARKERSECRET"))
+    assert(out == "model = \"gpt-6-sol\"\n[model_providers.proxy]\nname = \"proxy\"\nenv_key = \"MY_KEY\"\nbase_url = \"http://localhost:1\"\nwire_api = \"responses\"\n[mcp_servers.x]\ncommand = \"node\"\nargs = [\n  \"a.js\",\n]\n")
+}
+
+test "an mcp server without a command is left out with its subtables" {
+    let out = codex_config("[mcp_servers.remote]\nurl = \"MARKERURL\"\n[mcp_servers.remote.env]\nA = \"b\"\n[mcp_servers.local]\ncommand = \"node\"\n[features]\n", "")
+    assert(out == "[mcp_servers.local]\ncommand = \"node\"\n[features]\n")
+}
+
+test "an agent's environment keeps nothing of the program that runs the harness" {
+    assert(dropped("CLAUDECODE") && dropped("CLAUDE_CONFIG_DIR") && dropped("CODEX_HOME") && dropped("VEIN_HOME") && dropped("T3_THREAD"))
+    assert(!dropped("ANTHROPIC_AUTH_TOKEN") && !dropped("PATH"))
+}
+
+test "a claude run's tokens cover every model and calls for cut text are counted" {
+    let stream = "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"id\":\"1\",\"name\":\"Bash\",\"input\":{\"command\":\"big\"}}]}}\n{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"1\",\"content\":\"x [vein: 5 characters left out]\"}]}}\n{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"id\":\"2\",\"name\":\"Bash\",\"input\":{\"command\":\"big\"}},{\"type\":\"tool_use\",\"id\":\"3\",\"name\":\"Read\",\"input\":{\"file_path\":\"C:\\\\run\\\\vein\\\\outputs\\\\1.txt\"}},{\"type\":\"tool_use\",\"id\":\"4\",\"name\":\"Read\",\"input\":{\"file_path\":\"V:/src/repo/a.ts\"}}]}}\n{\"type\":\"result\",\"is_error\":false,\"num_turns\":3,\"modelUsage\":{\"claude-a\":{\"inputTokens\":100,\"outputTokens\":10,\"cacheReadInputTokens\":1000,\"cacheCreationInputTokens\":200},\"claude-b\":{\"inputTokens\":1,\"outputTokens\":0,\"cacheReadInputTokens\":0,\"cacheCreationInputTokens\":0}}}\n"
+    let u = claude_usage(stream, Watched { outputs: "C:/run/vein/outputs", source: "V:/src/repo" })
+    assert(u.input == 101 && u.cache_write == 200 && u.cached == 1000 && u.output == 10)
+    assert(u.units == 426.0)
+    assert(u.turns == 3 && u.tool_calls == 4 && u.cut_results == 1 && u.asked_again == 2)
+    assert(u.looked_outside && u.finished && !u.rate_limited)
+}
+
+test "a codex run adds up its rollout and knows a failed turn" {
+    let rollout = "{\"type\":\"turn_context\",\"payload\":{\"model\":\"gpt-6-sol\"}}\n{\"type\":\"response_item\",\"payload\":{\"type\":\"function_call\",\"name\":\"shell\",\"call_id\":\"c\",\"arguments\":\"{}\"}}\n{\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"total_tokens\":5,\"input_tokens\":1000000,\"cached_input_tokens\":600000,\"output_tokens\":100000},\"last_token_usage\":{\"input_tokens\":1000000,\"cached_input_tokens\":600000,\"output_tokens\":100000}}}}\n"
+    let u = Usage.none()
+    codex_usage(rollout, Watched { outputs: "", source: "" }, mut u)
+    codex_outcome("{\"type\":\"turn.completed\"}\n", mut u)
+    assert(u.input == 400000 && u.cached == 600000 && u.output == 100000 && u.units == 48.0)
+    assert(u.turns == 1 && u.tool_calls == 1 && u.finished)
+    codex_outcome("{\"type\":\"turn.failed\",\"error\":{\"message\":\"429 usage limit\"}}\n", mut u)
+    assert(status_of(u, Ended { timed_out: false, exited_well: false, ms: 0 }) == "rate-limited")
+}
+
+test "a run is ok only when the agent finished and exited well" {
+    let done = Usage { finished: true, ..Usage.none() }
+    assert(status_of(done, Ended { timed_out: false, exited_well: true, ms: 0 }) == "ok")
+    assert(status_of(done, Ended { timed_out: true, exited_well: true, ms: 0 }) == "timeout")
+    assert(status_of(done, Ended { timed_out: false, exited_well: false, ms: 0 }) == "crash")
+    assert(status_of(Usage.none(), Ended { timed_out: false, exited_well: true, ms: 0 }) == "crash")
+}
+
+test "a task copy has the parent's history and not the fix, and its tests grade it" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-live")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let out = tmp.path().clone()
+        let .Some(task) = toy_task(out) else { assert(false); return }
+        let dir = std.path.join(out, "copy")
+        assert(checkout(task.repo, task.parent, dir))
+        assert(!std.sys.Fs.exists(std.path.join(dir, "sum.test.js"))?)
+        assert(git(["-C", dir.clone(), "cat-file", "-e", task.fix.clone()]).is_none())
+        assert(put_tests(task, dir))
+        assert(std.sys.Fs.read_text(std.path.join(dir, "sum.test.js"))?.contains("strictEqual"))
+    }
+}
+
+test "a run without the needed home or with an unknown flag is refused, and toys use cheap models" {
+    assert(live_options(["--out", "o", "--tasks", "t"]).is_none())
+    assert(live_options(["--out", "o", "--toy", "--agent", "claude", "--claude-from", "h", "--nope", "x"]).is_none())
+    let .Some(o) = live_options(["--out", "o", "--toy", "--agent", "codex", "--codex-from", "h"]) else { assert(false); return }
+    assert(o.codex_model == "gpt-6-luna" && !o.allow_real)
+}
+
+test "small codex credit amounts keep three places" {
+    assert(whole(0.03244125) == "0.032")
+    assert(whole(31477.0) == "31477")
+}

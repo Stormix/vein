@@ -1,0 +1,213 @@
+namespace vein.output
+
+/// Which row of the cap table a result falls in.
+@derive(Eq, Show, Copy)
+pub enum Class { Read, Search, Git, Shell, GraphQuery, Script, Find, Navigate, Analyze, Folder, Mcp }
+
+/// A result longer than `cap` characters keeps its first `head` and last `tail` characters.
+@derive(Eq, Show, Copy)
+pub struct Limit {
+    pub cap: u64
+    pub head: u64
+    pub tail: u64
+}
+
+pub const READ_CAP: u64 = 24000
+pub const SEARCH_CAP: u64 = 10000
+pub const GIT_CAP: u64 = 10000
+pub const GIT_HEAD: u64 = 4000
+pub const SHELL_CAP: u64 = 14000
+pub const SHELL_HEAD: u64 = 5000
+pub const GRAPH_CAP: u64 = 12000
+pub const FIND_CAP: u64 = 8000
+pub const FOLDER_CAP: u64 = 6000
+
+/// How many bytes of a result may stay for Codex, leaving room under its 9,500 for the line
+/// that says what was left out.
+pub const CODEX_BODY_BYTES: u64 = 9000
+
+pub fn limit_for(class: Class) -> Limit {
+    match class {
+        .Read => start_only(READ_CAP),
+        .Search => start_only(SEARCH_CAP),
+        .Git => Limit { cap: GIT_CAP, head: GIT_HEAD, tail: GIT_CAP - GIT_HEAD },
+        .Shell => Limit { cap: SHELL_CAP, head: SHELL_HEAD, tail: SHELL_CAP - SHELL_HEAD },
+        .GraphQuery | .Script | .Mcp => start_only(GRAPH_CAP),
+        .Find | .Navigate | .Analyze => start_only(FIND_CAP),
+        .Folder => start_only(FOLDER_CAP),
+    }
+}
+
+fn start_only(cap: u64) -> Limit { Limit { cap, head: cap, tail: 0 } }
+
+/// The row for one tool call, or nothing for results Vein never cuts.
+pub fn class_of(kind: vein.protocol.ToolKind, name: str, command: str) -> Option<Class> {
+    match kind {
+        .Read => .Some(.Read),
+        .Search => .Some(.Search),
+        .List => .Some(.Folder),
+        .Shell => .Some(shell_class(command)),
+        .Mcp => .Some(mcp_class(name)),
+        .Edit | .Write | .Patch | .Other => .None,
+    }
+}
+
+/// A search, a listing or a read is cut like the tool that does the same: from its end, because its
+/// start is what was asked for. A line that does anything else as well keeps both ends.
+fn shell_class(command: str) -> Class {
+    if classify(command) == .Git { return .Git }
+    match only_kind(command) {
+        .Search => .Search,
+        .Listing => .Folder,
+        .Read => .Read,
+        .Git | .Test | .Build | .Other => .Shell,
+    }
+}
+
+/// Vein's own tools have their own rows; every other server's results share one.
+fn mcp_class(name: str) -> Class {
+    if !name.starts_with("mcp__vein__") { return .Mcp }
+    if name.contains("graph") { .GraphQuery }
+    else if name.contains("script") { .Script }
+    else if name.contains("search") { .Search }
+    else if name.contains("find") { .Find }
+    else if name.contains("navigate") { .Navigate }
+    else if name.contains("analyze") { .Analyze }
+    else if name.contains("list") { .Folder }
+    else { .Mcp }
+}
+
+fn tip(class: Class) -> str {
+    match class {
+        .Read => "read a range of lines",
+        .Search => "search one folder or a narrower pattern",
+        .Git => "use -n, --stat or a path",
+        .Shell => "filter the output or narrow the command",
+        .Folder => "list a subfolder",
+        .GraphQuery | .Script | .Find | .Navigate | .Analyze | .Mcp => "ask the tool for less",
+    }
+}
+
+fn char_width(c: u32) -> u64 {
+    if c < 128 { 1 } else if c < 2048 { 2 } else if c < 65536 { 3 } else { 4 }
+}
+
+pub fn char_count(text: str) -> u64 {
+    let n: u64 = 0
+    for _ in text.chars() { n += 1 }
+    n
+}
+
+/// The byte where character number `at` begins.
+fn byte_of_char(text: str, at: u64) -> u64 {
+    let seen: u64 = 0
+    let end: u64 = 0
+    for c in text.chars() {
+        if seen == at { return end }
+        seen += 1
+        end += char_width(c)
+    }
+    text.len()
+}
+
+pub struct Cut {
+    pub head: str
+    pub tail: str
+    /// Characters left out from between them.
+    pub removed: u64
+}
+
+/// The parts of `text` to keep, or nothing when it fits. `max_bytes` shrinks both ends in
+/// proportion, for an agent with a byte limit.
+pub fn cut(text: str, limit: Limit, max_bytes: Option<u64>) -> Option<Cut> {
+    let max = max_bytes ?? std.u64.MAX
+    // A character is at least one byte, so most results are settled without counting.
+    if text.len() <= limit.cap && text.len() <= max { return .None }
+    let total = char_count(text)
+    if total <= limit.cap && text.len() <= max { return .None }
+    let head_end = byte_of_char(text, std.num.min(limit.head, total))
+    let tail_from = byte_of_char(text, total - std.num.min(limit.tail, total))
+    if head_end + (text.len() - tail_from) > max {
+        let head_max = max * limit.head / (limit.head + limit.tail)
+        head_end = text.floor_char_boundary(std.num.min(head_end, head_max))
+        let tail_len = std.num.min(text.len() - tail_from, max - head_max)
+        tail_from = ceil_boundary(text, text.len() - tail_len)
+    }
+    if tail_from < head_end { tail_from = head_end }
+    let head = text[0..head_end].clone()
+    let tail = text[tail_from..text.len()].clone()
+    let removed = total - char_count(head) - char_count(tail)
+    if removed == 0 { return .None }
+    .Some(Cut { head, tail, removed })
+}
+
+fn ceil_boundary(text: str, at: u64) -> u64 {
+    let i = at
+    while i < text.len() && !text.is_char_boundary(i) { i += 1 }
+    i
+}
+
+@derive(Eq, Show, Copy)
+pub struct Options {
+    pub noise: bool
+    pub max_bytes: Option<u64>
+    /// The agent had already cut the result before the hook saw it.
+    pub as_received: bool
+}
+
+fn saved_as(options: Options) -> str {
+    if options.as_received { "Output as received" } else { "Full output" }
+}
+
+/// Removes noise and cuts to the cap. Nothing comes back unless the result, with its note,
+/// is shorter than what there was. `saved` is where the caller will write the text.
+pub fn trim(text: str, class: Class, command: str, options: Options, saved: str) -> Option<str> {
+    let cleaned: Option<str> = if options.noise && (class == .Shell) { denoise(text, classify(command)) } else { .None }
+    let changed = cleaned.is_some()
+    let body = cleaned ?? text.clone()
+    let limit = limit_for(class)
+    let out = ""
+    if cut(body, limit, options.max_bytes) is .Some(c) {
+        out.push(c.head)
+        if !out.is_empty() && !out.ends_with("\n") { out.push("\n") }
+        out.push("[vein: ${c.removed} characters left out. ${saved_as(options)}: $saved. To see less, ${tip(class)}.]")
+        if !c.tail.is_empty() {
+            out.push("\n")
+            out.push(c.tail)
+        }
+    } else {
+        if !changed { return .None }
+        out.push(body)
+        if !out.ends_with("\n") { out.push("\n") }
+        out.push("[vein: noise removed. ${saved_as(options)}: $saved]")
+    }
+    if out.len() >= text.len() { return .None }
+    .Some(out)
+}
+
+/// A list cut at whole entries. The note is kept apart, so it is never taken for an entry.
+pub struct Listed {
+    pub entries: str
+    pub note: str
+}
+
+pub fn trim_list(text: str, class: Class, saved: str) -> Option<Listed> {
+    let limit = limit_for(class)
+    if text.len() <= limit.cap || char_count(text) <= limit.cap { return .None }
+    let entries = ""
+    let used: u64 = 0
+    let left: u64 = 0
+    for line in text.lines() {
+        let size = char_count(line) + 1
+        if left > 0 || used + size > limit.cap + 1 {
+            left += 1
+            continue
+        }
+        if used > 0 { entries.push("\n") }
+        entries.push(line)
+        used += size
+    }
+    let note = "[vein: $left more entries left out. Full output: $saved. To see less, ${tip(class)}.]"
+    if entries.len() + note.len() >= text.len() { return .None }
+    .Some(Listed { entries, note })
+}

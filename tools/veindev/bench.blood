@@ -1,0 +1,44 @@
+namespace veindev
+
+fn percentile(sorted: Vec<u64>, pct: u64) -> u64 {
+    if sorted.is_empty() { return 0 }
+    sorted[std.num.min((sorted.len() * pct) / 100, sorted.len() - 1)]
+}
+
+fn timings(runs: u64, input: str, env: Vec<str>) -> Vec<u64> needs { std.sys.Process, std.sys.Clock } {
+    let out: Vec<u64> = []
+    for _ in 0..runs {
+        let started = std.sys.Clock.now()
+        let ran = vein(["hook", "claude"], input, env)
+        if ran.code == 0 { out.push((std.sys.Clock.now() - started) / 1000) }
+    }
+    out.sort()
+    out
+}
+
+fn report(label: str, runs: u64, sorted: Vec<u64>) needs { std.sys.Stdio } {
+    let median = percentile(sorted, 50)
+    let p95 = percentile(sorted, 95)
+    let worst = percentile(sorted, 100)
+    say("$label: ${sorted.len()}/$runs ok, median ${median / 1000}.${(median % 1000) / 100} ms, p95 ${p95 / 1000}.${(p95 % 1000) / 100} ms, worst ${worst / 1000}.${(worst % 1000) / 100} ms")
+}
+
+/// Wall time of `vein hook claude` as a parent process sees it, with the service up and down.
+pub fn bench(runs: u64) -> bool needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let home = temp_home("bench")
+    let env = env_for(home)
+    let input = std.sys.Fs.read_text(CLAUDE_FIXTURE) ?? ""
+    if vein(["service", "start"], "", env).code != 0 {
+        say("the service did not start")
+        return false
+    }
+    let up = timings(runs, input, env)
+    let stopped = vein(["service", "stop"], "", env).code == 0
+    let down = timings(runs, input, env)
+    report("service up  ", runs, up)
+    report("service down", runs, down)
+    let size = try { std.sys.Fs.stat("dist/vein.exe")?.len } catch { std.sys.IoError { .. } => 0 }
+    say("dist/vein.exe: ${size / 1024} KB")
+    try { std.sys.Fs.remove_tree(home)? } catch { std.sys.IoError { path, .. } => say("could not remove $path") }
+    stopped && up.len() == runs && down.len() == runs
+}

@@ -1,0 +1,238 @@
+namespace vein.replay
+
+const CLAUDE_HOME: str = "tests/fixtures/replay/claude-home"
+const CODEX_HOME: str = "tests/fixtures/replay/codex-home"
+const CLAUDE_FILE: str = "tests/fixtures/replay/claude-home/projects/C--work-MARKERPROJECT/MARKERSESSION.jsonl"
+const CODEX_FILE: str = "tests/fixtures/replay/codex-home/sessions/2026/12/01/rollout-MARKERCODEX.jsonl"
+const DIR: str = "D:/vein"
+
+fn close(a: f64, b: f64) -> bool { a - b < 0.000001 && b - a < 0.000001 }
+
+fn setup(agent: vein.protocol.Agent, rate: Rate) -> Setup {
+    Setup { agent, dir: DIR.clone(), switches: vein.protocol.Settings.defaults(), rate }
+}
+
+/// The length the trimming itself gives the fixture's long shell result.
+fn trimmed_chars(text: str, codex: bool) -> u64 {
+    let saved = vein.output.saved_path(DIR, text, 1800000000000)
+    let options = vein.output.Options { noise: true, max_bytes: if codex { .Some(vein.output.CODEX_BODY_BYTES) } else { .None }, as_received: codex }
+    vein.output.char_count(vein.output.trim(text, .Shell, "echo MARKERCMD", options, saved) ?? "")
+}
+
+fn long_output() -> str {
+    let out = ""
+    for i in 0..200 {
+        if i > 0 { out.push("\n") }
+        let number = "00$i"
+        out.push("MARKEROUT row ${number[number.len() - 3..number.len()]} ")
+        for _ in 0..8 { out.push("abcdefghij") }
+    }
+    out
+}
+
+test "plan use weighs new input, cache writes, cached reads and output as written down" {
+    assert(close(vein.planuse.claude_units(100, 200, 1000, 10), 425.0))
+    assert(close(saved_units(Rate.claude(), 1000.0, 1), 1250.0))
+    assert(close(saved_units(Rate.claude(), 1000.0, 3), 1300.0))
+    assert(close(saved_units(Rate.claude(), 1000.0, 0), 0.0))
+}
+
+test "codex plan use follows the published credit rates and charges cached input once" {
+    let .Some(sol) = vein.planuse.credits_for("gpt-6-sol") else { assert(false); return }
+    assert(close(vein.planuse.codex_units(sol, 1000000, 600000, 100000), 48.0))
+    assert(vein.planuse.credits_for("gpt-6-sol-2026-09-01").is_some())
+    assert(vein.planuse.credits_for("MARKERMODEL").is_none())
+    assert(vein.planuse.credits_for("gpt-6-solar").is_none())
+}
+
+test "a claude session is counted call by call with exact sizes and plan units" {
+    provide { std.sys.Host, vein.grammars.TreeSitter } {
+        let reader = read_claude(text_of(CLAUDE_FILE)?)
+        assert(reader.bad_lines == 1)
+        let seen: Set<u64> = Set.new()
+        let tally = Tally.new()
+        replay_session(setup(.Claude, Rate.claude()), reader.items, mut seen, mut tally)
+        let long = long_output()
+        let cut = trimmed_chars(long, false)
+        assert(long.len() == 19799)
+        assert(cut > vein.output.SHELL_CAP && cut < vein.output.SHELL_CAP + 400)
+        let shell = tally.direct[0]
+        assert(shell.calls == 2)
+        assert(shell.before == 19799 + "short MARKERRESULT".len())
+        assert(shell.after == cut + "short MARKERRESULT".len())
+        assert(shell.touched == 1)
+        // Three requests follow the trimmed result: it is written to the cache once and read twice.
+        let saved = (19799 - cut).to_f64() / 4.0 * (1.25 + 0.025 * 2.0)
+        assert(close(shell.saved, saved))
+        let mcp = tally.direct[7]
+        assert(mcp.calls == 1)
+        assert(mcp.before == "MARKERMCP".len())
+        assert(mcp.after == mcp.before)
+        assert(tally.groups.len() == 1)
+        assert(tally.groups[0].name == "sonnet")
+        assert(close(tally.groups[0].used, 4.0 * 425.0))
+        assert(close(tally.groups[0].saved, saved))
+    }
+}
+
+test "a removed line the next message quotes and a repeated call are counted as possible harm" {
+    provide { std.sys.Host, vein.grammars.TreeSitter } {
+        let reader = read_claude(text_of(CLAUDE_FILE)?)
+        let seen: Set<u64> = Set.new()
+        let tally = Tally.new()
+        replay_session(setup(.Claude, Rate.claude()), reader.items, mut seen, mut tally)
+        assert(tally.harm == Harm { trimmed: 1, quoted: 1, asked_again: 1 })
+    }
+}
+
+test "history copied into a resumed session is counted once" {
+    provide { std.sys.Host, vein.grammars.TreeSitter } {
+        let text = text_of(CLAUDE_FILE)?
+        let seen: Set<u64> = Set.new()
+        let tally = Tally.new()
+        for _ in 0..2 {
+            replay_session(setup(.Claude, Rate.claude()), read_claude(text).items, mut seen, mut tally)
+        }
+        assert(tally.total(.Direct).calls == 3)
+    }
+}
+
+test "codex direct calls are trimmed and script output is counted apart and left alone" {
+    provide { std.sys.Host, vein.grammars.TreeSitter } {
+        let reader = read_codex(text_of(CODEX_FILE)?)
+        let seen: Set<u64> = Set.new()
+        let tally = Tally.new()
+        let rate = Rate { first: reader.rate.input / 1000000.0, again: reader.rate.cached / 1000000.0 }
+        replay_session(setup(.Codex, rate), reader.items, mut seen, mut tally)
+        let cut = trimmed_chars(long_output(), true)
+        assert(cut < vein.protocol.CODEX_TEXT_MAX_BYTES)
+        let direct = tally.total(.Direct)
+        assert(direct.calls == 1)
+        assert(direct.before == 19799)
+        assert(direct.after == cut)
+        let script = tally.total(.Script)
+        assert(script == Row { calls: 1, before: 19799, after: 19799, touched: 0, saved: 0.0 })
+        let inner = tally.total(.Inner)
+        assert(inner.calls == 1)
+        assert(inner.before == 19799)
+        assert(inner.after == cut)
+        assert(tally.harm.trimmed == 1)
+        // Two requests follow the direct result, one the call inside the script.
+        let tokens = (19799 - cut).to_f64() / 4.0
+        assert(close(direct.saved, tokens * (50.0 + 5.0) / 1000000.0))
+        assert(close(inner.saved, tokens * 50.0 / 1000000.0))
+        assert(close(tally.groups[0].used, 96.0))
+        assert(close(tally.groups[0].saved, direct.saved))
+    }
+}
+
+fn read_line(id: str, lines: u64) -> str {
+    let content = ""
+    for i in 0..lines {
+        if i > 0 { content.push("\n") }
+        content.push("fn made_up_function_number_$i() {}")
+    }
+    let asked = "{\"type\":\"assistant\",\"message\":{\"id\":\"m$id\",\"content\":[{\"type\":\"tool_use\",\"id\":\"$id\",\"name\":\"Read\",\"input\":{\"file_path\":\"C:/made/up.rs\"}}]}}\n"
+    let file = "{\"type\":\"text\",\"file\":{\"filePath\":\"C:/made/up.rs\",\"content\":${std.json.encode(content)},\"numLines\":$lines,\"startLine\":1,\"totalLines\":$lines}}"
+    asked.push("{\"type\":\"user\",\"cwd\":\"C:/made\",\"toolUseResult\":$file,\"message\":{\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"$id\",\"content\":\"x\"}]}}\n")
+    asked
+}
+
+fn replay_text(text: str) -> Tally needs { vein.grammars.TreeSitter } {
+    let seen: Set<u64> = Set.new()
+    let tally = Tally.new()
+    replay_session(setup(.Claude, Rate.claude()), read_claude(text).items, mut seen, mut tally)
+    tally
+}
+
+test "a long file read is replayed as the outline the hooks would show" {
+    provide { std.sys.Host, vein.grammars.TreeSitter } {
+        let event = vein.harness.parse(.Claude, read_claude(read_line("a", 600)).items[1].hook_of())?
+        let facts = vein.hooks.Facts.none()
+        outline_facts(event, mut facts)
+        assert(facts.outline.len() == 600)
+        assert(replay_text(read_line("a", 600)).direct[1].touched == 1)
+        assert(replay_text(read_line("a", 300)).direct[1].touched == 0)
+    }
+}
+
+test "reading the same lines twice is replayed as unchanged the second time" {
+    provide { std.sys.Host, vein.grammars.TreeSitter } {
+        let text = read_line("a", 100)
+        text.push(read_line("b", 100))
+        assert(replay_text(text).direct[1].touched == 1)
+        let compacted = read_line("a", 100)
+        compacted.push("{\"type\":\"system\",\"subtype\":\"compact_boundary\"}\n")
+        compacted.push(read_line("b", 100))
+        assert(replay_text(compacted).direct[1].touched == 0)
+    }
+}
+
+test "a line number and a tab are counted before every line a read shows" {
+    assert(numbered_chars("ab\ncd", 9) == 10)
+}
+
+test "nothing a session contains reaches the report, and only the two folders are read" {
+    provide { std.sys.Host, vein.grammars.TreeSitter } {
+        let options = Options { graph: .None, claude_home: .Some(CLAUDE_HOME.clone()), codex_home: .Some(CODEX_HOME.clone()), days: 100000 }
+        let report = run(options, 8640000000000)
+        assert(report.contains("Claude: 1 sessions, 1 unreadable"))
+        assert(report.contains("Codex: 1 sessions, 0 unreadable"))
+        assert(report.contains("shell: 2 calls"))
+        assert(report.contains("mcp: 1 calls"))
+        for marker in ["MARKER", "marker", "abcdefghij", "C:/", "gpt-", "claude-"] {
+            assert(!report.contains(marker))
+        }
+        let missing = Options { graph: .None, claude_home: .Some("Z:/MARKER-nowhere"), codex_home: .None, days: 14 }
+        assert(!run(missing, 8640000000000).contains("MARKER"))
+    }
+}
+
+test "a replay writes nothing, not even the data folder" {
+    provide { std.sys.Host, vein.grammars.TreeSitter } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-replay")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let data = std.path.join(tmp.path(), "data")
+        let before = std.sys.Fs.read(CLAUDE_FILE)?
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("VEIN_HOME", data.clone())])?) } {
+            let options = Options { graph: .None, claude_home: .Some(CLAUDE_HOME.clone()), codex_home: .None, days: 100000 }
+            let report = run(options, 8640000000000)
+            assert(report.contains("1 sessions"))
+        }
+        assert(!std.sys.Fs.exists(data)?)
+        assert(std.sys.Fs.read(CLAUDE_FILE)? == before)
+    }
+}
+
+test "the report gives exact percentages and labels each row with our own words" {
+    assert(tenths(2.25) == "2.3")
+    assert(tenths(0.0 - 1.04) == "-1.0")
+    let tally = Tally.new()
+    tally.direct[0] = Row { calls: 4, before: 2000, after: 1500, touched: 2, saved: 162.5 }
+    tally.harm = Harm { trimmed: 8, quoted: 1, asked_again: 2 }
+    tally.groups.push(Group { name: "opus", used: 1000.0, saved: 25.0 })
+    let report = render(.Claude, tally, 0)
+    assert(report.contains("  shell: 4 calls, 2000 chars -> 1500 (25.0% cut), 2 touched, 162.5 plan units saved\n"))
+    assert(report.contains("plan use saved, opus: 25.0 of 1000.0 units (2.5%)\n"))
+    assert(report.contains("quoted a removed line in 1 (12.5%), asked again in 2 (25.0%)\n"))
+}
+
+test "the command line needs at least one home and refuses unknown flags" {
+    assert(parse_args([]).is_none())
+    assert(parse_args(["--claude-home"]).is_none())
+    assert(parse_args(["--days", "14"]).is_none())
+    assert(parse_args(["--claude-home", "a", "--what", "b"]).is_none())
+    let .Some(o) = parse_args(["--codex-home", "b", "--days", "7"]) else { assert(false); return }
+    assert(o.days == 7)
+}
+
+fn Item.hook_of(item: Item) -> str {
+    match item { .Result(r) => r.hook.clone(), _ => "" }
+}
+
+test "a call inside a script is sized as Codex would have cut it before the hook" {
+    let long = ""
+    for _ in 0..6000 { long.push("abcdefghij") }
+    assert(codex_cut(long).len() == 40000)
+    assert(codex_cut("short") == "short")
+}

@@ -1,0 +1,706 @@
+@import 'tailwindcss';
+@import 'fumadocs-ui/css/neutral.css';
+@import 'fumadocs-ui/css/preset.css';
+@import './tokens.css';
+
+/* Fumadocs in the colors of the site: square, flat, and red only for where you are. */
+@theme {
+  --font-sans: var(--sans);
+  --font-mono: var(--mono);
+  --radius-xs: 0;
+  --radius-sm: 0;
+  --radius-md: 0;
+  --radius-lg: 0;
+  --radius-xl: 0;
+  --radius-2xl: 0;
+  --radius-3xl: 0;
+  --shadow-xs: none;
+  --shadow-sm: none;
+  --shadow-md: none;
+  --shadow-lg: none;
+  --shadow-xl: none;
+  --color-fd-background: #090909;
+  --color-fd-foreground: #f4f0ee;
+  --color-fd-muted: #131212;
+  --color-fd-muted-foreground: #969090;
+  --color-fd-popover: #131212;
+  --color-fd-popover-foreground: #f4f0ee;
+  --color-fd-card: #131212;
+  --color-fd-card-foreground: #f4f0ee;
+  --color-fd-border: #2a2726;
+  --color-fd-primary: #ff5168;
+  --color-fd-primary-foreground: #fff;
+  --color-fd-secondary: #131212;
+  --color-fd-secondary-foreground: #f4f0ee;
+  --color-fd-accent: #1d1b1a;
+  --color-fd-accent-foreground: #f4f0ee;
+  --color-fd-ring: #ff5168;
+  --color-fd-overlay: rgb(9 9 9 / 0.82);
+}
+
+html {
+  color-scheme: dark;
+  scrollbar-color: var(--faint) var(--ground);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+::selection {
+  background: var(--red);
+  color: #fff;
+}
+/* The site has no glass. What lies under a dialog goes dark instead. */
+[class*='backdrop-blur'] {
+  backdrop-filter: none;
+}
+:focus-visible {
+  outline: 2px solid var(--red-text);
+  outline-offset: 3px;
+}
+/* The search field fills its dialog and has the caret. */
+[role='dialog'] input {
+  outline: none;
+  caret-color: var(--red-text);
+}
+.wordmark {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  font-size: 1.75rem;
+  font-weight: 500;
+  letter-spacing: -0.04em;
+  line-height: 1;
+}
+
+/* The next page fades in over this one, and the sidebar seems to stay. */
+@media (prefers-reduced-motion: no-preference) {
+  @view-transition {
+    navigation: auto;
+  }
+  ::view-transition-group(root) {
+    animation-duration: 0.18s;
+  }
+}
+
+/* Sidebar */
+#nd-docs-layout {
+  --fd-sidebar-width: 0px;
+}
+.beside {
+  position: sticky;
+  top: 0;
+  z-index: 20;
+  grid-area: sidebar;
+  display: none;
+  width: var(--fd-sidebar-width);
+  height: 100dvh;
+}
+@media (min-width: 768px) {
+  #nd-docs-layout {
+    --fd-sidebar-width: 264px;
+  }
+  .beside {
+    display: block;
+  }
+}
+@media (min-width: 1100px) {
+  #nd-docs-layout {
+    --fd-sidebar-width: 300px;
+  }
+}
+:is(#nd-sidebar, .drawer) {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  padding: 24px 14px 0;
+  background: var(--lift);
+}
+/* As tall as the capital V, and a little over. */
+.wordmark .logo {
+  width: 27px;
+  height: 27px;
+}
+.names {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  margin-bottom: 18px;
+  padding-left: 12px;
+  color: var(--grey);
+}
+.names .wordmark {
+  color: var(--bone);
+}
+.names .github {
+  align-self: center;
+  margin-left: auto;
+}
+.github {
+  display: grid;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  color: var(--bone);
+  transition: color 0.12s;
+}
+.search {
+  flex: none;
+  height: 42px;
+  padding: 0 8px 0 12px;
+  font-size: 0.9375rem;
+  color: var(--grey);
+  background: var(--ground);
+  border: 0;
+  transition: color 0.12s;
+}
+.search kbd {
+  padding: 1px 5px;
+  font: 0.75rem/1.5 var(--mono);
+  background: var(--chip);
+  border: 0;
+}
+.pages {
+  flex: 1;
+  min-height: 0;
+  padding-bottom: 24px;
+  overflow-y: auto;
+  scrollbar-width: none;
+}
+.group {
+  padding: 26px 12px 8px;
+  font-size: 0.875rem;
+  color: var(--grey);
+}
+.page {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 40px;
+  padding: 8px 12px;
+  font-size: 1rem;
+  line-height: 1.3;
+  color: var(--bone);
+  transition: background-color 0.12s;
+}
+.page svg {
+  flex: none;
+  color: var(--grey);
+  transition: color 0.12s;
+}
+.page[aria-current] {
+  font-weight: 500;
+  color: #fff;
+  background: var(--red);
+}
+.page[aria-current] svg {
+  color: #fff;
+}
+
+/* Red runs out of the open page and down beside its sections. The line sits under the middle of the icon. */
+.sections {
+  --read: 0px;
+  position: relative;
+  padding: 8px 0 6px;
+}
+.sections::before,
+.sections::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 20px;
+  width: 2px;
+}
+.sections::before {
+  bottom: 22px;
+  background: var(--faint);
+}
+.sections::after {
+  height: var(--read);
+  background: var(--red);
+}
+.sections a {
+  display: block;
+  padding: 6px 8px 6px 42px;
+  font-size: 0.9375rem;
+  line-height: 1.35;
+  color: var(--soft);
+  transition: color 0.12s;
+}
+.sections a[data-depth='3'] {
+  padding-left: 56px;
+}
+.sections a[aria-current] {
+  font-weight: 500;
+  color: #fff;
+}
+.license {
+  padding: 14px 12px 20px;
+  font-size: 0.875rem;
+  color: var(--grey);
+}
+.shade {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+  background: var(--color-fd-overlay);
+}
+.drawer {
+  position: fixed;
+  inset: 0 0 0 auto;
+  z-index: 40;
+  width: min(86%, 380px);
+}
+.drawer[data-state='open'] {
+  animation: var(--animate-fd-sidebar-in);
+}
+.drawer[data-state='closed'] {
+  animation: var(--animate-fd-sidebar-out);
+}
+.shade[data-state='open'] {
+  animation: var(--animate-fd-fade-in);
+}
+.shade[data-state='closed'] {
+  animation: var(--animate-fd-fade-out);
+}
+@media (pointer: coarse) {
+  .search kbd {
+    display: none;
+  }
+  .drawer .page {
+    min-height: 46px;
+  }
+  .drawer .sections a {
+    padding-block: 11px;
+  }
+}
+@media (hover: hover) {
+  :is(.names a, .sections a, .search):hover {
+    color: #fff;
+  }
+  .github:hover {
+    color: var(--red-text);
+  }
+  .page:not([aria-current]):hover {
+    background: var(--chip);
+  }
+  .page:hover svg {
+    color: #fff;
+  }
+}
+
+/* On a phone the bar at the top fills with red as you read. */
+#nd-subnav .github {
+  margin-left: auto;
+}
+#nd-subnav {
+  background: var(--ground);
+}
+@supports (animation-timeline: scroll()) {
+  #nd-subnav::after {
+    content: '';
+    position: absolute;
+    inset: auto 0 -1px;
+    height: 2px;
+    background: var(--red);
+    transform-origin: 0 0;
+    /* Not the shorthand: the build would fold the timeline into it, and Chrome drops that. */
+    animation-name: read;
+    animation-timing-function: linear;
+    animation-timeline: scroll(root);
+  }
+  @keyframes read {
+    from {
+      transform: scaleX(0);
+    }
+  }
+}
+
+/* The page */
+html {
+  --soft: #aaa4a2;
+}
+#nd-page {
+  gap: 0;
+  max-width: 948px;
+  padding: clamp(28px, 5vw, 68px) clamp(18px, 4vw, 56px) 96px;
+}
+.title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 14px 32px;
+  margin-bottom: 36px;
+}
+.title h1 {
+  font-size: clamp(2.5rem, 4.4vw, 3.5rem);
+  font-weight: 500;
+  letter-spacing: -0.04em;
+  line-height: 1.1;
+  text-wrap: balance;
+}
+.title p {
+  display: flex;
+  gap: 20px;
+  font-size: 0.9375rem;
+}
+.title :is(button, a) {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 4px 0;
+  color: var(--grey);
+  cursor: pointer;
+  transition: color 0.12s;
+}
+.next {
+  display: grid;
+  gap: 6px;
+  margin-top: 96px;
+  padding-top: 28px;
+  color: var(--grey);
+  border-top: 1px solid var(--color-fd-border);
+}
+.next b {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  font-size: clamp(2rem, 4vw, 2.75rem);
+  font-weight: 500;
+  letter-spacing: -0.03em;
+  line-height: 1.1;
+  color: var(--bone);
+  transition: color 0.12s;
+}
+@media (hover: hover) {
+  .title :is(button, a):hover {
+    color: var(--bone);
+  }
+  .next:hover b {
+    color: var(--red-text);
+  }
+}
+
+/* The text. The repo's own Markdown, so there are no classes to hang these on. */
+.prose {
+  --tw-prose-body: var(--bone);
+  max-width: none;
+  font-size: 1.0625rem;
+  line-height: 1.62;
+}
+/* Astro wraps the text in an <astro-slot>. */
+.prose > astro-slot > :first-child {
+  margin-top: 0;
+}
+.prose > astro-slot > p:first-child {
+  max-width: 27em;
+  font-size: 1.3125rem;
+  line-height: 1.45;
+  color: var(--code-name);
+}
+.prose :is(h2, h3) {
+  /* Clear of the bar Fumadocs keeps at the top of a phone. */
+  scroll-margin-top: calc(var(--fd-docs-row-2, 0px) + 32px);
+  font-weight: 500;
+  letter-spacing: -0.02em;
+  text-wrap: balance;
+}
+.prose h2 {
+  margin: 76px 0 18px;
+  font-size: 2rem;
+  line-height: 1.15;
+}
+.prose h3 {
+  margin: 44px 0 12px;
+  font-size: 1.375rem;
+  line-height: 1.25;
+}
+.anchor {
+  padding: 0 0.3em;
+  text-decoration: none;
+  opacity: 0;
+  transition: opacity 0.12s;
+}
+.anchor::before {
+  content: '#';
+  font-family: var(--mono);
+  font-weight: 400;
+  color: var(--red-text);
+}
+.anchor:focus-visible,
+:is(h2, h3):hover > .anchor {
+  opacity: 1;
+}
+.prose :is(p, li) {
+  max-width: 31em;
+  text-wrap: pretty;
+}
+.prose li::marker {
+  color: var(--grey);
+}
+.prose a:not(.anchor) {
+  font-weight: 400;
+  text-decoration-color: var(--red);
+  text-decoration-thickness: 1px;
+  text-underline-offset: 4px;
+}
+.prose strong {
+  font-weight: 600;
+}
+.code {
+  position: relative;
+  margin: 24px 0;
+}
+.prose pre {
+  margin: 0;
+  padding: 20px 24px;
+  overflow-x: auto;
+  font: 0.875rem/1.75 var(--mono);
+  color: var(--code-name);
+  background: var(--lift);
+  border: 0;
+  scrollbar-width: thin;
+}
+.prose pre code {
+  padding: 0;
+  font: inherit;
+  background: none;
+  border: 0;
+}
+.copy {
+  position: absolute;
+  top: 0;
+  right: 0;
+  min-width: 68px;
+  padding: 11px 14px;
+  font-size: 0.8125rem;
+  color: var(--grey);
+  background: var(--lift);
+  opacity: 0;
+  cursor: pointer;
+  transition:
+    color 0.12s,
+    opacity 0.12s;
+}
+.code:hover .copy,
+.copy:focus-visible {
+  opacity: 1;
+}
+.copy:hover {
+  color: var(--bone);
+}
+@media (hover: none) {
+  .prose pre {
+    padding-top: 40px;
+  }
+  .copy {
+    opacity: 1;
+  }
+}
+@media (scripting: none) {
+  .copy,
+  .title button {
+    display: none;
+  }
+}
+.prose :not(pre) > code {
+  padding: 0.1em 0.34em;
+  font: 0.88em var(--mono);
+  background: var(--chip);
+  border: 0;
+  border-radius: 0;
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
+  overflow-wrap: anywhere;
+}
+.prose :is(h2, h3) > code {
+  padding: 0;
+  background: none;
+}
+.wide {
+  margin: 24px 0;
+  overflow-x: auto;
+  scrollbar-width: thin;
+}
+.wide > svg {
+  display: block;
+  width: 100%;
+  min-width: 620px;
+  height: auto;
+}
+.prose table {
+  display: table;
+  width: 100%;
+  margin: 0;
+  overflow: visible;
+  font-size: 0.9375rem;
+  line-height: 1.5;
+  font-variant-numeric: tabular-nums;
+  background: none;
+  border: 0;
+}
+.prose :is(th, td) {
+  min-width: 96px;
+  padding: 11px 28px 11px 0;
+  text-align: left;
+  vertical-align: top;
+  background: none;
+  border: 0;
+  border-bottom: 1px solid var(--color-fd-border);
+}
+.prose :is(th, td):last-child {
+  padding-right: 0;
+}
+.prose td code {
+  overflow-wrap: break-word;
+}
+.prose th {
+  padding-top: 0;
+  font-size: 0.875rem;
+  font-weight: 400;
+  color: var(--grey);
+}
+.prose td:first-child code {
+  white-space: nowrap;
+}
+.prose td.grey {
+  color: var(--grey);
+}
+
+/* What works: the verdict first, and the output behind it. */
+.prose .result {
+  width: 34%;
+  min-width: 180px;
+}
+.result summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  cursor: pointer;
+  list-style: none;
+}
+.result summary::-webkit-details-marker {
+  display: none;
+}
+.result summary::after {
+  content: '';
+  width: 6px;
+  height: 6px;
+  border: solid var(--grey);
+  border-width: 0 1.5px 1.5px 0;
+  transform: translateY(-2px) rotate(45deg);
+  transition: transform 0.15s var(--ease-out);
+}
+.result details[open] summary::after {
+  transform: translateY(1px) rotate(225deg);
+}
+.result summary:hover::after {
+  border-color: var(--red-text);
+}
+.result samp {
+  display: block;
+  margin: 8px 0 4px;
+  font: 400 0.8125rem/1.6 var(--mono);
+  color: var(--grey);
+  overflow-wrap: anywhere;
+}
+
+/* The way in */
+.home {
+  min-height: 100svh;
+  padding: 26px var(--edge) 80px;
+}
+.home header {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+}
+.home header .search {
+  margin-left: auto;
+  background: var(--lift);
+}
+.home .search {
+  width: min(260px, 60vw);
+}
+.map {
+  position: relative;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: center;
+  min-height: calc(100svh - 190px);
+  margin-top: 24px;
+}
+.map svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+  pointer-events: none;
+}
+.map path {
+  fill: none;
+  stroke: #46413f;
+  stroke-width: 1.25;
+}
+.map .flow {
+  stroke: var(--red);
+  stroke-width: 2.25;
+  stroke-dasharray: 1;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .map .flow {
+    animation: flow 0.42s var(--ease-out);
+  }
+  @keyframes flow {
+    from {
+      stroke-dashoffset: 1;
+    }
+  }
+}
+.map h1 {
+  justify-self: start;
+  font-size: clamp(4rem, 11vw, 9.5rem);
+  font-weight: 500;
+  letter-spacing: -0.04em;
+  line-height: 0.9;
+}
+.map a {
+  display: grid;
+  gap: 2px;
+  padding: clamp(6px, 1svh, 12px) 0;
+  color: var(--grey);
+}
+.map .apart {
+  margin-top: 28px;
+}
+.map b {
+  justify-self: start;
+  font-size: clamp(1.625rem, min(2.8vw, 4.3svh), 2.75rem);
+  font-weight: 500;
+  letter-spacing: -0.03em;
+  line-height: 1.15;
+  color: var(--bone);
+  transition: color 0.15s;
+}
+.map [data-near] b {
+  color: var(--red-text);
+}
+@media (max-width: 900px) {
+  .map {
+    grid-template-columns: minmax(0, 1fr);
+    align-content: start;
+    margin-top: 48px;
+  }
+  .map h1 {
+    font-size: 4.5rem;
+  }
+  .map svg {
+    display: none;
+  }
+  .map ul {
+    padding-top: 40px;
+  }
+  .map [data-near] b {
+    color: var(--bone);
+  }
+}

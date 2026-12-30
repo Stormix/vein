@@ -1,0 +1,16 @@
+---
+import { COMPARISONS, compareUrl } from '../data/compare';
+import { DOCS } from '../lib/docs';
+import { GitHub } from './GitHub';
+import { Logo } from './Logo';
+---
+
+<footer>
+  <Logo />
+  <nav aria-label="More about Vein">
+    <p>{DOCS.map(({ id, title }) => <a href={`/docs/${id}/`}>{title}</a>)}</p>
+    <p>{COMPARISONS.map(({ id, name }) => <a href={compareUrl(id)}>Vein or {name}?</a>)}</p>
+  </nav>
+  <span>AGPL-3.0. Written in Blood.</span>
+  <GitHub />
+</footer>

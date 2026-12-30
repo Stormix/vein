@@ -1,0 +1,548 @@
+namespace vein.lsp
+
+/// Which extraction to do with a selection.
+@derive(Eq, Show, Copy)
+pub enum Extract { Function, Variable }
+
+/// A part of a file, from `start` up to but not including `end`.
+@derive(std.Json, Eq, Show)
+pub struct Selection {
+    pub file: str
+    pub start: Location
+    pub end: Location
+}
+
+/// Where a symbol is, with `name_at` on its name.
+@derive(std.Json, Eq, Show)
+pub struct SymbolSpan {
+    pub name_at: Location
+    pub first_line: u64
+    pub last_line: u64
+    /// Byte columns, from 1, where it starts on `first_line` and ends on `last_line`.
+    pub first_column: u64
+    pub last_column: u64
+}
+
+fn text_edits(mut list: std.json.Cursor) -> Vec<TextEdit> fails { std.json.Bad } {
+    let out: Vec<TextEdit> = []
+    loop {
+        let .Some(e) = list.next_elem()? else { break }
+        let range = e.field("range")?
+        let start = range.field("start")?
+        let end = range.field("end")?
+        out.push(TextEdit {
+            start_line: start.field("line")?.as_u64()?,
+            start_char: start.field("character")?.as_u64()?,
+            end_line: end.field("line")?.as_u64()?,
+            end_char: end.field("character")?.as_u64()?,
+            text: e.field("newText")?.as_str()?,
+        })
+    }
+    out
+}
+
+fn document_step(change: std.json.Cursor) -> Step fails { std.json.Bad } {
+    let kind = change.str_or("kind", "")?
+    if kind == "create" {
+        .Create(uri_path(change.field("uri")?.as_str()?))
+    } else if kind == "delete" {
+        .Delete(uri_path(change.field("uri")?.as_str()?))
+    } else if kind == "rename" {
+        .Rename { from: uri_path(change.field("oldUri")?.as_str()?), to: uri_path(change.field("newUri")?.as_str()?) }
+    } else {
+        let file = uri_path(change.field("textDocument")?.field("uri")?.as_str()?)
+        let edits = change.field("edits")?
+        .Edit { file, edits: text_edits(mut edits)? }
+    }
+}
+
+fn add_steps(edit: std.json.Cursor, mut out: Vec<Step>) fails { std.json.Bad } {
+    if edit.opt_field("documentChanges")? is .Some(changes) {
+        let list = changes
+        loop {
+            let .Some(change) = list.next_elem()? else { break }
+            out.push(document_step(change)?)
+        }
+    } else if edit.opt_field("changes")? is .Some(by_uri) {
+        let map = by_uri
+        loop {
+            let .Some(field) = map.next_field()? else { break }
+            let uri = std.text.from_utf8_slice(field.key_raw) ?? ""
+            let value = field.value
+            let edits = text_edits(mut value)?
+            if !edits.is_empty() { out.push(.Edit { file: uri_path(uri), edits }) }
+        }
+    }
+}
+
+/// The steps of one `WorkspaceEdit` given as JSON.
+fn steps_of(json: str) -> Vec<Step> fails { Unavailable } {
+    let out: Vec<Step> = []
+    if json == "null" { return out }
+    let bytes = std.bytes.of_str(json)
+    try { add_steps(std.json.Cursor.new(bytes.view_of()), mut out)? } catch {
+        std.json.Bad { .. } => fail bad_json(),
+    }
+    out
+}
+
+struct Action {
+    title: str
+    kind: str
+    /// The inline `edit`, as JSON, empty for none.
+    edit: str
+    /// The command's name, empty for none, and its first argument as JSON.
+    command: str
+    arguments: str
+}
+
+fn raw_or_empty(c: Option<std.json.Cursor>) -> str fails { std.json.Bad, Unavailable } {
+    match c {
+        .Some(v) => utf8(v.raw()?)?,
+        .None => "",
+    }
+}
+
+fn parse_action(a: std.json.Cursor) -> Action fails { std.json.Bad, Unavailable } {
+    let title = a.str_or("title", "")?
+    let kind = a.str_or("kind", "")?
+    let edit = raw_or_empty(a.opt_field("edit")?)?
+    let command = a.opt_field("command")?
+    // A plain `Command` has its name where a `CodeAction` has the whole command object.
+    let (name, arguments): (str, str) = match command {
+        .Some(c) => if c.kind()? is .Str {
+            (c.as_str()?, raw_or_empty(a.opt_field("arguments")?)?)
+        } else {
+            (c.str_or("command", "")?, raw_or_empty(c.opt_field("arguments")?)?)
+        },
+        .None => ("", ""),
+    }
+    Action { title, kind, edit, command: name, arguments }
+}
+
+struct Where {
+    path: str
+    range: str
+    diagnostics: str
+    /// Kinds to ask for as a JSON array, empty for all.
+    only: str
+}
+
+fn code_actions(mut s: Session, mut io: std.sys.IoChild, at: Where, until: u64) -> Vec<Action> needs { std.sys.Clock, std.tasks.Tasks } fails { Unavailable } {
+    let only = if at.only.is_empty() { "" } else { ",\"only\":${at.only}" }
+    let params = "{\"textDocument\":${document(at.path)},\"range\":${at.range},\"context\":{\"diagnostics\":[${at.diagnostics}]$only}}"
+    let result = ask(mut s, mut io, "textDocument/codeAction", params, until)?
+    let out: Vec<Action> = []
+    if result == "null" { return out }
+    let bytes = std.bytes.of_str(result)
+    try {
+        let list = std.json.Cursor.new(bytes.view_of())
+        loop {
+            let .Some(a) = list.next_elem()? else { break }
+            if a.opt_field("disabled")?.is_none() { out.push(parse_action(a)?) }
+        }
+    } catch {
+        std.json.Bad { .. } => fail bad_json(),
+        e => fail e,
+    }
+    out
+}
+
+/// What an action changes: its inline edit, then whatever its command asks the client to apply.
+fn run_action(mut s: Session, mut io: std.sys.IoChild, action: Action, until: u64) -> Vec<Step> needs { std.sys.Clock, std.tasks.Tasks } fails { Unavailable } {
+    let steps = if action.edit.is_empty() { Vec.new() } else { steps_of(action.edit)? }
+    if !action.command.is_empty() {
+        s.applied = []
+        let name = std.json.encode(action.command.clone())
+        let arguments = if action.arguments.is_empty() { "[]" } else { action.arguments.clone() }
+        let _ = ask(mut s, mut io, "workspace/executeCommand", "{\"command\":$name,\"arguments\":$arguments}", until)?
+        for edit in s.applied {
+            for step in steps_of(edit)? {
+                steps.push(step.clone())
+            }
+        }
+        s.applied = []
+    }
+    steps
+}
+
+fn range_json(start_line: u64, start_char: u64, end_line: u64, end_char: u64) -> str {
+    "{\"start\":{\"line\":$start_line,\"character\":$start_char},\"end\":{\"line\":$end_line,\"character\":$end_char}}"
+}
+
+/// The published diagnostic that `problem` came from.
+fn find_diagnostic(s: Session, path: str, problem: Problem) -> Option<(str, str)> {
+    let .Some(published) = s.published.get_view(path_key(path)) else { return .None }
+    for d in published.items {
+        if d.problem.at.line == problem.at.line && d.problem.message == problem.message {
+            let range = range_json(d.problem.at.line - 1, d.start_char, d.end_line, d.end_char)
+            return .Some((range, d.raw.clone()))
+        }
+    }
+    .None
+}
+
+fn do_fixes(mut s: Session, mut io: std.sys.IoChild, problem: Problem, until: u64) -> Vec<Fix> needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { Unavailable } {
+    let path = full_path(s.root, problem.at.file)
+    let _ = sync(mut s, mut io, path)?
+    wait_loaded(mut s, mut io, until)?
+    let _ = wait_settled(mut s, mut io, [path.clone()], until)?
+    let out: Vec<Fix> = []
+    let .Some(found) = find_diagnostic(s, path, problem) else { return out }
+    let at = Where { path: path.clone(), range: found.0.clone(), diagnostics: found.1.clone(), only: "[\"quickfix\"]" }
+    for action in code_actions(mut s, mut io, at, until)? {
+        // Running a command would change the server's state just to list it.
+        let steps = if action.edit.is_empty() { Vec.new() } else { steps_of(action.edit)? }
+        out.push(Fix { title: action.title.clone(), steps })
+    }
+    out
+}
+
+/// The server's quick fixes for a problem reported by `diagnostics`.
+pub fn quick_fixes(mut pool: Pool, root: str, problem: Problem, budget_ms: u64) -> Vec<Fix> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { Unavailable } {
+    let link = acquire(mut pool, root, problem.at.file, budget_ms)?
+    let r = try do_fixes(mut pool.slots[link.slot].session, mut link.io, problem, link.until)
+    release(mut pool, move link)
+    r?
+}
+
+fn do_rename(mut s: Session, mut io: std.sys.IoChild, at: Location, new_name: str, also_open: Vec<str>, until: u64) -> Vec<Step> needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { Unavailable } {
+    let path = full_path(s.root, at.file)
+    let files: Vec<str> = [path.clone()]
+    for f in also_open {
+        if language_of(f) == language_of(path) { files.push(f.clone()) }
+    }
+    prepare(mut s, mut io, files, until)?
+    let name = std.json.encode(new_name.clone())
+    let params = "{\"textDocument\":${document(path)},\"position\":${position(path, at)},\"newName\":$name}"
+    let content = read_or_none(path) ?? ""
+    let cursor = at.column - 1
+    let line = line_at(content, at.line - 1)
+    let old = word_around(line, line.floor_char_boundary(std.num.min(cursor, line.len())), line.floor_char_boundary(std.num.min(cursor, line.len())))
+    let steps = steps_of(ask(mut s, mut io, "textDocument/rename", params, until)?)?
+    if old.is_empty() { fail Unavailable.Failed { what: "there is no name at that place" } }
+    for step in steps {
+        if step is .Edit { file, edits } {
+            let .Some(text) = read_or_none(file) else { fail Unavailable.Failed { what: "$file is missing or not UTF-8 text" } }
+            expect_name(file, text, edits, old)?
+        }
+    }
+    steps
+}
+
+pub fn rename(mut pool: Pool, root: str, at: Location, new_name: str, also_open: Vec<str>, budget_ms: u64) -> Vec<Step> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { Unavailable } {
+    let link = acquire(mut pool, root, at.file, budget_ms)?
+    let r = try do_rename(mut pool.slots[link.slot].session, mut link.io, at, new_name, also_open, link.until)
+    release(mut pool, move link)
+    r?
+}
+
+fn whole_file(path: str) -> str needs { std.sys.Fs } {
+    let content = read_or_none(path) ?? ""
+    let lines = content.split("\n")
+    let last = lines.len() - 1
+    range_json(0, 0, last, utf16_column(lines[last], lines[last].len()))
+}
+
+fn do_organize(mut s: Session, mut io: std.sys.IoChild, file: str, until: u64) -> Vec<Step> needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { Unavailable } {
+    let path = full_path(s.root, file)
+    prepare(mut s, mut io, [path.clone()], until)?
+    // Its code action only sorts. The command also removes unused imports.
+    if s.spec.name == "typescript-language-server" {
+        let file_json = std.json.encode(path.clone())
+        let command = Action { title: "", kind: "", edit: "", command: "_typescript.organizeImports", arguments: "[$file_json]" }
+        return run_action(mut s, mut io, command, until)?
+    }
+    let rust = language_of(path) == .Some("rust")
+    if rust {
+        // Unused imports are known only once the file has been checked.
+        let _ = wait_settled(mut s, mut io, [path.clone()], until)?
+    }
+    let at = Where { path: path.clone(), range: whole_file(path), diagnostics: "", only: if rust { "" } else { "[\"source.organizeImports\"]" } }
+    for action in code_actions(mut s, mut io, at, until)? {
+        let wanted = if rust { action.title.contains("unused import") } else { action.kind.starts_with("source.organizeImports") }
+        if wanted { return run_action(mut s, mut io, action, until)? }
+    }
+    []
+}
+
+/// What organizing the imports of `file` would change. For Rust that is removing unused ones.
+pub fn organize_imports(mut pool: Pool, root: str, file: str, budget_ms: u64) -> Vec<Step> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { Unavailable } {
+    let link = acquire(mut pool, root, file, budget_ms)?
+    let r = try do_organize(mut pool.slots[link.slot].session, mut link.io, file, link.until)
+    release(mut pool, move link)
+    r?
+}
+
+fn extraction_rank(extract: Extract, title: str) -> u64 {
+    match extract {
+        .Function => {
+            if title.starts_with("Extract into function") { 2 }
+            else if title.starts_with("Extract to function in module scope") { 3 }
+            else if title.starts_with("Extract to function") || title.starts_with("Extract to method") { 1 }
+            else { 0 }
+        }
+        .Variable => {
+            if title.starts_with("Extract into variable") { 3 }
+            else if title.starts_with("Extract to constant in enclosing scope") { 3 }
+            else if title.starts_with("Extract to constant") { 1 }
+            else { 0 }
+        }
+    }
+}
+
+fn selection_range(path: str, selection: Selection) -> str needs { std.sys.Fs } {
+    "{\"start\":${position(path, selection.start)},\"end\":${position(path, selection.end)}}"
+}
+
+fn names_in(content: str) -> Set<str> {
+    let out: Set<str> = Set.new()
+    let start: u64 = 0
+    for i in 0..=content.len() {
+        if i < content.len() && is_name_byte(content.byte(i)) { continue }
+        if i > start { let _ = out.insert(content[start..i].clone()) }
+        start = i + 1
+    }
+    out
+}
+
+/// How often `keyword name` declares something in `content`.
+fn declarations(content: str) -> Map<str, u64> {
+    let out: Map<str, u64> = Map.new()
+    let previous: str = ""
+    loop (i: u64 = 0, start: u64 = 0) {
+        let inside = i < content.len() && is_name_byte(content.byte(i))
+        if !inside {
+            if i > start {
+                let word = content[start..i].clone()
+                let declares = previous == "function" || previous == "fn" || previous == "const" || previous == "let" || previous == "mut"
+                if declares && word != "mut" && word != "fn" && word != "function" { out.insert(word.clone(), (out.lookup(word) ?? 0) + 1) }
+                previous = word
+            }
+            if i >= content.len() { break }
+            continue(i + 1, i + 1)
+        }
+        continue(i + 1, start)
+    }
+    out
+}
+
+/// The line (from 1), byte column and name of what an extraction declared: the first line declaring
+/// a name more often than before. A function's own locals are declared again inside it, so an extracted
+/// function is looked for by its keyword only.
+fn declared_at(before: str, after: str, extract: Extract) -> Option<(u64, u64, str)> {
+    let old = declarations(before)
+    let new = declarations(after)
+    let lines = after.split("\n")
+    let keywords: Vec<str> = match extract {
+        .Function => ["function ", "fn "],
+        .Variable => ["const ", "let ", "mut "],
+    }
+    for i in 0..lines.len() {
+        for keyword in keywords {
+            let found: Option<u64> = try lines[i].find(keyword)
+            let .Some(at) = found else { continue }
+            let from = at + keyword.len()
+            let to = from
+            while to < lines[i].len() && is_name_byte(lines[i].byte(to)) { to += 1 }
+            let name = lines[i][from..to].clone()
+            if (new.lookup(name) ?? 0) > (old.lookup(name) ?? 0) { return .Some((i + 1, from + 1, name)) }
+        }
+    }
+    .None
+}
+
+/// Shows the server `text` for `path` without writing it. The next `sync` puts the disk's text back.
+fn overlay(mut s: Session, mut io: std.sys.IoChild, path: str, text: str) needs { std.sys.Clock, std.tasks.Tasks } fails { Unavailable } {
+    let key = path_key(path)
+    let .Some(doc) = s.docs.lookup(key) else { fail Unavailable.Failed { what: "$path is not open" } }
+    let version = doc.version + 1
+    let hash = std.hash.xxh64(std.bytes.of_str(text).view_of(), 0)
+    s.docs.insert(key, Doc { path: doc.path.clone(), version, hash, sent_seq: s.seq, sent_at: s.now(), sent_checks: s.checks })
+    let encoded = std.json.encode(text.clone())
+    let uri = std.json.encode(to_uri(path))
+    notify(mut s, mut io, "textDocument/didChange", "{\"textDocument\":{\"uri\":$uri,\"version\":$version},\"contentChanges\":[{\"text\":$encoded}]}")?
+}
+
+/// The text of the one file `steps` edit, after them. Refuses an extraction that reaches further.
+fn edited_text(path: str, before: str, steps: Vec<Step>) -> str fails { Unavailable } {
+    let text = before.clone()
+    for step in steps {
+        let .Edit { file, edits } = step else { fail Unavailable.Failed { what: "the server's edit does more than change $path" } }
+        if path_key(file) != path_key(path) { fail Unavailable.Failed { what: "the server's edit reaches another file, $file" } }
+        text = apply_edits(text, edits)?
+    }
+    text
+}
+
+fn do_extract(mut s: Session, mut io: std.sys.IoChild, selection: Selection, extract: Extract, name: str, until: u64) -> Vec<Step> needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { Unavailable } {
+    let path = full_path(s.root, selection.file)
+    prepare(mut s, mut io, [path.clone()], until)?
+    let at = Where { path: path.clone(), range: selection_range(path, selection), diagnostics: "", only: "[\"refactor\"]" }
+    let actions = code_actions(mut s, mut io, at, until)?
+    let best: Option<u64> = .None
+    let rank: u64 = 0
+    for i in 0..actions.len() {
+        let r = extraction_rank(extract, actions[i].title)
+        if r > rank {
+            rank = r
+            best = .Some(i)
+        }
+    }
+    let .Some(i) = best else { fail Unavailable.Failed { what: "${s.spec.name} cannot extract that selection" } }
+    let before = read_or_none(path) ?? ""
+    if names_in(before).contains(name) { fail Unavailable.Failed { what: "$name is already used in ${selection.file}; choose another name" } }
+    let middle = edited_text(path, before, run_action(mut s, mut io, actions[i], until)?)?
+    let .Some(declared) = declared_at(before, middle, extract) else { fail Unavailable.Failed { what: "the server's new name could not be found" } }
+    let done = middle.clone()
+    if declared.2 != name {
+        overlay(mut s, mut io, path, middle)?
+        let line = line_at(middle, declared.0 - 1)
+        let character = utf16_column(line, declared.1 - 1)
+        let new_name = std.json.encode(name.clone())
+        let row = declared.0 - 1
+        let params = "{\"textDocument\":${document(path)},\"position\":{\"line\":$row,\"character\":$character},\"newName\":$new_name}"
+        let renames = steps_of(ask(mut s, mut io, "textDocument/rename", params, until)?)?
+        for step in renames {
+            if step is .Edit { file, edits } { expect_name(file, middle, edits, declared.2)? }
+        }
+        done = edited_text(path, middle, renames)?
+        let _ = sync(mut s, mut io, path)?
+    }
+    let lines = before.split("\n")
+    let last = lines.len() - 1
+    let whole = TextEdit { start_line: 0, start_char: 0, end_line: last, end_char: utf16_column(lines[last], lines[last].len()), text: done }
+    [Step.Edit { file: path, edits: [whole] }]
+}
+
+/// What extracting `selection` into a function or variable called `name` would change.
+pub fn extract(mut pool: Pool, root: str, selection: Selection, kind: Extract, name: str, budget_ms: u64) -> Vec<Step> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { Unavailable } {
+    let link = acquire(mut pool, root, selection.file, budget_ms)?
+    let r = try do_extract(mut pool.slots[link.slot].session, mut link.io, selection, kind, name, link.until)
+    release(mut pool, move link)
+    r?
+}
+
+fn do_move_symbol(mut s: Session, mut io: std.sys.IoChild, selection: Selection, target: str, until: u64) -> Vec<Step> needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { Unavailable } {
+    let path = full_path(s.root, selection.file)
+    let to = full_path(s.root, target)
+    prepare(mut s, mut io, [path.clone(), to.clone()], until)?
+    let at = Where { path: path.clone(), range: selection_range(path, selection), diagnostics: "", only: "[\"refactor.move\"]" }
+    for action in code_actions(mut s, mut io, at, until)? {
+        if !action.title.starts_with("Move to file") { continue }
+        // The server leaves the choice of file to the client, as an extra argument to the command.
+        let args = action.arguments.trim().clone()
+        if !args.ends_with("}]") { break }
+        let file = std.json.encode(to.clone())
+        let with_target = "${args[0..args.len() - 2]},\"interactiveRefactorArguments\":{\"targetFile\":$file}}]"
+        let chosen = Action { title: action.title.clone(), kind: action.kind.clone(), edit: "", command: action.command.clone(), arguments: with_target }
+        return run_action(mut s, mut io, chosen, until)?
+    }
+    fail Unavailable.Failed { what: "${s.spec.name} cannot move that symbol" }
+}
+
+/// What moving the top-level declaration covered by `selection` into `target` would change.
+/// Only the TypeScript server offers this.
+pub fn move_symbol(mut pool: Pool, root: str, selection: Selection, target: str, budget_ms: u64) -> Vec<Step> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { Unavailable } {
+    let link = acquire(mut pool, root, selection.file, budget_ms)?
+    let r = try do_move_symbol(mut pool.slots[link.slot].session, mut link.io, selection, target, link.until)
+    release(mut pool, move link)
+    r?
+}
+
+fn do_rename_file(mut s: Session, mut io: std.sys.IoChild, from: str, to: str, until: u64) -> Vec<Step> needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { Unavailable } {
+    let old = full_path(s.root, from)
+    let new = full_path(s.root, to)
+    prepare(mut s, mut io, [old.clone()], until)?
+    let old_uri = std.json.encode(to_uri(old))
+    let new_uri = std.json.encode(to_uri(new))
+    let params = "{\"files\":[{\"oldUri\":$old_uri,\"newUri\":$new_uri}]}"
+    let steps = steps_of(ask(mut s, mut io, "workspace/willRenameFiles", params, until)?)?
+    let moved = false
+    for step in steps {
+        if step is .Rename { .. } { moved = true }
+    }
+    if !moved { steps.push(.Rename { from: old, to: new }) }
+    steps
+}
+
+/// The import updates and the move itself for renaming a file.
+pub fn rename_file(mut pool: Pool, root: str, from: str, to: str, budget_ms: u64) -> Vec<Step> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { Unavailable } {
+    let link = acquire(mut pool, root, from, budget_ms)?
+    let r = try do_rename_file(mut pool.slots[link.slot].session, mut link.io, from, to, link.until)
+    release(mut pool, move link)
+    r?
+}
+
+@derive(Copy)
+struct Found {
+    name_line: u64
+    name_char: u64
+    start_line: u64
+    start_char: u64
+    end_line: u64
+    end_char: u64
+}
+
+fn collect_symbols(mut list: std.json.Cursor, name: str, mut out: Vec<Found>) fails { std.json.Bad } {
+    loop {
+        let .Some(e) = list.next_elem()? else { break }
+        if e.str_or("name", "")? == name {
+            let range = if e.opt_field("range")? is .Some(r) { r } else { e.field("location")?.field("range")? }
+            let pick = if e.opt_field("selectionRange")? is .Some(r) { r } else { range }
+            let at = pick.field("start")?
+            let start = range.field("start")?
+            let end = range.field("end")?
+            out.push(Found {
+                name_line: at.field("line")?.as_u64()?,
+                name_char: at.field("character")?.as_u64()?,
+                start_line: start.field("line")?.as_u64()?,
+                start_char: start.field("character")?.as_u64()?,
+                end_line: end.field("line")?.as_u64()?,
+                end_char: end.field("character")?.as_u64()?,
+            })
+        }
+        if e.opt_field("children")? is .Some(children) {
+            let inner = children
+            collect_symbols(mut inner, name, mut out)?
+        }
+    }
+}
+
+fn do_symbol(mut s: Session, mut io: std.sys.IoChild, file: str, name: str, until: u64) -> SymbolSpan needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { Unavailable } {
+    let path = full_path(s.root, file)
+    prepare(mut s, mut io, [path.clone()], until)?
+    let result = ask(mut s, mut io, "textDocument/documentSymbol", "{\"textDocument\":${document(path)}}", until)?
+    let found: Vec<Found> = []
+    let bytes = std.bytes.of_str(result)
+    try {
+        let list = std.json.Cursor.new(bytes.view_of())
+        if list.kind()? is .Array { collect_symbols(mut list, name, mut found)? }
+    } catch {
+        std.json.Bad { .. } => fail bad_json(),
+    }
+    if found.is_empty() { fail Unavailable.Failed { what: "no symbol named $name in $file" } }
+    if found.len() > 1 { fail Unavailable.Failed { what: "$file has ${found.len()} symbols named $name" } }
+    let content = read_or_none(path) ?? ""
+    let f = found[0]
+    // `clangd` and others may start the range at the name; the name is always inside it.
+    let name_text = line_at(content, f.name_line)
+    let name_column = byte_column(name_text, f.name_char)
+    let after = name_text[name_column..name_text.len()].clone()
+    let skip = try { after.find(name)? } catch { std.NotFound { .. } => 0 }
+    SymbolSpan {
+        name_at: Location { file: short_path(s.root, path), line: f.name_line + 1, column: name_column + skip + 1 },
+        first_line: f.start_line + 1,
+        last_line: f.end_line + 1,
+        first_column: byte_column(line_at(content, f.start_line), f.start_char) + 1,
+        last_column: byte_column(line_at(content, f.end_line), f.end_char) + 1,
+    }
+}
+
+/// Where the only symbol called `name` in `file` is.
+pub fn symbol(mut pool: Pool, root: str, file: str, name: str, budget_ms: u64) -> SymbolSpan needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { Unavailable } {
+    let link = acquire(mut pool, root, file, budget_ms)?
+    let r = try do_symbol(mut pool.slots[link.slot].session, mut link.io, file, name, link.until)
+    release(mut pool, move link)
+    r?
+}

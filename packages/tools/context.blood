@@ -1,0 +1,124 @@
+namespace vein.tools
+
+// What the service gives a tool call. It keeps one `Host` for its whole life, builds a `Context` for
+// each call and passes both to `serve_in`, with the database and the language servers it holds:
+// on Windows nothing else can open the database while the service has it. Tools run without an
+// embedding model.
+
+/// One call's facts.
+pub struct Context {
+    /// The project's root folder: the Git top level of the request's `cwd`.
+    pub root: str
+    /// A copy of the project's graph; `.None` while it is being built, or when `wants_graph` said no.
+    pub graph: Option<vein.graph.Graph>
+    /// The client's session, for undo: the request's `session`.
+    pub session: str
+}
+
+/// The long-lived state of the tools. It holds language servers, so end it with `Host.close`.
+pub struct Host {
+    priv gate: Gate
+    priv data_dir: str
+    /// The service's environment, read once: its worker threads cannot read it.
+    priv env: Vec<(str, str)>
+    priv callers: std.sync.Mutex<Vec<Seen>>
+}
+
+/// How many hook sightings of a review tool are remembered, newest first.
+const MAX_SEEN: u64 = 32
+
+/// An agent that a hook saw calling one of the review tools. `about` is the call's goal or review id.
+struct Seen {
+    tool: str
+    about: str
+    agent: vein.protocol.Agent
+    session: str
+    agent_id: Option<str>
+    transcript: str
+}
+
+/// Called for every hook event; it keeps who calls the review tools and ignores the rest. A Claude
+/// Code subagent shares its parent's connection, so only its hook tells the two apart.
+pub fn note_caller(host: Host, event: vein.protocol.HookEvent) {
+    if event.kind != .BeforeTool { return }
+    let .Some(call) = event.tool else { return }
+    if call.kind != .Mcp { return }
+    let .Some(tool) = review_tool(call.name) else { return }
+    let seen = Seen {
+        about: about(tool, call.input), tool, agent: event.agent, session: event.session_id.clone(),
+        agent_id: event.agent_id.clone(), transcript: event.transcript_path.clone(),
+    }
+    let holder: Option<Seen> = .Some(seen)
+    host.callers.with { mut all =>
+        let kept: Vec<Seen> = []
+        if std.mem.replace(mut holder, .None) is .Some(s) { kept.push(s.clone()) }
+        for old in all {
+            if kept.len() < MAX_SEEN { kept.push(old.clone()) }
+        }
+        all = kept
+    }
+}
+
+fn review_tool(name: str) -> Option<str> {
+    for tool in ["review_brief", "review_read", "goal_record"] {
+        if name.ends_with("__$tool") { return .Some(tool.clone()) }
+    }
+    .None
+}
+
+fn about(tool: str, arguments: str) -> str { text_arg(arguments, if tool == "review_brief" { "goal_id" } else { "review" }) }
+
+pub fn Host.new(program: str, data_dir: str) -> Host needs { std.sys.Env } {
+    let env: Vec<(str, str)> = []
+    for pair in std.sys.Env.vars() { env.push((pair.0.clone(), pair.1.clone())) }
+    Host { gate: Gate.new(program), data_dir: data_dir.clone(), env, callers: std.sync.Mutex.new([]) }
+}
+
+pub fn Host.close(move host: Host) {
+    let Host { gate: _, data_dir: _, env: _, callers } = move host
+    let _ = std.sync.Mutex.into_inner(move callers)
+}
+
+/// Stops every running call; the service is shutting down.
+pub fn halt(host: Host) { stop(host.gate) }
+
+/// For `tools.cancel`.
+pub fn cancel_in(host: Host, params: str) { cancel(host.gate, params) }
+
+/// The request of one `tools.call`, so the service can find its root and graph.
+pub fn request(params: str) -> Option<vein.protocol.ToolRequest> {
+    try std.json.decode(params)
+}
+
+/// Whether a tool reads the graph, so that the service copies it only for those.
+pub fn wants_graph(name: str) -> bool {
+    name != "list_folder" && name != "detect_checks" && name != "run_check" && !name.starts_with("goal_") && !name.starts_with("review_") && name != "scout_brief"
+}
+
+/// Answers one `tools.call`; the result is a `vein.protocol.ToolReply` as JSON.
+pub fn serve_in(host: Host, store: std.sync.Mutex<vein.store.Store>, servers: std.sync.Mutex<vein.lsp.Pool>, ctx: Context, request: vein.protocol.ToolRequest) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, vein.grammars.TreeSitter } {
+    let name = request.name.clone()
+    let reads_graph = name == "find_symbol" || name == "callers" || name == "map" || name == "graph_query" || name == "duplicates" || name == "dead_code"
+    // `status` costs nothing and must answer however busy Vein is.
+    let reply = if reads_graph && ctx.graph.is_none() {
+        // `busy` makes `vein mcp` ask again, so the agent does not see a project's first seconds.
+        vein.protocol.ToolReply { text: "the code graph is still being built; call again in a few seconds", is_error: true, busy: true }
+    } else if request.name == "status" {
+        call_in(host, store, servers, ctx, request.name, request.arguments, mark(request.id))
+    } else if host.gate.running.fetch_add(1, .SeqCst) >= MAX_RUNNING {
+        let _ = host.gate.running.fetch_sub(1, .SeqCst)
+        vein.protocol.ToolReply { text: "Vein is busy with other calls", is_error: true, busy: true }
+    } else {
+        let finished = call_in(host, store, servers, ctx, request.name, request.arguments, mark(request.id))
+        let _ = host.gate.running.fetch_sub(1, .SeqCst)
+        finished
+    }
+    std.json.encode(reply)
+}
+
+/// Runs one tool. `id` marks the call for `cancel_in`; 0 when it cannot be cancelled.
+pub fn call_in(host: Host, store: std.sync.Mutex<vein.store.Store>, servers: std.sync.Mutex<vein.lsp.Pool>, ctx: Context, name: str, arguments: str, id: u64) -> vein.protocol.ToolReply needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, vein.grammars.TreeSitter } {
+    let env = try { std.sys.EnvMap.from(host.env)? } catch { std.Malformed { .. } => std.sys.EnvMap.empty() }
+    // The service's worker threads cannot read the environment; language servers and checks need it.
+    provide { std.sys.Env.Fixed(move env) } { run_call(host, store, servers, ctx, name, arguments, id) }
+}

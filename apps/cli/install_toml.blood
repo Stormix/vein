@@ -1,0 +1,479 @@
+namespace vein.cli
+
+// `[mcp_servers.vein]` in Codex's config.toml. Vein only ever touches that table and the tables
+// under it, line by line, so every other byte of the file stays.
+
+/// One line, with the table it opens when it is a header.
+struct TomlLine {
+    start: u64
+    end: u64
+    /// Trimmed text, or "" inside a multi-line string.
+    code: str
+    header: bool
+    table: Vec<str>
+    /// Part of a string that an earlier line opened.
+    inside: bool
+}
+
+/// The parts of a dotted TOML key. Quotes are removed.
+fn key_parts(key: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    let quote: u8 = 0
+    let from: u64 = 0
+    for i in 0..key.len() {
+        let c = key.byte(i)
+        if quote != 0 {
+            if c == quote { quote = 0 }
+        } else if c == '"' || c == '\'' {
+            quote = c
+        } else if c == '.' {
+            parts.push(unquote(key[from..i].trim()))
+            from = i + 1
+        }
+    }
+    parts.push(unquote(key[from..key.len()].trim()))
+    parts
+}
+
+fn unquote(s: str) -> str {
+    if s.len() >= 2 && s.starts_with("'") && s.ends_with("'") {
+        s[1..s.len() - 1].clone()
+    } else if s.len() >= 2 && s.starts_with("\"") {
+        let decoded: Option<str> = try json_text(s)
+        decoded ?? s[1..s.len() - 1].clone()
+    } else {
+        s.clone()
+    }
+}
+
+/// A TOML basic string reads as a JSON string for every path and name that matters here.
+fn json_text(s: str) -> str fails { std.json.Bad } {
+    let value: str = std.json.decode(s)?
+    value
+}
+
+/// Where the value of a `[header]` line stops, outside quotes.
+fn header_of(code: str) -> Option<Vec<str>> {
+    if !code.starts_with("[") { return .None }
+    let array = code.starts_with("[[")
+    let from: u64 = if array { 2 } else { 1 }
+    let quote: u8 = 0
+    for i in from..code.len() {
+        let c = code.byte(i)
+        if quote != 0 {
+            if c == quote { quote = 0 }
+        } else if c == '"' || c == '\'' {
+            quote = c
+        } else if c == ']' {
+            return .Some(key_parts(code[from..i].clone()))
+        }
+    }
+    .None
+}
+
+/// Where a line leaves the scanner: inside which multi-line string, and whether it was well formed.
+struct Scan { open: str, broken: bool }
+
+/// Reads one line, given the string and the brackets open before it.
+fn scan_line(line: str, move open: str, mut depth: i64) -> Scan {
+    let state = open
+    let broken = false
+    let i: u64 = 0
+    while i < line.len() {
+        let c = line.byte(i)
+        if !state.is_empty() {
+            // Only a basic string has escapes, and one or two quotes may stand before the closing three.
+            if state == "\"\"\"" && c == '\\' {
+                i += 2
+            } else if starts_at(line, i, state) {
+                i += 3
+                while i < line.len() && line.byte(i) == state.byte(0) { i += 1 }
+                state = ""
+            } else {
+                i += 1
+            }
+        } else if starts_at(line, i, "\"\"\"") {
+            state = "\"\"\""
+            i += 3
+        } else if starts_at(line, i, "'''") {
+            state = "'''"
+            i += 3
+        } else if c == '#' {
+            break
+        } else if c == '[' || c == '{' {
+            depth += 1
+            i += 1
+        } else if c == ']' || c == '}' {
+            depth -= 1
+            if depth < 0 { broken = true }
+            i += 1
+        } else if c == '"' || c == '\'' {
+            i += 1
+            while i < line.len() && line.byte(i) != c {
+                if c == '"' && line.byte(i) == '\\' { i += 2 } else { i += 1 }
+            }
+            if i >= line.len() { broken = true }
+            i += 1
+        } else {
+            i += 1
+        }
+    }
+    Scan { open: state, broken }
+}
+
+fn starts_at(line: str, at: u64, what: str) -> bool {
+    if at + what.len() > line.len() { return false }
+    for i in 0..what.len() {
+        if line.byte(at + i) != what.byte(i) { return false }
+    }
+    true
+}
+
+fn toml_lines(text: str) -> Vec<TomlLine> {
+    let out: Vec<TomlLine> = []
+    let open = ""
+    let start: u64 = 0
+    let current: Vec<str> = []
+    let depth: i64 = 0
+    while start < text.len() {
+        let end = start
+        while end < text.len() && text.byte(end) != '\n' { end += 1 }
+        let next = if end < text.len() { end + 1 } else { end }
+        let line = text[start..end].clone()
+        let inside = !open.is_empty()
+        let code = if inside { "" } else { line.trim().replace("\u{feff}", "") }
+        let header = false
+        // A line inside a list can start with "[" too.
+        if depth <= 0 {
+            if header_of(code) is .Some(table) {
+                current = table
+                header = true
+            }
+        }
+        let scan = scan_line(line, move open, mut depth)
+        open = scan.open.clone()
+        out.push(TomlLine { start, end: next, code, header, table: current.clone(), inside })
+        start = next
+    }
+    out
+}
+
+fn is_under_vein(table: Vec<str>) -> bool {
+    table.len() >= 2 && (table.get_cloned(0) ?? "") == "mcp_servers" && (table.get_cloned(1) ?? "") == "vein"
+}
+
+/// The key and the value text of a `key = value` line.
+fn assignment(code: str) -> Option<(str, str)> {
+    if code.starts_with("#") || code.starts_with("[") { return .None }
+    let at: Option<u64> = try code.find("=")
+    let .Some(i) = at else { return .None }
+    .Some((code[0..i].trim().clone(), code[i + 1..code.len()].trim().clone()))
+}
+
+/// Whether every line of the file reads as TOML to this scanner: strings and brackets close,
+/// headers are whole and no table is opened twice.
+pub fn toml_is_sound(text: str) -> bool {
+    let open = ""
+    let depth: i64 = 0
+    let sound = true
+    let headers: Vec<str> = []
+    let keys: Vec<str> = []
+    for raw in text.lines() {
+        let code = raw.trim().replace("\u{feff}", "")
+        if open.is_empty() && depth == 0 && !code.is_empty() && !code.starts_with("#") {
+            if code.starts_with("[") {
+                if !whole_header(code) { sound = false }
+                if code.starts_with("[[") {
+                    keys.clear()
+                } else {
+                    let name = header_name(code)
+                    if headers.contains(name) { sound = false }
+                    headers.push(name)
+                    keys.clear()
+                }
+            } else if assignment(code) is .Some(pair) {
+                let (key, _) = pair
+                let name = joined(key_parts(key))
+                if keys.contains(name) { sound = false }
+                keys.push(name)
+            } else {
+                sound = false
+            }
+        }
+        let scan = scan_line(raw, move open, mut depth)
+        if scan.broken { sound = false }
+        open = scan.open.clone()
+    }
+    sound && open.is_empty() && depth == 0
+}
+
+fn header_name(code: str) -> str {
+    if header_of(code) is .Some(parts) { joined(parts) } else { "" }
+}
+
+/// Key parts as one comparable text.
+fn joined(parts: Vec<str>) -> str {
+    let out = ""
+    for part in parts {
+        out.push(part)
+        out.push("\n")
+    }
+    out
+}
+
+/// A `[name]` or `[[name]]` with nothing but a comment after it.
+fn whole_header(code: str) -> bool {
+    let array = code.starts_with("[[")
+    let close = if array { "]]" } else { "]" }
+    let quote: u8 = 0
+    let from: u64 = if array { 2 } else { 1 }
+    for i in from..code.len() {
+        let c = code.byte(i)
+        if quote != 0 {
+            if c == quote { quote = 0 }
+        } else if c == '"' || c == '\'' {
+            quote = c
+        } else if c == ']' {
+            if !starts_at(code, i, close) || i == from { return false }
+            let rest = code[i + close.len()..code.len()].trim().clone()
+            return rest.is_empty() || rest.starts_with("#")
+        }
+    }
+    false
+}
+
+/// What config.toml says about a server named "vein".
+@derive(Eq, Show)
+pub enum CodexServer { Missing, Ours { command: str }, Foreign, Inline }
+
+pub fn codex_server_in(text: str) -> CodexServer {
+    let lines = toml_lines(text)
+    let command = ""
+    let args = ""
+    let seen = false
+    for i in 0..lines.len() {
+        let .Some(line) = lines.get_view(i) else { continue }
+        let main = line.table.len() == 2 && is_under_vein(line.table)
+        if line.header {
+            if main { seen = true }
+            continue
+        }
+        let .Some(pair) = assignment(line.code) else { continue }
+        let (key, value) = pair
+        let parts = key_parts(key)
+        let root = line.table.is_empty()
+        let servers = line.table.len() == 1 && (line.table.get_cloned(0) ?? "") == "mcp_servers"
+        let first = parts.get_cloned(0) ?? ""
+        let second = parts.get_cloned(1) ?? ""
+        if root && first == "mcp_servers" && parts.len() == 1 { return .Inline }
+        if (root && first == "mcp_servers" && second == "vein") || (servers && first == "vein") { return .Foreign }
+        if main && key == "command" { command = toml_value(value) }
+        if main && key == "args" { args = list_from(lines, i, value) }
+    }
+    if !seen { return .Missing }
+    if is_vein_program(command) && args == "[\"mcp\"]" { .Ours { command } } else { .Foreign }
+}
+
+/// A list value on one or several lines, without spaces, comments or quote differences.
+fn list_from(lines: Vec<TomlLine>, at: u64, first: str) -> str {
+    let out = ""
+    let i = at
+    let part = first.clone()
+    loop {
+        let quote: u8 = 0
+        for k in 0..part.len() {
+            let c = part.byte(k)
+            if quote != 0 {
+                if c == quote { quote = 0 }
+            } else if c == '"' || c == '\'' {
+                quote = c
+            } else if c == '#' {
+                break
+            }
+            if c != ' ' && c != '\t' { out.push(part[k..k + 1]) }
+        }
+        if out.ends_with("]") { break }
+        i += 1
+        let .Some(line) = lines.get_view(i) else { break }
+        if line.header { break }
+        part = line.code.clone()
+    }
+    out.replace("'", "\"").replace(",]", "]")
+}
+
+/// A string value, without any comment after it.
+fn toml_value(value: str) -> str {
+    if value.is_empty() { return "" }
+    let quote = value.byte(0)
+    if quote != '"' && quote != '\'' { return value.clone() }
+    let i: u64 = 1
+    while i < value.len() && value.byte(i) != quote {
+        if quote == '"' && value.byte(i) == '\\' { i += 2 } else { i += 1 }
+    }
+    if i >= value.len() { return "" }
+    unquote(value[0..i + 1].clone())
+}
+
+/// Long enough for a test or build run that a tool starts.
+const TOOL_TIMEOUT: str = "tool_timeout_sec = 600"
+
+fn codex_block(exe: str, home: Option<str>, eol: str) -> str {
+    let out = "[mcp_servers.vein]$eol"
+    out.push("command = ${std.json.encode(exe)}$eol")
+    out.push("args = [\"mcp\"]$eol")
+    out.push("$TOOL_TIMEOUT$eol")
+    if home is .Some(dir) {
+        out.push("env = { VEIN_HOME = ${std.json.encode(dir)} }$eol")
+    }
+    out
+}
+
+const UNREADABLE: str = "Vein cannot read it as TOML, so it was left alone"
+
+/// Appends the server table, or points Vein's existing one at this program.
+pub fn add_codex_server(text: str, exe: str, home: Option<str>) -> str fails { Unsafe } {
+    if !toml_is_sound(text) { fail Unsafe { why: UNREADABLE } }
+    let eol = eol_of(text)
+    let out = match codex_server_in(text) {
+        .Foreign => fail Unsafe { why: "it already has another MCP server named \"vein\"" }
+        .Inline => fail Unsafe { why: "Vein cannot edit inline tables (`mcp_servers = { ... }`); write each server as a [mcp_servers.name] table" }
+        .Missing => {
+            let grown = text.clone()
+            if !grown.is_empty() {
+                if !grown.ends_with("\n") { grown.push(eol) }
+                grown.push(eol)
+            }
+            grown.push(codex_block(exe, home, eol))
+            grown
+        }
+        .Ours { .. } => point_at(text, exe, home, eol)?
+    }
+    // The last word before anything is written: a readable file with exactly one server of ours.
+    if !toml_is_sound(out) || !(codex_server_in(out) is .Ours { .. }) || vein_tables(out) != 1 {
+        fail Unsafe { why: UNREADABLE }
+    }
+    out
+}
+
+fn vein_tables(text: str) -> u64 {
+    let lines = toml_lines(text)
+    let count: u64 = 0
+    for i in 0..lines.len() {
+        let .Some(line) = lines.get_view(i) else { continue }
+        if line.header && line.table.len() == 2 && is_under_vein(line.table) { count += 1 }
+    }
+    count
+}
+
+/// Whether an `env` value holds VEIN_HOME and nothing else: the only form Vein writes, and so the
+/// only one it rewrites.
+fn only_vein_home(value: str) -> bool {
+    value.replace(" ", "").starts_with("{VEIN_HOME=") && value.ends_with("}") && !value.contains(",")
+}
+
+/// Rewrites the command line, and the data folder when Vein's table names one, keeping every other line.
+fn point_at(text: str, exe: str, home: Option<str>, eol: str) -> str fails { Unsafe } {
+    let lines = toml_lines(text)
+    let wanted_env: str = if home is .Some(dir) { "env = { VEIN_HOME = ${std.json.encode(dir)} }" } else { "" }
+    let out = ""
+    let copied: u64 = 0
+    let command_found = false
+    let env_seen = false
+    let env_theirs = false
+    let timeout_seen = false
+    for i in 0..lines.len() {
+        let .Some(line) = lines.get_view(i) else { continue }
+        if !is_under_vein(line.table) { continue }
+        // `[mcp_servers.vein.env]`
+        if line.table.len() > 2 {
+            if (line.table.get_cloned(2) ?? "") == "env" { env_theirs = true }
+            continue
+        }
+        if line.header || line.inside { continue }
+        let .Some(pair) = assignment(line.code) else { continue }
+        let (key, value) = pair
+        let parts = key_parts(key)
+        let first = parts.get_cloned(0) ?? ""
+        let next = ""
+        if key == "tool_timeout_sec" { timeout_seen = true }
+        if key == "command" {
+            command_found = true
+            if toml_value(value) == exe { continue }
+            next = "command = ${std.json.encode(exe)}$eol"
+        } else if first == "env" {
+            if parts.len() > 1 || !only_vein_home(value) {
+                env_theirs = true
+                continue
+            }
+            env_seen = true
+            if line.code == wanted_env { continue }
+            if !wanted_env.is_empty() { next = "$wanted_env$eol" }
+        } else {
+            continue
+        }
+        out.push(text[copied..line.start])
+        out.push(next)
+        copied = line.end
+    }
+    out.push(text[copied..text.len()])
+    if !command_found { fail Unsafe { why: "its \"vein\" server has no command line to update" } }
+    if home is .Some(dir) {
+        if env_theirs && !text.contains(std.json.encode(dir)) {
+            fail Unsafe { why: "its \"vein\" server has an env of its own; set VEIN_HOME to $dir there and run this again" }
+        }
+    }
+    if !timeout_seen { out = add_after_command(out, TOOL_TIMEOUT, eol) }
+    if !wanted_env.is_empty() && !env_seen && !env_theirs { out = add_after_command(out, wanted_env, eol) }
+    out
+}
+
+fn add_after_command(text: str, extra: str, eol: str) -> str {
+    let lines = toml_lines(text)
+    for i in 0..lines.len() {
+        let .Some(line) = lines.get_view(i) else { continue }
+        if line.header || line.inside || line.table.len() != 2 || !is_under_vein(line.table) { continue }
+        let .Some(pair) = assignment(line.code) else { continue }
+        let (key, _) = pair
+        if key != "command" { continue }
+        let out = text[0..line.end].clone()
+        if !out.ends_with("\n") { out.push(eol) }
+        out.push("$extra$eol")
+        out.push(text[line.end..text.len()])
+        return out
+    }
+    text.clone()
+}
+
+/// Drops Vein's table and any table under it (Codex adds those when a tool is approved), each with
+/// the blank line before it. Comments that lead into the next table stay.
+pub fn remove_codex_server(text: str) -> str fails { Unsafe } {
+    let out = text.clone()
+    if !toml_is_sound(out) { fail Unsafe { why: UNREADABLE } }
+    if !(codex_server_in(out) is .Ours { .. }) { return out }
+    loop {
+        let lines = toml_lines(out)
+        let first: Option<u64> = .None
+        for i in 0..lines.len() {
+            let .Some(line) = lines.get_view(i) else { continue }
+            if line.header && is_under_vein(line.table) && first.is_none() { first = .Some(i) }
+        }
+        let .Some(head) = first else { break }
+        let .Some(top) = lines.get_view(head) else { break }
+        let from = top.start
+        let to = top.end
+        for i in head + 1..lines.len() {
+            let .Some(line) = lines.get_view(i) else { continue }
+            if line.header { break }
+            if line.inside || (!line.code.is_empty() && !line.code.starts_with("#")) { to = line.end }
+        }
+        if head > 0 {
+            if lines.get_view(head - 1) is .Some(before) {
+                if out[before.start..before.end].trim().is_empty() { from = before.start }
+            }
+        }
+        let kept = out[0..from].clone()
+        kept.push(out[to..out.len()])
+        out = kept
+    }
+    out
+}

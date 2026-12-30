@@ -1,0 +1,242 @@
+namespace vein.replay
+
+/// Codex cuts a tool's output itself, to 10,000 tokens by default, before the model or a
+/// hook sees it. Scripts get all of it.
+pub const CODEX_TOOL_OUTPUT_BYTES: u64 = 40000
+
+/// What a direct call would have handed the hook: the start and the end of `text`.
+pub fn codex_cut(text: str) -> str {
+    if text.len() <= CODEX_TOOL_OUTPUT_BYTES { return text.clone() }
+    let half = CODEX_TOOL_OUTPUT_BYTES / 2
+    let out = text[0..text.floor_char_boundary(half)].clone()
+    out.push(text[text.floor_char_boundary(text.len() - half)..text.len()])
+    out
+}
+
+struct Sent {
+    name: str
+    input: str
+}
+
+pub struct CodexReader {
+    pub items: Vec<Item>
+    asked: Map<str, Sent>
+    mcp: Set<str>
+    cwd: str
+    model: str
+    total_seen: u64
+    /// The rate of the last priced model, which also prices what was cut.
+    pub rate: vein.planuse.Credits
+    /// Requests whose model is not on the rate card. Their cost is left out.
+    pub unpriced: u64
+    pub bad_lines: u64
+}
+
+/// Shell tools the model calls itself. Their output is what a hook can replace.
+fn is_shell(name: str) -> bool {
+    let shells: Vec<str> = ["exec_command", "shell", "shell_command", "write_stdin", "local_shell"]
+    shells.contains(name)
+}
+
+/// The script runner and its poll: what they print is out of every hook's reach.
+fn is_script(name: str) -> bool { name == "exec" || name == "wait" }
+
+pub fn read_codex(text: str) -> CodexReader {
+    let reader = CodexReader {
+        items: [], asked: Map.new(), mcp: Set.new(), cwd: "", model: "", total_seen: 0,
+        rate: vein.planuse.Credits { input: 0.0, cached: 0.0, output: 0.0 }, unpriced: 0, bad_lines: 0,
+    }
+    // Which plain function calls went to an MCP server is only said by a later event.
+    for line in text.lines() {
+        if !line.contains("McpToolCall") { continue }
+        let id: Option<str> = try mcp_id(line)
+        if id is .Some(found) { let _ = reader.mcp.insert(found.clone()) }
+    }
+    for line in text.lines() {
+        if line.trim().is_empty() { continue }
+        let r = try codex_line(line, mut reader)
+        if r.is_err() { reader.bad_lines += 1 }
+    }
+    reader
+}
+
+fn mcp_id(line: str) -> str fails { std.json.Bad } {
+    std.json.Cursor.new(line).field("payload")?.field("item")?.str_or("id", "")?
+}
+
+fn codex_line(line: str, mut reader: CodexReader) fails { std.json.Bad } {
+    let c = std.json.Cursor.new(line)
+    let kind = c.str_or("type", "")?
+    if kind == "compacted" {
+        reader.items.push(.Compact)
+        return
+    }
+    let .Some(payload) = c.opt_field("payload")? else { return }
+    if kind == "session_meta" {
+        if reader.cwd.is_empty() { reader.cwd = payload.str_or("cwd", "")? }
+    } else if kind == "turn_context" {
+        reader.model = payload.str_or("model", reader.model)?
+    } else if kind == "response_item" {
+        response_item(payload, mut reader)?
+    } else if kind == "event_msg" {
+        let what = payload.str_or("type", "")?
+        if what == "token_count" { usage(payload, mut reader)? }
+        if what == "item_completed" {
+            if payload.opt_field("item")? is .Some(item) { inner(item, mut reader)? }
+        }
+    }
+}
+
+fn usage(payload: std.json.Cursor, mut reader: CodexReader) fails { std.json.Bad } {
+    let .Some(info) = payload.opt_field("info")? else { return }
+    if info.kind()? is .Object {} else { return }
+    let total = info.field("total_token_usage")?.u64_or("total_tokens", 0)?
+    // The same count is reported again when nothing new was sent.
+    if total == reader.total_seen { return }
+    reader.total_seen = total
+    let last = info.field("last_token_usage")?
+    let found = vein.planuse.credits_for(reader.model)
+    if found is .Some(rate) { reader.rate = rate } else { reader.unpriced += 1 }
+    let units = if found is .Some(rate) {
+        vein.planuse.codex_units(rate, last.u64_or("input_tokens", 0)?, last.u64_or("cached_input_tokens", 0)?, last.u64_or("output_tokens", 0)?)
+    } else {
+        0.0
+    }
+    reader.items.push(.Request(Request { group: "codex", units }))
+}
+
+/// The text of an output, without images.
+fn output_text(v: std.json.Cursor) -> str fails { std.json.Bad } {
+    if v.kind()? is .Str { return vein.history.sessions.strip_images(v.as_str()?) }
+    let text = ""
+    if v.kind()? is .Array {
+        let parts = v
+        while parts.next_elem()? is .Some(part) {
+            if part.opt_str("text")? is .Some(piece) {
+                if !text.is_empty() { text.push("\n") }
+                text.push(piece)
+            }
+        }
+    }
+    vein.history.sessions.strip_images(text)
+}
+
+fn response_item(payload: std.json.Cursor, mut reader: CodexReader) fails { std.json.Bad } {
+    let what = payload.str_or("type", "")?
+    if what == "message" {
+        if payload.str_or("role", "")? != "assistant" { return }
+        let .Some(content) = payload.opt_field("content")? else { return }
+        reader.items.push(.Reply(Reply { text: output_text(content)?, calls: [] }))
+    } else if what == "function_call" || what == "custom_tool_call" {
+        let name = payload.str_or("name", "")?
+        let input = payload.str_or(if what == "function_call" { "arguments" } else { "input" }, "")?
+        let text = input.clone()
+        if vein.harness.string_at(input, "input") is .Some(typed) { text = typed }
+        reader.items.push(.Reply(Reply { text, calls: [Call { input: input.clone(), file: "" }] }))
+        reader.asked.insert(payload.str_or("call_id", "")?, Sent { name, input })
+    } else if what == "function_call_output" || what == "custom_tool_call_output" {
+        let id = payload.str_or("call_id", "")?
+        let asked = reader.asked.remove(id)
+        let .Some(call) = asked else { return }
+        let text = if payload.opt_field("output")? is .Some(v) { output_text(v)? } else { "" }
+        let visible = vein.output.char_count(text)
+        if is_script(call.name) {
+            reader.items.push(.Result(Result { id, mode: .Script, bucket: .Shell, visible, hook: "" }))
+        } else if is_shell(call.name) {
+            let command = shell_command(call.input)
+            let hook = codex_hook(Called { cwd: reader.cwd.clone(), tool: "Bash", id: id.clone(), input: command_input(command) }, std.json.encode(text))
+            reader.items.push(.Result(Result { id, mode: .Direct, bucket: .Shell, visible, hook }))
+        } else if reader.mcp.contains(id) {
+            let hook = codex_hook(Called { cwd: reader.cwd.clone(), tool: "mcp__server__tool", id: id.clone(), input: call.input.clone() }, mcp_response(text))
+            reader.items.push(.Result(Result { id, mode: .Direct, bucket: .Mcp, visible, hook }))
+        } else {
+            let bucket: Bucket = if call.name == "apply_patch" { .Patch } else { .Other }
+            reader.items.push(.Result(Result { id, mode: .Direct, bucket, visible, hook: "" }))
+        }
+    }
+}
+
+fn mcp_response(text: str) -> str {
+    let out = "{\"content\":[{\"type\":\"text\""
+    vein.harness.push_field(mut out, "text", text)
+    out.push("}]}")
+    out
+}
+
+fn command_input(command: str) -> str {
+    let out = "{"
+    vein.harness.push_field(mut out, "command", command)
+    out.push("}")
+    out
+}
+
+/// `cmd` or `command` of a direct shell call, as one line.
+fn shell_command(input: str) -> str {
+    let found: Option<str> = try command_of(input)
+    found ?? ""
+}
+
+fn command_of(input: str) -> str fails { std.json.Bad } {
+    let c = std.json.Cursor.new(input)
+    if c.opt_str("cmd")? is .Some(cmd) { return cmd }
+    let .Some(command) = c.opt_field("command")? else { return "" }
+    if command.kind()? is .Str { return command.as_str()? }
+    script_of(command)?
+}
+
+/// The script of a `[shell, flags.., script]` command, or the words joined.
+fn script_of(command: std.json.Cursor) -> str fails { std.json.Bad } {
+    let argv: Vec<str> = []
+    let words = command
+    while words.next_elem()? is .Some(w) { argv.push(w.as_str()?) }
+    if argv.len() >= 3 {
+        let flag = argv[argv.len() - 2].clone()
+        if flag == "-Command" || flag == "-c" || flag == "-lc" { return argv[argv.len() - 1].clone() }
+    }
+    std.text.join(argv, " ")
+}
+
+struct Called {
+    cwd: str
+    tool: str
+    id: str
+    input: str
+}
+
+fn codex_hook(call: Called, response: str) -> str {
+    let Called { cwd, tool, id, input } = call
+    let hook = "{"
+    vein.harness.push_field(mut hook, "hook_event_name", "PostToolUse")
+    vein.harness.push_field(mut hook, "session_id", "replay")
+    vein.harness.push_field(mut hook, "cwd", cwd)
+    vein.harness.push_field(mut hook, "tool_name", tool)
+    // A script's call ids start with `exec-`, which would stop any replacement.
+    vein.harness.push_field(mut hook, "tool_use_id", "call-$id")
+    vein.harness.push_raw(mut hook, "tool_input", input)
+    vein.harness.push_raw(mut hook, "tool_response", response)
+    hook.push("}")
+    hook
+}
+
+/// A call made from inside a script, replayed as if the model had made it itself.
+fn inner(item: std.json.Cursor, mut reader: CodexReader) fails { std.json.Bad } {
+    let id = item.str_or("id", "")?
+    if !id.starts_with("exec-") { return }
+    let what = item.str_or("type", "")?
+    if what == "CommandExecution" {
+        let text = codex_cut(vein.history.sessions.strip_images(item.str_or("aggregated_output", "")?))
+        let command = if item.opt_field("command")? is .Some(v) { script_of(v)? } else { "" }
+        let cwd = item.str_or("cwd", reader.cwd)?
+        let hook = codex_hook(Called { cwd, tool: "Bash", id: id.clone(), input: command_input(command) }, std.json.encode(text))
+        reader.items.push(.Result(Result { id, mode: .Inner, bucket: .Shell, visible: vein.output.char_count(text), hook }))
+    } else if what == "McpToolCall" {
+        let .Some(result) = item.opt_field("result")? else { return }
+        if result.kind()? is .Object {} else { return }
+        let found = if result.opt_field("Ok")? is .Some(ok) { ok } else { result }
+        let .Some(content) = found.opt_field("content")? else { return }
+        let text = vein.history.sessions.strip_images(vein.harness.blocks(vein.harness.raw_text(content)?)?.text)
+        text = codex_cut(text)
+        let hook = codex_hook(Called { cwd: reader.cwd.clone(), tool: "mcp__server__tool", id: id.clone(), input: "{}" }, mcp_response(text))
+        reader.items.push(.Result(Result { id, mode: .Inner, bucket: .Mcp, visible: vein.output.char_count(text), hook }))
+    }
+}

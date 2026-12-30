@@ -1,0 +1,115 @@
+namespace vein.hooks
+
+@derive(std.Json, Eq, Show)
+pub struct SeenFile {
+    pub path: str
+    /// One fingerprint per line of the file, 0 for a line never sent.
+    pub lines: Vec<u64>
+}
+
+/// Older files are forgotten and simply sent again.
+pub const SEEN_FILES_MAX: u64 = 200
+/// Reads past this line are not tracked: the numbers come from the hook message.
+pub const MAX_READ_LINE: u64 = 100000
+pub const OPENED_MAX: u64 = 500
+pub const REFUSED_MAX: u64 = 200
+
+/// Adds to a list that keeps only its newest `max` entries.
+pub fn remember(mut list: Vec<str>, item: str, max: u64) {
+    list.push(item.clone())
+    if list.len() <= max { return }
+    let kept: Vec<str> = []
+    for i in list.len() - max..list.len() { kept.push(list[i].clone()) }
+    list = kept
+}
+
+/// What one conversation has already been told. Subagents have their own.
+@derive(std.Json, Eq, Show)
+pub struct Session {
+    pub touched_ms: u64
+    pub seen: Vec<SeenFile>
+    /// Reads answered with "unchanged" and searches answered from the graph. Asking again gets the real thing.
+    pub refused: Vec<str>
+    pub hinted: Vec<str>
+    pub hints: u64
+    /// Hinted files not opened yet, and every file opened.
+    pub pending: Vec<str>
+    pub opened: Vec<str>
+    /// The project map has not been sent. It goes with the first message, also when the start was missed.
+    pub map_due: bool
+    /// When the last message came, and the files this conversation changed since then.
+    pub prompt_ms: u64
+    pub edited: Vec<str>
+    /// From when changed files are still to be told, when the last message could not sort them; else 0.
+    pub changed_from_ms: u64 = 0
+    /// Saved notes shown here that name files and were not acted on yet.
+    pub notes: Vec<ShownNote> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ShownNote {
+    pub id: u64
+    /// Full paths, spelled as the agent's tools spell them.
+    pub files: Vec<str>
+}
+
+pub fn Session.new() -> Session {
+    Session { touched_ms: 0, seen: [], refused: [], hinted: [], hints: 0, pending: [], opened: [], map_due: true, prompt_ms: 0, edited: [] }
+}
+
+/// The conversation was compacted or cleared, so nothing read before is still in it.
+pub fn Session.forget_reads(mut s: Session) {
+    s.seen = []
+    s.refused = []
+}
+
+/// Says whether this was answered before, and forgets it, so the next time counts as new.
+pub fn Session.take_refused(mut s: Session, key: str) -> bool {
+    if !s.refused.contains(key) { return false }
+    let kept: Vec<str> = []
+    for k in s.refused {
+        if k != key { kept.push(k.clone()) }
+    }
+    s.refused = kept
+    true
+}
+
+pub fn Session.seen_lines(s: Session, path: str) -> Vec<u64> {
+    for file in s.seen {
+        if file.path == path { return file.lines.clone() }
+    }
+    []
+}
+
+/// Records `count` lines of `lines`, starting at index `skip`, as sent from line `from`.
+pub fn Session.saw(mut s: Session, path: str, from: u64, lines: Vec<str>, skip: u64, count: u64) {
+    if from == 0 || from > MAX_READ_LINE || count > MAX_READ_LINE { return }
+    let fingerprints = s.seen_lines(path)
+    while fingerprints.len() + 1 < from + count { fingerprints.push(0) }
+    for i in 0..count {
+        fingerprints[from - 1 + i] = fingerprint(lines[skip + i])
+    }
+    let kept: Vec<SeenFile> = []
+    let drop = if s.seen.len() >= SEEN_FILES_MAX { s.seen.len() + 1 - SEEN_FILES_MAX } else { 0 }
+    for i in drop..s.seen.len() {
+        if s.seen[i].path != path { kept.push(s.seen[i].clone()) }
+    }
+    kept.push(SeenFile { path: path.clone(), lines: fingerprints })
+    s.seen = kept
+}
+
+/// The shown notes that name `path`, taken off the list: each counts as used once.
+pub fn Session.take_notes(mut s: Session, path: str) -> Vec<u64> {
+    let used: Vec<u64> = []
+    let kept: Vec<ShownNote> = []
+    for note in s.notes {
+        if note.files.contains(path) { used.push(note.id) } else { kept.push(note.clone()) }
+    }
+    s.notes = kept
+    used
+}
+
+/// The time after which a changed file is news to this conversation; 0 before its first message.
+pub fn Session.news_from(s: Session) -> u64 {
+    if s.changed_from_ms > 0 { s.changed_from_ms } else { s.prompt_ms }
+}

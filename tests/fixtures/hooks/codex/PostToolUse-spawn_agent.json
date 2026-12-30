@@ -1,0 +1,15 @@
+{
+  "session_id": "<session_id>",
+  "turn_id": "<turn_id>",
+  "transcript_path": "C:\\fixture\\home\\sessions\\2026\\12\\29\\rollout-<time>-<id>.jsonl",
+  "cwd": "C:\\fixture\\repo",
+  "hook_event_name": "PostToolUse",
+  "model": "gpt-6-luna",
+  "permission_mode": "bypassPermissions",
+  "tool_name": "spawn_agent",
+  "tool_input": {
+    "message": "Run the shell command `cat notes.txt` from the workspace and report its output. Do not do anything else."
+  },
+  "tool_response": "{\"agent_id\":\"<id>\",\"nickname\":\"Jason\"}",
+  "tool_use_id": "<tool_use_id>"
+}

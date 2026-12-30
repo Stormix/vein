@@ -1,0 +1,633 @@
+namespace vein.graph
+
+test "a symbol survives a round trip" {
+    let s = Symbol { name: "makeWidget", kind: .Function, file: "src/widget.ts", line: 12, exported: true, end_line: 14, signature: "function makeWidget()" }
+    let back: Symbol = std.json.decode(std.json.encode(s))?
+    assert back == s
+}
+
+/// Parses made-up sources the way the service does.
+fn made(sources: Vec<(str, str)>) -> Vec<FileRecord> needs { vein.grammars.TreeSitter } fails { vein.protocol.NotReady } {
+    let out: Vec<FileRecord> = []
+    for s in sources {
+        let language = vein.grammars.language_for(s.0) ?? .TypeScript
+        out.push(record(s.0, language, 0, s.1, s.1.len(), vein.grammars.parse(language, s.1)?))
+    }
+    out
+}
+
+fn graph_of(sources: Vec<(str, str)>) -> Graph needs { vein.grammars.TreeSitter } fails { vein.protocol.NotReady } {
+    build(made(sources)?, [], vein.history.empty())
+}
+
+fn near(a: f64, b: f64) -> bool { a - b < 0.0001 && b - a < 0.0001 }
+
+fn link_weight(g: Graph, from: str, to: str) -> f64 {
+    let .Some(a) = g.by_path.lookup(from) else { return -1.0 }
+    let .Some(b) = g.by_path.lookup(to) else { return -1.0 }
+    g.links[a].lookup(b) ?? 0.0
+}
+
+test "an import links with 3 times the root of its uses, weighted by how rare the name is" {
+    provide { vein.grammars.TreeSitter } {
+        assert IMPORT_WEIGHT == 3.0 && MIN_RARITY == 0.25 && TYPE_ONLY_WEIGHT == 0.25
+        let g = graph_of([
+            ("a.ts", "import { alpha } from './b'\nalpha()\nalpha()\nalpha()\nalpha()\n"),
+            ("b.ts", "export function alpha() {}\n"),
+            ("c.ts", "export const other = 1\n"),
+        ])?
+        // 3 files, `alpha` used by 1: sqrt(ln(4/1.5) / ln(4)).
+        let r = ((4.0f64 / 1.5).ln() / (4.0f64).ln()).sqrt()
+        assert near(rarity(3, 1), r)
+        assert near(link_weight(g, "a.ts", "b.ts"), 2.0 * 3.0 * r)
+    }
+}
+
+test "a type-only import counts a quarter" {
+    provide { vein.grammars.TreeSitter } {
+        let g = graph_of([
+            ("a.ts", "import type { Shape } from './b'\nlet x: Shape\n"),
+            ("b.ts", "export interface Shape { a: string }\n"),
+        ])?
+        assert near(link_weight(g, "a.ts", "b.ts"), 3.0 * rarity(2, 1) * 0.25)
+    }
+}
+
+test "rarity never drops below a quarter" {
+    assert rarity(10, 10) == 0.25 && rarity(1, 5) == 0.25 && rarity(100, 1) > 0.9
+}
+
+test "a name exported by exactly one file links to it when distinctive, and a plain one counts a tenth" {
+    provide { vein.grammars.TreeSitter } {
+        let g = graph_of([
+            ("a.ts", "buildWidget()\nrender()\n"),
+            ("b.ts", "export function buildWidget() {}\n"),
+            ("c.ts", "export function render() {}\n"),
+        ])?
+        assert near(link_weight(g, "a.ts", "b.ts"), rarity(3, 1))
+        assert near(link_weight(g, "a.ts", "c.ts"), rarity(3, 1) * 0.1)
+    }
+}
+
+test "a plain mention of a name used in over 5 percent of files does not link" {
+    provide { vein.grammars.TreeSitter } {
+        let sources: Vec<(str, str)> = [("def.ts", "export function emit() {}\n")]
+        for i in 0..3 { sources.push(("u$i.ts", "emit()\n")) }
+        let g = graph_of(sources)?
+        assert COMMON_NAME_PERCENT == 5
+        assert link_weight(g, "u0.ts", "def.ts") == 0.0
+    }
+}
+
+test "a barrel passes 0.8 of the weight to the file that defines the name and keeps 0.3" {
+    provide { vein.grammars.TreeSitter } {
+        let g = graph_of([
+            ("a.ts", "import { alpha } from './lib'\nalpha()\n"),
+            ("lib/index.ts", "export * from './impl'\n"),
+            ("lib/impl.ts", "export function alpha() {}\n"),
+        ])?
+        let weight = 3.0 * rarity(3, 1)
+        assert near(link_weight(g, "a.ts", "lib/impl.ts"), weight * 0.8)
+        assert near(link_weight(g, "a.ts", "lib/index.ts"), weight * 0.3)
+        assert importers(g, "lib/impl.ts") == ["a.ts", "lib/index.ts"] || importers(g, "lib/impl.ts") == ["lib/index.ts", "a.ts"]
+    }
+}
+
+test "files that changed together twice link with the log of one plus the count, only when nothing else links them" {
+    provide { vein.grammars.TreeSitter } {
+        let commits: Vec<vein.history.Commit> = []
+        for _ in 0..2 { commits.push(vein.history.Commit { subject: "work", files: ["a.ts", "b.ts"] }) }
+        let records = made([("a.ts", "export const one = 1\n"), ("b.ts", "export const two = 2\n")])?
+        let g = build(records, [], vein.history.build(commits))
+        assert near(link_weight(g, "a.ts", "b.ts"), (3.0f64).ln()) && near(link_weight(g, "b.ts", "a.ts"), (3.0f64).ln())
+    }
+}
+
+test "PageRank on two files with one link matches the hand-computed fixed point" {
+    provide { vein.grammars.TreeSitter } {
+        assert DAMPING == 0.85 && MAX_ITERATIONS == 20 && CONVERGED == 0.000001
+        let links: Vec<Map<u64, f64>> = [Map.new(), Map.new()]
+        links[0].insert(1, 2.5)
+        let rank = page_rank(edges_of(links), [0.5, 0.5])
+        // a = 0.075 + 0.425*b, b = 0.075 + 0.425*b + 0.85*a, a + b = 1.
+        let a = 0.5f64 / 1.425
+        assert near(rank[0], a) && near(rank[1], 1.0 - a)
+    }
+}
+
+fn scores(files: Vec<RankedFile>) -> str {
+    let out: Vec<str> = []
+    for f in files { out.push(f.path.clone()) }
+    std.text.join(out, " ")
+}
+
+const SHOP: [(str, str); 4] = [
+    ("src/main.ts", "import { openShop } from './shop'\nopenShop()\n"),
+    ("src/shop.ts", "import { priceOf } from './price'\nexport function openShop() {\n  return priceOf()\n}\n"),
+    ("src/price.ts", "export function priceOf() {\n  return 1\n}\nexport function unusedRate() {}\n"),
+    ("src/lonely.ts", "export function nobodyCalls() {}\n"),
+]
+
+fn shop() -> Graph needs { vein.grammars.TreeSitter } fails { vein.protocol.NotReady } {
+    let sources: Vec<(str, str)> = []
+    for s in SHOP { sources.push((s.0.clone(), s.1.clone())) }
+    graph_of(sources)?
+}
+
+test "the most depended-on file ranks first and the score is the rank times 1000" {
+    provide { vein.grammars.TreeSitter } {
+        assert RANK_SCALE == 1000.0 && CHURN_WEIGHT == 60.0
+        let g = shop()?
+        let files = ranked(g, Boost.none(), 10)
+        assert files[0].path == "src/price.ts" && files[1].path == "src/shop.ts"
+        let sum: f64 = 0.0
+        for f in files { sum += f.score }
+        assert near(sum, 1000.0)
+    }
+}
+
+test "edited, mentioned, open and prompt words boost the ranking for one request" {
+    provide { vein.grammars.TreeSitter } {
+        assert UNIFORM_SHARE == 0.7 && BOOST_EDITED == 5.0 && BOOST_ENTRY == 4.0 && BOOST_MENTIONED == 3.0 && BOOST_OPEN == 2.0
+        assert BOOST_PROMPT_MIN == 3.0 && BOOST_PROMPT_MAX == 8.0
+        let g = shop()?
+        let plain = score_of(ranked(g, Boost.none(), 10), "src/lonely.ts")
+        for boost in [
+            Boost { edited: ["src\\lonely.ts"], ..Boost.none() },
+            Boost { mentioned: ["src/lonely.ts"], ..Boost.none() },
+            Boost { open: ["src/lonely.ts"], ..Boost.none() },
+            Boost { prompt_words: ["nobody"], ..Boost.none() },
+        ] {
+            assert score_of(ranked(g, boost, 10), "src/lonely.ts") > plain
+        }
+    }
+}
+
+fn score_of(files: Vec<RankedFile>, path: str) -> f64 {
+    for f in files {
+        if f.path == path { return f.score }
+    }
+    -1.0
+}
+
+test "file scores add change frequency, neighbours of context files and files that change with them" {
+    provide { vein.grammars.TreeSitter } {
+        assert NEIGHBOUR_SCORE == 1.0 && COCHANGE_UNIT == 5.0 && COCHANGE_CAP == 3.0 && BUGFIX_WEIGHT == 60.0
+        let commits: Vec<vein.history.Commit> = []
+        for _ in 0..5 { commits.push(vein.history.Commit { subject: "fix it", files: ["x.ts", "y.ts"] }) }
+        commits.push(vein.history.Commit { subject: "other", files: ["z.ts"] })
+        let records = made([("x.ts", "export const x1 = 1\n"), ("y.ts", "export const y1 = 1\n"), ("z.ts", "export const z1 = 1\n")])?
+        let g = build(records, [], vein.history.build(commits))
+        let base = ranked(g, Boost.none(), 3)
+        let y_rank = g.rank[1] * 1000.0
+        assert near(score_of(base, "y.ts"), y_rank + 60.0)
+        let fixes = ranked(g, Boost { bug_fix: true, ..Boost.none() }, 3)
+        assert near(score_of(fixes, "y.ts"), y_rank + 120.0)
+        // With x.ts open: y.ts is a neighbour (+1) and changed with it 5 times, with a score of
+        // ln(5*6/25) > 0, so 5/5 * 0.6.
+        let open = ranked(g, Boost { open: ["x.ts"], ..Boost.none() }, 3)
+        let weights: Map<u64, f64> = Map.new()
+        weights.insert(0, BOOST_OPEN)
+        let boosted_rank = page_rank(g.edges, restarts(g.files, weights))[1] * 1000.0
+        assert near(score_of(open, "y.ts"), boosted_rank + 60.0 + 1.0 + 0.6)
+    }
+}
+
+test "a small barrel file scores 0.6 of its rank" {
+    provide { vein.grammars.TreeSitter } {
+        assert SMALL_BARREL_FACTOR == 0.6
+        let g = graph_of([("pkg/all.ts", "export * from './one'\n"), ("pkg/one.ts", "export const one = 1\n")])?
+        assert near(score_of(ranked(g, Boost.none(), 5), "pkg/all.ts"), g.rank[0] * 1000.0 * 0.6)
+    }
+}
+
+test "symbols in a file are ordered by who calls them" {
+    provide { vein.grammars.TreeSitter } {
+        assert CALL_OTHER_FILE == 1.0 && CALL_SAME_FILE == 0.3 && CALL_FROM_TEST == 0.2 && IMPORT_SCORE == 0.5 && TYPE_IMPORT_SCORE == 0.15
+        let g = graph_of([
+            ("lib.ts", "export function fromTest() {}\nexport function sameFile() {}\nexport function fromOther() {}\nsameFile()\n"),
+            ("use.ts", "import { fromOther } from './lib'\nfromOther()\n"),
+            ("use.test.ts", "import { fromTest } from './lib'\nfromTest()\n"),
+        ])?
+        let names: Vec<str> = []
+        for s in top_symbols(g, "lib.ts", 3) { names.push(s.name.clone()) }
+        // 1 + 0.5, 0.2 + 0.5, 0.3.
+        assert names == ["fromOther", "fromTest", "sameFile"]
+    }
+}
+
+test "queries find symbols by name, part of a name, file and line, with callers marked as guesses" {
+    provide { vein.grammars.TreeSitter } {
+        let g = shop()?
+        let found = symbols_named(g, "priceOf")
+        assert found.len() == 1 && found[0].file == "src/price.ts" && found[0].line == 1 && found[0].end_line == 3
+        assert find_containing(g, "PRICE", 10).symbols.len() == 1
+        assert symbols_in(g, "src/price.ts").len() == 2
+        assert symbol_at(g, "src/shop.ts", 3).unwrap_or(found[0].clone()).name == "openShop"
+        assert importers(g, "src/price.ts") == ["src/shop.ts"]
+        assert call_count(g, found[0]) == 1
+        assert callers(g, found[0]) == [Reference { file: "src/shop.ts", line: 3, certainty: .Guess }]
+    }
+}
+
+test "imports resolve through tsconfig aliases, package names and Rust module paths" {
+    provide { vein.grammars.TreeSitter } {
+        let records = made([
+            ("web/src/a.ts", "import { fmtDate } from '~/util'\nimport { sharedThing } from '@acme/shared/thing'\n"),
+            ("web/src/util.ts", "export const fmtDate = () => 1\n"),
+            ("shared/src/thing.ts", "export const sharedThing = 1\n"),
+            ("core/src/lib.rs", "pub mod store;\nmod run;\n"),
+            ("core/src/store.rs", "pub struct Store;\n"),
+            ("core/src/run.rs", "use crate::store::Store;\nuse super::store;\n"),
+        ])?
+        let manifests: Vec<Manifest> = [
+            Manifest { path: "web/tsconfig.json", text: "{ // aliases\n \"compilerOptions\": { \"paths\": { \"~/*\": [\"./src/*\"], }, } }" },
+            Manifest { path: "shared/package.json", text: "{\"name\":\"@acme/shared\",\"exports\":{\"./*\":\"./src/*.ts\"}}" },
+            Manifest { path: "core/Cargo.toml", text: "[package]\nname = \"core-lib\"\n" },
+        ]
+        let g = build(records, manifests, vein.history.empty())
+        assert link_weight(g, "web/src/a.ts", "web/src/util.ts") > 0.0
+        assert link_weight(g, "web/src/a.ts", "shared/src/thing.ts") > 0.0
+        assert link_weight(g, "core/src/run.rs", "core/src/store.rs") > 0.0
+        assert link_weight(g, "core/src/lib.rs", "core/src/run.rs") > 0.0
+    }
+}
+
+test "imports of other languages resolve to the file they name" {
+    provide { vein.grammars.TreeSitter } {
+        let records = made([
+            ("pkg/app.py", "from .models import User\nimport pkg.util\n"),
+            ("pkg/models.py", "class User:\n    pass\n"),
+            ("pkg/util.py", "def helper():\n    pass\n"),
+            ("c/app.c", "#include \"shop.h\"\n"),
+            ("c/include/shop.h", "#define LIMIT 3\n"),
+            ("j/App.java", "import com.shop.Price;\nclass App {}\n"),
+            ("j/src/com/shop/Price.java", "public class Price {}\n"),
+            ("r/app.rb", "require_relative 'price'\n"),
+            ("r/price.rb", "class Price\nend\n"),
+        ])?
+        let g = build(records, [], vein.history.empty())
+        for pair in [("pkg/app.py", "pkg/models.py"), ("pkg/app.py", "pkg/util.py"), ("c/app.c", "c/include/shop.h"), ("j/App.java", "j/src/com/shop/Price.java"), ("r/app.rb", "r/price.rb")] {
+            assert link_weight(g, pair.0, pair.1) > 0.0
+        }
+    }
+}
+
+fn quality_repo() -> Graph needs { vein.grammars.TreeSitter, std.sys.Fs } fails { std.sys.IoError, std.Malformed, vein.protocol.NotReady } {
+    let sources: Vec<(str, str)> = []
+    for name in ["a.ts", "b.ts", "c.ts"] { sources.push((name.clone(), std.sys.Fs.read_text("tests/fixtures/repos/quality/$name")?)) }
+    graph_of(sources)?
+}
+
+test "duplicate code is reported for functions with the same body under different names" {
+    provide { vein.grammars.TreeSitter, std.sys.Host } {
+        assert MIN_DUPLICATE_LINES == 5
+        let found = duplicates(quality_repo()?, 10)
+        assert found.len() == 1 && found[0].lines == 6
+        let copies: Vec<str> = []
+        for s in found[0].copies { copies.push("${s.file}:${s.name}:${s.line}") }
+        // `tiny` and `neverCalled` are alike but too short; `totalDifferent` differs.
+        assert copies == ["a.ts:totalPrice:1", "b.ts:totalWeight:3"]
+    }
+}
+
+test "dead code is reported for names nothing uses" {
+    provide { vein.grammars.TreeSitter, std.sys.Host } {
+        let names: Vec<str> = []
+        for s in dead(quality_repo()?, 10) { names.push(s.name.clone()) }
+        assert names == ["neverCalled", "alsoUnused"]
+    }
+}
+
+test "an entry point gets four times the weight of the 0.3 share, on every request" {
+    provide { vein.grammars.TreeSitter } {
+        // Two files with no links: each rank is its restart weight, 0.7/2 and 0.7/2 + 0.3.
+        let g = graph_of([("main.ts", "export const one = 1\n"), ("other.ts", "export const two = 2\n")])?
+        let files = ranked(g, Boost.none(), 5)
+        assert near(score_of(files, "main.ts"), 650.0) && near(score_of(files, "other.ts"), 350.0)
+        // Opened, the other file weighs 2 beside the entry point's 4.
+        let open = ranked(g, Boost { open: ["other.ts"], ..Boost.none() }, 5)
+        assert near(score_of(open, "other.ts"), (0.35f64 + 0.3 * 2.0 / 6.0) * 1000.0)
+    }
+}
+
+test "changing together adds no link where an import already links the two either way" {
+    provide { vein.grammars.TreeSitter } {
+        let commits: Vec<vein.history.Commit> = []
+        for _ in 0..2 { commits.push(vein.history.Commit { subject: "work", files: ["a.ts", "b.ts"] }) }
+        let records = made([("a.ts", "import { alpha } from './b'\nalpha()\n"), ("b.ts", "export function alpha() {}\n")])?
+        let g = build(records, [], vein.history.build(commits))
+        assert near(link_weight(g, "a.ts", "b.ts"), 3.0 * rarity(2, 1))
+        assert link_weight(g, "b.ts", "a.ts") == 0.0
+    }
+}
+
+// Review round: each of these failed before its fix.
+
+fn files_of(refs: Vec<Reference>) -> str {
+    let out: Vec<str> = []
+    for r in refs { out.push("${r.file}:${r.line}") }
+    std.text.join(out, " ")
+}
+
+test "a default import reaches the definition it names" {
+    provide { vein.grammars.TreeSitter } {
+        let g = graph_of([
+            ("app.ts", "import Thing from './widget'\nThing()\n"),
+            ("widget.ts", "export default function Widget() {}\n"),
+            ("page.ts", "import Other from './value'\nOther()\n"),
+            ("value.ts", "const Built = () => 1\nexport default Built\n"),
+        ])?
+        assert files_of(callers(g, find_one(g, "Widget"))) == "app.ts:2"
+        assert files_of(callers(g, find_one(g, "Built"))) == "page.ts:2"
+        assert near(link_weight(g, "app.ts", "widget.ts"), 3.0 * rarity(4, 1))
+    }
+}
+
+fn find_one(g: Graph, name: str) -> Symbol {
+    let found = symbols_named(g, name)
+    assert found.len() >= 1
+    found[0].clone()
+}
+
+test "a bare module name is external unless the language resolves it in the repo" {
+    provide { vein.grammars.TreeSitter } {
+        let g = graph_of([
+            ("tool/run.py", "import logging\n"),
+            ("app/util/logging.py", "def setup():\n    pass\n"),
+            ("src/a.c", "#include <string.h>\n"),
+            ("cc/lib/string.h", "#define X 1\n"),
+            ("bin/x.rb", "require 'json'\n"),
+            ("lib/json.rb", "class Parser\nend\n"),
+        ])?
+        assert link_weight(g, "tool/run.py", "app/util/logging.py") == 0.0
+        assert link_weight(g, "src/a.c", "cc/lib/string.h") == 0.0
+        assert link_weight(g, "bin/x.rb", "lib/json.rb") == 0.0
+    }
+}
+
+test "super inside an inline test module stays in the file" {
+    provide { vein.grammars.TreeSitter } {
+        let g = graph_of([
+            ("src/lib.rs", "pub mod store;\n"),
+            ("src/store.rs", "pub fn open_store() {}\n#[cfg(test)]\nmod tests {\n    use super::*;\n}\n"),
+        ])?
+        assert importers(g, "src/lib.rs").is_empty()
+    }
+}
+
+test "a file that defines and re-exports is listed as imported, with or without export from" {
+    provide { vein.grammars.TreeSitter } {
+        let g = graph_of([
+            ("a.ts", "import { fromImpl, passedOn } from './mix'\nfromImpl()\npassedOn()\n"),
+            ("mix.ts", "export * from './impl'\nimport { passedOn } from './other'\nexport { passedOn }\nexport const own = 1\n"),
+            ("impl.ts", "export function fromImpl() {}\n"),
+            ("other.ts", "export function passedOn() {}\n"),
+        ])?
+        assert importers(g, "mix.ts") == ["a.ts"]
+        assert importers(g, "other.ts").contains("a.ts") && importers(g, "impl.ts").contains("a.ts")
+        assert files_of(callers(g, find_one(g, "passedOn"))) == "a.ts:3"
+    }
+}
+
+test "Python from-package imports and aliases link to the module and keep calls" {
+    provide { vein.grammars.TreeSitter } {
+        let g = graph_of([
+            ("app/a.py", "from . import models\n"),
+            ("app/models.py", "def make():\n    pass\n"),
+            ("b.py", "from app import views\n"),
+            ("app/views.py", "def show():\n    pass\n"),
+            ("c.py", "from app.models import make as build\nbuild()\n"),
+        ])?
+        assert link_weight(g, "app/a.py", "app/models.py") > 0.0
+        assert link_weight(g, "b.py", "app/views.py") > 0.0
+        assert files_of(callers(g, find_one(g, "make"))) == "c.py:2"
+    }
+}
+
+test "CommonJS exports and Rust macros are visible from other files" {
+    provide { vein.grammars.TreeSitter } {
+        let g = graph_of([
+            ("a.js", "const { helper } = require('./b')\nhelper()\nlater()\n"),
+            ("b.js", "function helper() {}\nexports.later = function () {}\nmodule.exports.helper = helper\n"),
+            ("m.rs", "macro_rules! shout { () => {} }\n"),
+            ("u.rs", "fn go() { shout!(); }\n"),
+        ])?
+        assert files_of(callers(g, find_one(g, "helper"))) == "a.js:2"
+        assert files_of(callers(g, find_one(g, "later"))) == "a.js:3"
+        assert files_of(callers(g, find_one(g, "shout"))) == "u.rs:1"
+    }
+}
+
+test "a default or namespace import is weighed by the name it binds" {
+    provide { vein.grammars.TreeSitter } {
+        let sources: Vec<(str, str)> = [("lib.ts", "export default function make() {}\n"), ("all.ts", "export const one = 1\n")]
+        sources.push(("a.ts", "import make from './lib'\nimport * as bag from './all'\n"))
+        for i in 0..3 { sources.push(("d$i.ts", "import other from './missing'\nimport * as thing from './missing'\n")) }
+        let g = graph_of(sources)?
+        assert near(link_weight(g, "a.ts", "lib.ts"), 3.0 * rarity(6, 1))
+        assert near(link_weight(g, "a.ts", "all.ts"), 3.0 * rarity(6, 1))
+    }
+}
+
+test "all overloads of a name share the callers" {
+    provide { vein.grammars.TreeSitter } {
+        let g = graph_of([
+            ("a.ts", "import { pick } from './b'\npick(1)\n"),
+            ("b.ts", "export function pick(a: number): void\nexport function pick(a: any) {}\n"),
+        ])?
+        for s in symbols_named(g, "pick") { assert files_of(callers(g, s)) == "a.ts:2" }
+    }
+}
+
+test "Go packages, C# and PHP namespaces, Swift modules and Bash sources resolve to files" {
+    provide { vein.grammars.TreeSitter } {
+        let records = made([
+            ("cmd/main.go", "package main\nimport \"example.com/shop/price\"\n"),
+            ("price/price.go", "package price\nfunc Of() {}\n"),
+            ("App.cs", "using Shop.Price;\n"),
+            ("Shop/Price/Money.cs", "class Money {}\n"),
+            ("web/index.php", "<?php\nuse App\\Models\\User;\n"),
+            ("web/src/Models/User.php", "<?php\nclass User {}\n"),
+            ("Sources/App/main.swift", "import Pricing\n"),
+            ("Sources/Pricing/Price.swift", "struct Price {}\n"),
+            ("run.sh", "source ./env.sh\n"),
+            ("env.sh", "A=1\n"),
+        ])?
+        let manifests: Vec<Manifest> = [
+            Manifest { path: "go.mod", text: "module example.com/shop\n" },
+            Manifest { path: "web/composer.json", text: "{\"autoload\":{\"psr-4\":{\"App\\\\\":\"src/\"}}}" },
+        ]
+        let g = build(records, manifests, vein.history.empty())
+        for pair in [("cmd/main.go", "price/price.go"), ("App.cs", "Shop/Price/Money.cs"), ("web/index.php", "web/src/Models/User.php"), ("Sources/App/main.swift", "Sources/Pricing/Price.swift"), ("run.sh", "env.sh")] {
+            assert link_weight(g, pair.0, pair.1) > 0.0
+        }
+    }
+}
+
+test "tsconfig targets are all tried, extends is followed and baseUrl works alone" {
+    provide { vein.grammars.TreeSitter } {
+        let records = made([
+            ("web/src/a.ts", "import { one } from '@/one'\nimport { two } from 'lib/two'\n"),
+            ("web/gen/one.ts", "export const one = 1\n"),
+            ("web/base/lib/two.ts", "export const two = 2\n"),
+        ])?
+        let manifests: Vec<Manifest> = [
+            Manifest { path: "tsconfig.base.json", text: "{\"compilerOptions\":{\"baseUrl\":\"web/base\"}}" },
+            Manifest { path: "web/tsconfig.json", text: "{\"extends\":\"../tsconfig.base.json\",\"compilerOptions\":{\"paths\":{\"@/*\":[\"../src/*\",\"../gen/*\"]}}}" },
+        ]
+        let g = build(records, manifests, vein.history.empty())
+        assert link_weight(g, "web/src/a.ts", "web/gen/one.ts") > 0.0
+        assert link_weight(g, "web/src/a.ts", "web/base/lib/two.ts") > 0.0
+    }
+}
+
+test "barrels that all re-export each other are walked once" {
+    provide { vein.grammars.TreeSitter, std.sys.Host } {
+        let sources: Vec<(str, str)> = [("a.ts", "import { nowhere } from './b0'\n")]
+        for i in 0..80 {
+            let text = ""
+            for j in 0..80 {
+                if i != j { text.push("export * from './b$j'\n") }
+            }
+            sources.push(("b$i.ts", text))
+        }
+        let records = made(sources)?
+        let started = std.sys.Clock.now()
+        let _ = build(records, [], vein.history.empty())
+        assert std.sys.Clock.now() - started < 3000000000
+    }
+}
+
+test "code that a runtime or framework calls is not reported dead" {
+    provide { vein.grammars.TreeSitter } {
+        let g = graph_of([
+            ("lib.rs", "#[test]\nfn checks_it() {}\n#[tokio::test]\nasync fn checks_async() {}\n"),
+            ("main.go", "package main\nfunc init() {}\n"),
+            ("pages/home.tsx", "export default function HomePage() {}\n"),
+            ("Panel.vue", "<template><button @click=\"toggle\">{{ label() }}</button></template>\n<script setup>\nfunction toggle() {}\nfunction label() {}\n</script>\n"),
+            ("B.svelte", "<script>\nfunction submit() {}\n</script>\n<form on:submit={submit}></form>\n"),
+        ])?
+        let names: Vec<str> = []
+        for s in dead(g, 20) { names.push(s.name.clone()) }
+        assert names.is_empty()
+    }
+}
+
+test "lines that only look like comments still count when duplicates are compared" {
+    provide { vein.grammars.TreeSitter } {
+        let one = "void a(int *p, int *q) {\n  int x = 1;\n  int y = 2;\n  int z = 3;\n  int w = 4;\n  *p = 1;\n}\n"
+        let two = "void b(int *p, int *q) {\n  int x = 1;\n  int y = 2;\n  int z = 3;\n  int w = 4;\n  *q = 2;\n}\n"
+        assert duplicates(graph_of([("a.c", one.clone()), ("b.c", two)])?, 10).is_empty()
+        let three = "void c(int *p, int *q) {\n  int x = 1; // other words\n  int y = 2;\n  int z = 3;\n  int w = 4;\n  /* and more */\n  *p = 1;\n}\n"
+        assert duplicates(graph_of([("a.c", one), ("c.c", three)])?, 10).len() == 1
+    }
+}
+
+// Exact numbers, so that swapping or dropping a term fails.
+
+test "symbol scores are exactly calls, then imports, as the handoff weighs them" {
+    provide { vein.grammars.TreeSitter } {
+        let g = graph_of([
+            ("lib.ts", "export function fromTest() {}\nexport function sameFile() {}\nexport function fromOther() {}\nexport interface OnlyType { a: string }\nsameFile()\n"),
+            ("use.ts", "import { fromOther } from './lib'\nimport type { OnlyType } from './lib'\nfromOther()\n"),
+            ("use.test.ts", "import { fromTest } from './lib'\nfromTest()\n"),
+        ])?
+        let want: Vec<(str, f64)> = [("fromTest", 0.7), ("sameFile", 0.3), ("fromOther", 1.5), ("OnlyType", 0.15)]
+        for w in want {
+            let s = find_one(g, w.0)
+            let score: f64 = g.symbol_scores.lookup(def_key(g.by_path.lookup("lib.ts") ?? 0, def_line(g, s))) ?? 0.0
+            assert near(score, w.1)
+        }
+    }
+}
+
+fn def_line(g: Graph, s: Symbol) -> u64 {
+    let f = g.by_path.lookup(s.file) ?? 0
+    for d in 0..g.files[f].definitions.len() {
+        if g.files[f].definitions[d].name == s.name { return d }
+    }
+    0
+}
+
+test "each reason boosts by exactly its weight, and prompt words from 3 to 8" {
+    provide { vein.grammars.TreeSitter } {
+        let g = graph_of([
+            ("one.ts", "export const alpha_beta_gamma_delta_epsilon_zeta_eta = 1\n"),
+            ("two.ts", "export const two = 1\n"),
+            ("three.ts", "export const three = 1\n"),
+        ])?
+        assert weight_of(g, Boost { edited: ["two.ts"], ..Boost.none() }, "two.ts") == 5.0
+        assert weight_of(g, Boost { mentioned: ["two.ts"], ..Boost.none() }, "two.ts") == 3.0
+        assert weight_of(g, Boost { open: ["two.ts"], ..Boost.none() }, "two.ts") == 2.0
+        assert weight_of(g, Boost { open: ["two.ts"], edited: ["two.ts"], ..Boost.none() }, "two.ts") == 5.0
+        let words: Vec<str> = ["alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta"]
+        let want: Vec<f64> = [3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 8.0]
+        for n in 0..7 {
+            let prompt: Vec<str> = []
+            for i in 0..n + 1 { prompt.push(words[i].clone()) }
+            assert weight_of(g, Boost { prompt_words: prompt, ..Boost.none() }, "one.ts") == want[n]
+        }
+    }
+}
+
+test "a name in 5 percent of files still links and one more file stops it" {
+    provide { vein.grammars.TreeSitter } {
+        for users in [5u64, 6] {
+            let sources: Vec<(str, str)> = [("d1.ts", "export function emit() {}\n"), ("d2.ts", "export function emit() {}\n")]
+            for i in 0..users { sources.push(("u$i.ts", "emit()\n")) }
+            for i in users..98 { sources.push(("o$i.ts", "const x = 1\n")) }
+            let g = graph_of(sources)?
+            assert (link_weight(g, "u0.ts", "d1.ts") > 0.0) == (users == 5)
+        }
+    }
+}
+
+test "PageRank stops at 20 iterations, or as soon as a step moves less than a millionth" {
+    let links: Vec<Map<u64, f64>> = [Map.new(), Map.new()]
+    links[0].insert(1, 1.0)
+    links[1].insert(0, 1.0)
+    let edges = edges_of(links)
+    // A walk that swings between two files never settles: it is cut at 20 steps.
+    assert tight(page_rank(edges, [1.0, 0.0])[0], 0.5583489737415336)
+    // Nearly settled from the start: the step that moves less than 1e-6 is the last.
+    assert tight(page_rank(edges, [0.500001, 0.499999])[0], 0.49999986824388715)
+}
+
+fn symbols_named(g: Graph, name: str) -> Vec<Symbol> { find(g, name).symbols.clone() }
+
+fn weight_of(g: Graph, boost: Boost, path: str) -> f64 {
+    boosted(g, boost).lookup(g.by_path.lookup(path) ?? 0) ?? 0.0
+}
+
+fn tight(a: f64, b: f64) -> bool { a - b < 0.000000000001 && b - a < 0.000000000001 }
+
+test "a very long chain of re-exports and a very deep manifest do not exhaust the stack" {
+    provide { vein.grammars.TreeSitter } {
+        let sources: Vec<(str, str)> = [("a.ts", "import { end } from './c0'\n")]
+        for i in 0..6000 { sources.push(("c$i.ts", "export * from './c${i + 1}'\n")) }
+        let records = made(sources)?
+        let deep = std.bytes.Bytes.new()
+        deep.push_str("{\"name\":\"x\",\"exports\":")
+        for _ in 0..100000 { deep.push_byte('[') }
+        for _ in 0..100000 { deep.push_byte(']') }
+        deep.push_str("}")
+        let manifests: Vec<Manifest> = [Manifest { path: "package.json", text: deep.to_str()? }]
+        let g = build(records, manifests, vein.history.empty())
+        assert file_count(g) == 6001
+    }
+}
+
+test "a name query says when it may be incomplete" {
+    provide { vein.grammars.TreeSitter } {
+        let records = made([("a.ts", "export function alpha() {}\n"), ("b.c", "int beta(void) { return alpha(); }\n")])?
+        records.push(skipped_record("gen.ts", .TypeScript, 0, 9, "minified"))
+        let g = build(records, [], vein.history.empty())
+        let answer = find(g, "alpha")
+        assert !answer.complete && answer.skipped_count == 1 && answer.skipped[0].reason == "minified"
+        assert answer.partial_languages == [.C]
+        let clean = build(made([("a.ts", "export function alpha() {}\n"), ("b.c", "int beta(void) { return 1; }\n")])?, [], vein.history.empty())
+        assert find(clean, "alpha").complete && find_containing(clean, "alph", 10).complete
+        assert !capabilities(.Go).calls == false && capabilities(.C).all_declarations == false && capabilities(.Css).calls == false
+    }
+}

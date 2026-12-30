@@ -1,0 +1,67 @@
+namespace vein.cli
+
+test "no service file means not running" {
+    provide { std.sys.MemFs } {
+        let r = try read_info("/v")
+        assert r == .Err(NoAnswer.NotRunning)
+    }
+}
+
+test "a broken service file means not running" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/v")?
+        std.sys.write_text("/v/service.json", "{half")?
+        assert (try read_info("/v")).is_err()
+    }
+}
+
+test "a service file is read" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/v")?
+        let info = vein.protocol.ServiceInfo { port: 4000, pid: 9, version: "0.1.0", token: "t" }
+        std.sys.write_text("/v/service.json", std.json.encode(info))?
+        assert read_info("/v")? == info
+    }
+}
+
+test "a slow service costs at most the budget" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-cli")?
+        let dir = tmp.path()
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { reuse_addr: false, reuse_port: false, backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let info = vein.protocol.ServiceInfo { port: std.sys.Net.local_port(listener)?.to_u64(), pid: 1, version: "0.1.0", token: "t" }
+        std.sys.write_text(vein.protocol.service_file(dir), std.json.encode(info))?
+        let started = std.sys.Clock.now()
+        let r = try call(dir, vein.protocol.METHOD_HOOK, "{}", 100000000)
+        assert r == .Err(NoAnswer.TimedOut)
+        assert std.sys.Clock.now() - started < 2000000000
+    }
+}
+
+fn running_with(vars: Vec<(str, str)>) -> bool needs { std.sys.Fs } fails { std.Malformed } {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from(vars)?) } { running() }
+}
+
+test "VEIN=0 turns the hook off even with a service to call" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-off")?
+        let dir = tmp.path()
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        std.sys.write_text(vein.protocol.service_file(dir), "{}")?
+        assert running_with([("VEIN_HOME", dir.clone())])?
+        assert !running_with([("VEIN_HOME", dir.clone()), ("VEIN", "0")])?
+    }
+}
+
+
+test "no command line makes vein exit 2" {
+    provide { std.sys.Host, std.sys.FsSys, std.tasks.PoolTasks } {
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("VEIN", "0"), ("VEIN_HOME", "/nowhere")])?) } {
+            let lines: Vec<Vec<str>> = [[], ["hok", "claude"], ["service"], ["service", "bogus"], ["--help"]]
+            for args in lines { assert command_line(args) == 1 }
+            assert command_line(["hook"]) == 0 && command_line(["hook", "nobody"]) == 0 && command_line(["version"]) == 0
+        }
+    }
+}

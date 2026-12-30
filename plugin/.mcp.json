@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "vein": {
+      "command": "vein",
+      "args": [
+        "mcp"
+      ]
+    }
+  }
+}

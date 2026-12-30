@@ -1,0 +1,72 @@
+namespace vein.cli
+
+pub const HOOK_BUDGET_NS: u64 = 1500000000
+
+/// Why the service gave no usable answer. Callers treat every reason the same: carry on without Vein.
+@derive(Eq, Show)
+pub enum NoAnswer { NotRunning, Unreachable, TimedOut, Refused { why: str }, Garbled }
+
+pub fn read_info(dir: str) -> vein.protocol.ServiceInfo needs { std.sys.Fs } fails { NoAnswer } {
+    let file = vein.protocol.service_file(dir)
+    let text = try { std.sys.Fs.read_text(file)? } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => fail NoAnswer.NotRunning
+    }
+    try { std.json.decode(text)? } catch { std.json.Bad { .. } => fail NoAnswer.NotRunning }
+}
+
+/// Sends one request and waits at most `budget_ns` for the whole exchange.
+pub fn call(dir: str, method: str, move params: str, budget_ns: u64) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Stdio } fails { NoAnswer } {
+    let info = read_info(dir)?
+    let deadline = std.sys.Clock.now() + budget_ns
+    let conn = try {
+        connect(info.port.to_u16())?
+    } catch {
+        std.sys.IoError { .. } => {
+            forget_stale(dir, info)
+            fail NoAnswer.Unreachable
+        }
+    }
+    defer std.sys.Net.close_quiet(move conn)
+    let request = vein.protocol.Request { token: info.token, id: 1, method: method.clone(), params }
+    try { std.sys.Net.send(conn, vein.protocol.encode_line(request))? } catch { std.sys.IoError { .. } => fail NoAnswer.Unreachable }
+    let .Some(buf) = vein.protocol.read_message(conn, deadline, deadline, std.u64.MAX) else { fail NoAnswer.TimedOut }
+    let line = try { buf.to_str()? } catch { std.Malformed { .. } => fail NoAnswer.Garbled }
+    let response: vein.protocol.Response = try { vein.protocol.decode_line(line)? } catch { std.json.Bad { .. } => fail NoAnswer.Garbled }
+    if !response.ok { fail NoAnswer.Refused { why: response.error ?? "" } }
+    response.result
+}
+
+/// A service that died leaves its file behind, and every later call would pay for a refused
+/// connection. Remove the file unless a new service has already replaced it.
+fn forget_stale(dir: str, seen: vein.protocol.ServiceInfo) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Net } {
+    let now: Option<vein.protocol.ServiceInfo> = try read_info(dir)
+    if now is .Some(current) {
+        if current == seen && !listening(seen.port.to_u16()) {
+            try { std.sys.Fs.remove(vein.protocol.service_file(dir))? } catch { std.sys.IoError { path, .. } => note("could not remove $path") }
+        }
+    }
+}
+
+/// Connects to the service. Windows reports a connection made with a time limit up to 25 ms late, so
+/// this one has none; a refusal would take 2 seconds, so a port nobody holds is not tried.
+fn connect(port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    if !listening(port) { fail std.sys.io(.NotFound, "the service") }
+    std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+}
+
+/// Whether something holds the port: taking it fails then.
+fn listening(port: u16) -> bool needs { std.sys.Net } {
+    let taken = try std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions { reuse_addr: false, reuse_port: false, backlog: 1 })
+    match move taken {
+        .Ok(listener) => {
+            std.sys.Net.close_quiet(move listener)
+            false
+        }
+        .Err(_) => true,
+    }
+}
+
+/// Says why Vein stayed out of the way, but only when asked: agents show a hook's stderr to the user.
+pub fn note(what: str) needs { std.sys.Env, std.sys.Stdio } {
+    if (std.sys.Env.var("VEIN_DEBUG") ?? "") == "1" { std.sys.Stdio.eprintln("vein: $what") }
+}

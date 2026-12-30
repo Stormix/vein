@@ -1,0 +1,122 @@
+namespace vein.service
+
+// What the worker holds for hooks and tool calls, beside the graph. Each part has its own lock, so
+// a slow language server does not hold up the database.
+
+pub struct Brain {
+    /// The one open database. On Windows the writer keeps the file locked, which also keeps a second
+    /// service off the same data folder.
+    store: std.sync.Mutex<vein.store.Store>
+    servers: std.sync.Mutex<vein.lsp.Pool>
+    counted: std.sync.Mutex<vein.protocol.Stats>
+    pending: std.sync.Mutex<Map<str, Pending>>
+    /// Every conversation's state for the hook rules.
+    live: std.sync.Mutex<vein.hooks.Live>
+    outlines: std.sync.Mutex<Map<str, KeptOutline>>
+    /// What past sessions taught, by project root.
+    learned: std.sync.Mutex<Map<str, vein.memory.Lessons>>
+    /// What Git last said about each project, for telling its writes from edits.
+    moved: std.sync.Mutex<Map<str, GitAnswer>>
+    /// Work a hook left for after its answer.
+    later: std.sync.Mutex<Later>
+}
+
+/// Writes that no answer waits for. `keep` does them, in order.
+struct Later {
+    log: Vec<vein.memory.LogItem>
+    notes_used: Vec<u64>
+    stats: bool
+    /// Projects whose language server should be started before the first edit, with one code file each.
+    warm: Vec<Warm>
+}
+
+struct Warm {
+    root: str
+    file: str
+    /// Turns left to wait for its server.
+    tries: u64
+}
+
+/// Files waiting for their language server; more would only delay the newest.
+const WARM_MAX: u64 = 4
+
+fn Later.none() -> Later { Later { log: [], notes_used: [], stats: false, warm: [] } }
+
+fn new_brain(move store: vein.store.Store, dir: str) -> Brain needs { std.sys.Clock, std.sys.Fs } {
+    Brain {
+        store: std.sync.Mutex.new(move store),
+        servers: std.sync.Mutex.new(vein.lsp.Pool.new(vein.lsp.Config.new(dir))),
+        counted: std.sync.Mutex.new(load_stats(dir)),
+        pending: std.sync.Mutex.new(Map.new()),
+        live: std.sync.Mutex.new(vein.hooks.Live.new(dir)),
+        outlines: std.sync.Mutex.new(Map.new()),
+        learned: std.sync.Mutex.new(Map.new()),
+        moved: std.sync.Mutex.new(Map.new()),
+        later: std.sync.Mutex.new(Later.none()),
+    }
+}
+
+fn close_brain(move brain: Brain) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    let Brain { store, servers, counted, pending, live, outlines, learned, moved, later } = move brain
+    let _ = std.sync.Mutex.into_inner(move pending)
+    let _ = std.sync.Mutex.into_inner(move counted)
+    let _ = std.sync.Mutex.into_inner(move live)
+    let _ = std.sync.Mutex.into_inner(move outlines)
+    let _ = std.sync.Mutex.into_inner(move learned)
+    let _ = std.sync.Mutex.into_inner(move moved)
+    let _ = std.sync.Mutex.into_inner(move later)
+    vein.lsp.Pool.close(std.sync.Mutex.into_inner(move servers))
+    vein.store.Store.close(std.sync.Mutex.into_inner(move store))
+}
+
+/// One hook event: gather what the rules need and let them decide. Whatever the answer does not
+/// depend on is left for `keep`.
+fn hook(server: Server, brain: Brain, event: vein.protocol.HookEvent) -> vein.protocol.HookDecision
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks, std.sys.Stdio, vein.grammars.TreeSitter } {
+    vein.tools.note_caller(server.host, event)
+    let settings = vein.protocol.Settings.load(server.dir, server.overrides.under(event.switches))
+    let repo = git_root(event.cwd)
+    let root: str = repo.clone() ?? tidy_root(event.cwd)
+    // Indexed in the background, ready for later requests.
+    if repo.is_some() && !too_broad(root, server.home) { want(server.index, root) }
+    let now_ms = std.time.wall_ns().to_u64() / 1000000
+    let key = vein.hooks.session_key(event)
+    let session = brain.live.with { mut live => live.glance(key) }
+    let facts = facts_for(server, brain, event, Around { root: root.clone(), cwd: event.cwd.clone(), session, settings, now_ms })
+    if event.kind == .SessionStart {
+        facts.log = brain.store.with { mut store =>
+            // This conversation's log is given back here, so everything before it has to be in it.
+            if event.source == .Some(.Compact) { write_log(mut store, brain) }
+            let added: Option<Option<str>> = try vein.memory.at_start(mut store, root, event, now_ms)
+            added ?? .None
+        }
+    }
+    let outcome = brain.live.with { mut live => live.decide(event, facts, settings, now_ms) }
+    let decision = outcome.decision.clone()
+    // The link must work, so a result is only cut once its full text is on disk.
+    if outcome.save is .Some(save) {
+        let saved = try vein.output.save(save.path, save.text)
+        if saved.is_err() { decision = vein.protocol.HookDecision.none() }
+    }
+    if is_edit(event) {
+        if edit_hook(server, brain, event, root) is .Some(said) {
+            decision.add_context = match decision.add_context {
+                .Some(first) => .Some("$first\n\n$said"),
+                .None => .Some(said.clone()),
+            }
+        }
+    }
+    let counts = count(brain.counted, event, decision, facts.notes.len())
+    let warm = to_warm(event, root)
+    let logs = event.kind != .BeforeTool
+    brain.later.with { mut later =>
+        if logs { later.log.push(vein.memory.LogItem { root: root.clone(), event: event.clone(), at_ms: now_ms }) }
+        for id in outcome.notes_used { later.notes_used.push(id) }
+        if counts { later.stats = true }
+        if warm is .Some(w) {
+            let known = (later.warm.filter { x => x.file == w.file }).len() > 0
+            if !known && later.warm.len() < WARM_MAX { later.warm.push(w.clone()) }
+        }
+    }
+    decision
+}

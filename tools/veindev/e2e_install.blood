@@ -1,0 +1,241 @@
+namespace veindev
+
+// Install, the scheduled task and uninstall with the real programs, against throwaway homes and a
+// throwaway data folder. Creates one scheduled task named after that folder, and removes it again.
+
+const HOME_SETTINGS: str = "{\r\n  \"hooks\": {\r\n    \"Stop\": [{ \"hooks\": [{ \"type\": \"command\", \"command\": \"node other.js\" }] }]\r\n  }\r\n}\r\n"
+const HOME_TOML: str = "# mine\nmodel = \"gpt-6-luna\"\n\n[mcp_servers.other]\ncommand = \"node\"\n"
+
+struct Homes { root: str, claude: str, codex: str }
+
+fn seed_homes(root: str) -> Homes needs { std.sys.Fs } fails { std.sys.IoError } {
+    let homes = Homes { root: root.clone(), claude: "$root\\claude", codex: "$root\\codex" }
+    std.sys.Fs.make_dir_all(homes.claude)?
+    std.sys.Fs.make_dir_all(homes.codex)?
+    std.sys.Fs.make_dir_all("$root\\skills\\vein")?
+    std.sys.write_text("$root\\skills\\vein\\SKILL.md", "---\nname: vein\ndescription: test\n---\n")?
+    std.sys.write_text("${homes.claude}\\settings.json", HOME_SETTINGS)?
+    std.sys.write_text("${homes.codex}\\config.toml", HOME_TOML)?
+    homes
+}
+
+fn untouched(homes: Homes) -> bool needs { std.sys.Fs } {
+    (std.sys.Fs.read_text("${homes.claude}\\settings.json") ?? "") == HOME_SETTINGS
+        && (std.sys.Fs.read_text("${homes.codex}\\config.toml") ?? "") == HOME_TOML
+        && !(std.sys.Fs.exists("${homes.claude}\\.claude.json") ?? true)
+        && !(std.sys.Fs.exists("${homes.claude}\\skills") ?? true)
+        && !(std.sys.Fs.exists("${homes.codex}\\hooks.json") ?? true)
+        && !(std.sys.Fs.exists("${homes.codex}\\skills") ?? true)
+        && !(std.sys.Fs.exists("${homes.claude}\\settings.json.vein-backup") ?? true)
+        && !(std.sys.Fs.exists("${homes.codex}\\config.toml.vein-backup") ?? true)
+}
+
+/// Every task's name, or "" after saying that Windows would not list them.
+fn task_listed() -> str needs { std.sys.Process, std.sys.Stdio } {
+    let cmd = std.sys.command("schtasks")
+    for a in ["/Query", "/FO", "CSV", "/NH"] { std.sys.arg(mut cmd, a) }
+    try {
+        let output = std.sys.Process.run(cmd)?
+        output.stdout
+    } catch {
+        std.sys.IoError { path, .. } => {
+            say("could not run $path")
+            ""
+        }
+        std.sys.Nonzero { .. } => {
+            say("could not list the scheduled tasks")
+            ""
+        }
+    }
+}
+
+fn vein_tasks(listing: str) -> u64 {
+    let n: u64 = 0
+    for line in listing.lines() {
+        if line.contains("\\Vein\\service-") { n += 1 }
+    }
+    n
+}
+
+/// Starts the service from inside a kill-on-close job, then kills the whole job, the way an
+/// agent's shell or hook ends. Answers whether the service was started at all.
+fn start_inside_a_job_and_kill_it(exe: str, marker: str, env: Vec<str>) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let script = "& '$exe' service start; Set-Content -LiteralPath '$marker' -Value ok; Start-Sleep -Seconds 60"
+    let cmd = std.sys.command("powershell")
+    for a in ["-NoProfile", "-NonInteractive", "-Command"] { std.sys.arg(mut cmd, a) }
+    std.sys.arg(mut cmd, script)
+    cmd.env = .Some(env.clone())
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: false, detached: false }
+    try {
+        let child = std.sys.spawn_io(cmd, options)?
+        let deadline = std.sys.Clock.now() + 30000000000
+        let ready = false
+        while !ready && std.sys.Clock.now() < deadline {
+            std.sys.Clock.sleep(std.time.millis(100))
+            ready = std.sys.Fs.exists(marker) ?? false
+        }
+        std.sys.IoChild.abort(move child)
+        std.sys.Clock.sleep(std.time.millis(1000))
+        ready
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+pub fn e2e_install() -> bool needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let root = temp_home("install").replace("/", "\\")
+    let data = "$root\\data"
+    let exe = ".\\dist\\vein.exe"
+    let env = env_for(data)
+    let failed: u64 = 0
+    say("e2e install in $root")
+    let seeded: Option<Homes> = try seed_homes(root)
+    let .Some(homes) = seeded else {
+        say("  FAIL  could not prepare the homes")
+        return false
+    }
+    let flags: Vec<str> = ["--claude-home", homes.claude.clone(), "--codex-home", homes.codex.clone()]
+    let tasks_before = vein_tasks(task_listed())
+
+    let dry = run_with(["install", "--dry-run"], flags, env)
+    expect(mut failed, dry.code == 0 && dry.stdout.contains("scheduled task") && untouched(homes) && vein_tasks(task_listed()) == tasks_before, "a dry run lists the changes and makes none")
+
+    let broken = env.clone()
+    broken.push("VEIN_SERVICE=$root\\no-such-program.exe")
+    let refused = run_with(["install"], flags, broken)
+    expect(mut failed, refused.code == 1 && untouched(homes) && vein_tasks(task_listed()) == tasks_before, "when the service does not answer, install leaves nothing behind")
+
+    let installed = run_with(["install"], flags, env)
+    expect(mut failed, installed.code == 0 && installed.stdout.contains("running"), "install finishes and the service is running")
+    expect(mut failed, installed.stdout.contains("/hooks"), "install names the one step left for Codex")
+    expect(mut failed, vein_tasks(task_listed()) == tasks_before + 1, "install adds one scheduled task")
+    let status = vein(["service", "status"], "", env).stdout
+    let pid = number_after(status, "pid ")
+    let task = task_xml_of(data)
+    expect(mut failed, task.contains("<LogonTrigger>") && task.contains("<UserId>") && !task.contains("<Enabled>false"), "the task is set to start at this user's logon (a real logon is not part of this run)")
+    expect(mut failed, powershell("(Get-Process -Id $pid).PriorityClass") == "Normal", "the service runs at normal priority")
+    let _ = powershell("Stop-Process -Id $pid -Force")
+    std.sys.Clock.sleep(std.time.millis(3000))
+    let back = vein(["service", "status"], "", env)
+    expect(mut failed, back.code == 0 && number_after(back.stdout, "pid ") != pid, "a service that is killed comes back")
+    expect(mut failed, skills_installed(homes), "the four skills are installed from skills/")
+    expect(mut failed, plugin_matches(homes), "the plugin's hook files match what install writes")
+    let bare = run_with_name(homes, env)
+    expect(mut failed, bare, "run by its bare name from another folder, install still points at the real program")
+    let again = run_with(["install"], flags, env)
+    expect(mut failed, again.code == 0 && again.stdout.contains("nothing changed"), "a second install changes nothing")
+
+    expect(mut failed, vein(["service", "stop"], "", env).code == 0, "the service stops")
+    let survived = start_inside_a_job_and_kill_it(exe, "$root\\marker-task", env)
+    let status = vein(["service", "status"], "", env)
+    expect(mut failed, survived && status.code == 0, "a service started through the task outlives the job that started it")
+
+    // The control: without the task the same kill takes the service with it, so the check above means something.
+    expect(mut failed, vein(["service", "stop"], "", env).code == 0, "the service stops again")
+    let direct = env.clone()
+    direct.push("VEIN_SERVICE=dist\\vein-service.exe")
+    let started = start_inside_a_job_and_kill_it(exe, "$root\\marker-direct", direct)
+    expect(mut failed, started && vein(["service", "status"], "", env).code == 1, "a service started directly dies with that job")
+
+    let restarted = vein(["service", "start"], "", env)
+    expect(mut failed, restarted.code == 0, "the service starts again through the task")
+    let removed = run_with(["uninstall"], flags, env)
+    expect(mut failed, removed.code == 0, "uninstall finishes")
+    expect(mut failed, untouched(homes), "both homes are back to their old bytes, with nothing added")
+    expect(mut failed, vein_tasks(task_listed()) == tasks_before, "the scheduled task is gone")
+    let folder = powershell("$$s=New-Object -ComObject Schedule.Service; $$s.Connect(); $$n=@($$s.GetFolder('\\').GetFolders(1) | Where-Object Name -eq 'Vein'); if ($$n.Count -eq 0) { 'none' } else { $$n[0].GetTasks(1).Count }")
+    expect(mut failed, folder == "none" || folder != "0", "no empty Vein folder is left in Task Scheduler ($folder)")
+    expect(mut failed, vein(["service", "status"], "", env).code == 1, "the service is stopped")
+
+    // Never leave a task or a service behind, whatever failed above.
+    if failed != 0 {
+        let _ = run_with(["uninstall"], flags, env)
+        let _ = vein(["service", "stop"], "", env)
+    }
+    try { std.sys.Fs.remove_tree(root)? } catch { std.sys.IoError { path, .. } => say("could not remove $path") }
+    if failed == 0 { say("e2e install passed") } else { say("e2e install FAILED: ${failed}") }
+    failed == 0
+}
+
+fn run_with(first: Vec<str>, rest: Vec<str>, env: Vec<str>) -> Ran needs { std.sys.Process, std.sys.Clock } {
+    let args = first.clone()
+    for a in rest { args.push(a.clone()) }
+    vein(args, "", env)
+}
+
+/// The plugin ships the same Codex hooks as `vein install` writes. Both lists come from the
+/// adapters, which `install_tests.blood` checks for Claude Code too.
+fn plugin_matches(homes: Homes) -> bool needs { std.sys.Fs } {
+    squeeze(std.sys.Fs.read_text("plugin/hooks/codex.json") ?? "?") == squeeze(std.sys.Fs.read_text("${homes.codex}\\hooks.json") ?? "!")
+}
+
+fn squeeze(text: str) -> str {
+    text.replace(" ", "").replace("\r", "").replace("\n", "")
+}
+
+/// The four skills, installed by the built program from the repo's `skills` folder.
+fn skills_installed(homes: Homes) -> bool needs { std.sys.Fs } {
+    let all = true
+    for home in [homes.claude.clone(), homes.codex.clone()] {
+        for name in ["vein", "vein-goal", "vein-review", "vein-scout"] {
+            let source = std.sys.Fs.read_text("skills/$name/SKILL.md") ?? "?"
+            if (std.sys.Fs.read_text("$home\\skills\\$name\\SKILL.md") ?? "!") != source { all = false }
+        }
+    }
+    all
+}
+
+/// `cmd` started in the homes' folder finds `vein` through PATH, the way a user types it.
+fn run_with_name(homes: Homes, env: Vec<str>) -> bool needs { std.sys.Process, std.sys.Fs } {
+    let here: Vec<str> = []
+    for pair in env {
+        if pair.starts_with("Path=") || pair.starts_with("PATH=") {
+            let value = pair[5..pair.len()].clone()
+            let dist = (try std.sys.Fs.resolve("dist")).ok() ?? "dist"
+            here.push("PATH=$dist;$value")
+        } else {
+            here.push(pair.clone())
+        }
+    }
+    let cmd = std.sys.command("C:\\Windows\\System32\\cmd.exe")
+    for a in ["/d", "/c", "vein", "install", "--claude-home", homes.claude.clone(), "--codex-home", homes.codex.clone()] { std.sys.arg(mut cmd, a) }
+    cmd.cwd = homes.root.clone()
+    cmd.env = .Some(here)
+    let ran = try {
+        let _ = std.sys.Process.run(cmd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+        std.sys.Nonzero { .. } => false,
+    }
+    ran && !(std.sys.Fs.read_text("${homes.claude}\\settings.json") ?? "").contains("${homes.root.replace("\\", "\\\\")}\\\\vein.exe")
+}
+
+fn powershell(script: str) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("powershell")
+    for a in ["-NoProfile", "-NonInteractive", "-Command"] { std.sys.arg(mut cmd, a) }
+    std.sys.arg(mut cmd, script)
+    let ran: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    if ran is .Some(output) { output.stdout.trim().clone() } else { "" }
+}
+
+fn number_after(text: str, label: str) -> str {
+    let at: Option<u64> = try text.find(label)
+    let .Some(from) = at else { return "0" }
+    let i = from + label.len()
+    let out = ""
+    while i < text.len() && text.byte(i) >= '0' && text.byte(i) <= '9' {
+        out.push(text[i..i + 1])
+        i += 1
+    }
+    out
+}
+
+/// The task this data folder's manifest names, as Windows holds it.
+fn task_xml_of(data: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    let manifest = std.sys.Fs.read_text("$data\\install\\manifest.json") ?? ""
+    let at: Option<u64> = try manifest.find("service-")
+    let .Some(from) = at else { return "" }
+    let name = "\\Vein\\service-${number_after(manifest[from..manifest.len()].clone(), "service-")}"
+    powershell("schtasks /Query /TN '$name' /XML | Out-String")
+}

@@ -1,0 +1,11 @@
+{
+  "session_id": "session-004",
+  "transcript_path": "C:\\fixture\\home\\projects\\C--fixture-repo\\session-004.jsonl",
+  "cwd": "C:\\fixture\\repo",
+  "hook_event_name": "SessionStart",
+  "source": "fork",
+  "seconds_since_last_response": 1,
+  "context_tokens": 11137,
+  "prompt_cache_likely_expired": false,
+  "estimated_cache_write_usd": 0.0014
+}

@@ -1,0 +1,74 @@
+namespace veindev
+
+const WINDOWS_SUBSYSTEM: u64 = 2
+
+/// The subsystem field of a Windows program: 2 is windowless, 3 opens a console when it has none.
+fn subsystem(path: str) -> u64 needs { std.sys.Fs } {
+    let bytes = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return 0 }
+    if bytes.len() < 64 { return 0 }
+    let header = bytes[60].to_u64() + bytes[61].to_u64() * 256
+    let at = header + 24 + 68
+    if at >= bytes.len() { return 0 }
+    bytes[at].to_u64()
+}
+
+/// Whether the service whose worker is `pid` shows no window and can start programs without one.
+fn shows_nothing(pid: u64) -> bool needs { std.sys.Process, std.sys.Stdio } {
+    passes(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "tools/veindev/check-windows.ps1", "-Worker", "$pid"])
+}
+
+/// Starts `program` the way something without a console would.
+fn start_without_console(program: str, args: Vec<str>, env: Vec<str>) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    cmd.env = .Some(env.clone())
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: false, detached: true }
+    let child = try { std.sys.spawn_io(cmd, options)? } catch { std.sys.IoError { .. } => return false }
+    match std.sys.IoChild.detach(move child) {
+        .Ok(_) => true,
+        .Err(std.sys.IoDetachError { child: stuck, .. }) => {
+            std.sys.IoChild.abort(move stuck)
+            false
+        }
+    }
+}
+
+fn wait_for_service(file: str) -> Option<Listening> needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Stdio } {
+    let deadline = std.sys.Clock.now() + 8000000000
+    while std.sys.Clock.now() < deadline {
+        if listening(file) is .Some(at) {
+            if request(at, "ping").contains("\"ok\":true") { return .Some(at) }
+        }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    .None
+}
+
+/// Starts the service each way it can be started, from a process with no console.
+pub fn windowless() -> bool needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net } {
+    let ok = subsystem("dist/vein-service.exe") == WINDOWS_SUBSYSTEM && subsystem("dist/vein.exe") != WINDOWS_SUBSYSTEM
+    say(if ok { "  ok    vein-service.exe is windowless and vein.exe is a console program" }
+        else { "  FAIL  the programs have the wrong Windows subsystem" })
+    let ways: [(str, str, str); 2] = [
+        ("vein service start", "dist/vein.exe", "service start"),
+        ("starting vein-service.exe itself", "dist/vein-service.exe", ""),
+    ]
+    for way in ways {
+        let home = std.path.join(std.sys.temp_dir(), "vein-window-${std.os.current_pid()}")
+        let env = env_for(home)
+        let args: Vec<str> = []
+        for a in way.2.split(" ") {
+            if !a.is_empty() { args.push(a.clone()) }
+        }
+        let started = start_without_console(way.1, args, env)
+        let shown = match wait_for_service(std.path.join(home, "service.json")) {
+            .Some(at) => shows_nothing(at.pid),
+            .None => false,
+        }
+        let _ = vein(["service", "stop"], "", env)
+        std.sys.Clock.sleep(std.time.millis(500))
+        say(if started && shown { "  ok    ${way.0} shows no window" } else { "  FAIL  ${way.0}: started $started, no window $shown" })
+        ok = ok && started && shown
+    }
+    ok
+}

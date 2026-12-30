@@ -1,0 +1,59 @@
+namespace vein.grammars
+
+@derive(std.Json, Eq, Show, Copy)
+pub enum Language {
+    TypeScript, Tsx, JavaScript, Rust, Python, Go, C, Cpp, CSharp, Java, Kotlin, Swift, Php, Ruby,
+    Lua, Bash, Sql, Html, Css, Vue, Svelte, Json, Toml, Yaml, Markdown, Blood,
+}
+
+/// The lowercase text after the last dot of the file name.
+fn extension(path: str) -> Option<str> {
+    let .Some(dot) = std.bytes.rfind_byte(path, '.') else { return .None }
+    let out = std.bytes.Bytes.new()
+    for i in dot + 1..path.len() {
+        let b = path.byte(i)
+        if b == '/' || b == '\\' { return .None }
+        out.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
+    }
+    try { .Some(out.to_str()?) } catch { std.Malformed { .. } => .None }
+}
+
+pub fn language_for(path: str) -> Option<Language> {
+    let .Some(ext) = extension(path) else { return .None }
+    if ext == "ts" || ext == "mts" || ext == "cts" { .Some(.TypeScript) }
+    else if ext == "tsx" { .Some(.Tsx) }
+    else if ext == "js" || ext == "mjs" || ext == "cjs" || ext == "jsx" { .Some(.JavaScript) }
+    else if ext == "rs" { .Some(.Rust) }
+    else if ext == "py" || ext == "pyi" { .Some(.Python) }
+    else if ext == "go" { .Some(.Go) }
+    else if ext == "c" || ext == "h" { .Some(.C) }
+    else if ext == "cc" || ext == "cpp" || ext == "cxx" || ext == "hpp" || ext == "hh" { .Some(.Cpp) }
+    else if ext == "cs" { .Some(.CSharp) }
+    else if ext == "java" { .Some(.Java) }
+    else if ext == "kt" || ext == "kts" { .Some(.Kotlin) }
+    else if ext == "swift" { .Some(.Swift) }
+    else if ext == "php" { .Some(.Php) }
+    else if ext == "rb" { .Some(.Ruby) }
+    else if ext == "lua" { .Some(.Lua) }
+    else if ext == "sh" || ext == "bash" { .Some(.Bash) }
+    else if ext == "sql" { .Some(.Sql) }
+    else if ext == "html" || ext == "htm" { .Some(.Html) }
+    else if ext == "css" { .Some(.Css) }
+    else if ext == "vue" { .Some(.Vue) }
+    else if ext == "svelte" { .Some(.Svelte) }
+    else if ext == "json" || ext == "jsonc" { .Some(.Json) }
+    else if ext == "toml" { .Some(.Toml) }
+    else if ext == "yaml" || ext == "yml" { .Some(.Yaml) }
+    else if ext == "md" || ext == "mdx" { .Some(.Markdown) }
+    else if ext == "blood" { .Some(.Blood) }
+    else { .None }
+}
+
+/// A named piece of a file with the lines it covers.
+@derive(std.Json, Eq, Show)
+pub struct Outline {
+    pub name: str
+    pub kind: str
+    pub first_line: u64
+    pub last_line: u64
+}

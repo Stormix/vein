@@ -1,0 +1,163 @@
+namespace vein.checks
+
+/// Output longer than this keeps its first `OUTPUT_HEAD` and last `OUTPUT_TAIL` bytes.
+pub const OUTPUT_HEAD: u64 = 5_000
+pub const OUTPUT_TAIL: u64 = 9_000
+const BUFFER_LIMIT: u64 = 400_000
+/// How long output may keep coming after the command itself has exited.
+const LINGER_MS: u64 = 1_000
+const POLL_MS: u64 = 100
+/// How long a command that closed its output may take to exit.
+const EXIT_WAIT_MS: u64 = 5_000
+
+@derive(std.Json, Eq, Show)
+pub struct Outcome {
+    pub passed: bool
+    pub output: str
+    pub timed_out: bool
+    pub elapsed_ms: u64
+}
+
+/// Why a check could not be run at all.
+@derive(Eq, Show)
+pub struct Failed { pub what: str }
+
+/// Removes terminal colour and cursor codes.
+fn plain(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    loop (i: u64 = 0) {
+        if i >= text.len() { break }
+        let b = text.byte(i)
+        if b == 0x1B && i + 1 < text.len() && text.byte(i + 1) == '[' {
+            let end = loop (j: u64 = i + 2) {
+                if j >= text.len() || (text.byte(j) >= 0x40 && text.byte(j) <= 0x7E) { break j }
+                continue(j + 1)
+            }
+            continue(end + 1)
+        }
+        if b != '\r' { out.push_byte(b) }
+        continue(i + 1)
+    }
+    out.to_str() catch { std.Malformed { .. } => text.clone() }
+}
+
+/// The start and end of a long output, with a line saying how much was left out.
+pub fn trim_output(text: str) -> str {
+    if text.len() <= OUTPUT_HEAD + OUTPUT_TAIL { return text.clone() }
+    let head = text.floor_char_boundary(OUTPUT_HEAD)
+    let tail = text.floor_char_boundary(text.len() - OUTPUT_TAIL)
+    "${text[0..head]}\n... ${tail - head} characters left out ...\n${text[tail..text.len()]}"
+}
+
+fn text_of(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(bytes)
+    out.to_str() catch {
+        std.Malformed { .. } => {
+            // Tools that print in another code page still show their ASCII.
+            let ascii = std.bytes.Bytes.new()
+            for b in bytes {
+                ascii.push_byte(if b < 0x80 { b } else { '?' })
+            }
+            ascii.to_str() catch { std.Malformed { .. } => "output could not be read" }
+        }
+    }
+}
+
+/// Keeps the start and the end of a flood so memory stays bounded.
+fn bound(mut bytes: std.bytes.Bytes) {
+    if bytes.len() <= BUFFER_LIMIT { return }
+    let kept = std.bytes.Bytes.new()
+    let all = bytes.view_of()
+    kept.push_bytes(all[0..OUTPUT_HEAD * 2])
+    kept.push_str("\n... output left out ...\n")
+    kept.push_bytes(all[all.len - OUTPUT_TAIL * 2..all.len])
+    bytes = kept
+}
+
+fn environment() -> Vec<str> needs { std.sys.Env } {
+    let set: Vec<str> = ["CI=1", "NO_COLOR=1", "FORCE_COLOR=0"]
+    for pair in std.sys.Env.vars() {
+        if pair.0 != "CI" && pair.0 != "NO_COLOR" && pair.0 != "FORCE_COLOR" { set.push("${pair.0}=${pair.1}") }
+    }
+    set
+}
+
+/// One more backslash for each at the end, so the closing quote is not escaped.
+fn trailing_backslashes(part: str) -> str {
+    let end = part.len()
+    while end > 0 && part.byte(end - 1) == '\\' { end -= 1 }
+    part[end..part.len()].clone()
+}
+
+/// The process to start. Scripts like `npm.cmd` only run through the Windows shell.
+fn command_for(command: Vec<str>) -> std.sys.Command needs { std.sys.Env, std.sys.Fs } fails { Failed } {
+    if command.is_empty() { fail Failed { what: "an empty command" } }
+    let name = command[0].clone()
+    let .Some(path) = std.sys.which(name, .AllowScripts) else { fail Failed { what: "$name is not installed" } }
+    let needs_shell = path.len() > 4 && (path.ends_with(".cmd") || path.ends_with(".CMD") || path.ends_with(".bat") || path.ends_with(".BAT"))
+    if !needs_shell {
+        let cmd = std.sys.command(path)
+        for i in 1..command.len() {
+            std.sys.arg(mut cmd, command[i])
+        }
+        return cmd
+    }
+    let line = "\"${path.replace("/", "\\")}\""
+    for i in 1..command.len() {
+        let part = command[i].clone()
+        if part.contains("\"") || part.contains("%") || part.contains("\n") {
+            fail Failed { what: "this argument cannot be passed to the Windows shell: $part" }
+        }
+        line.push(" \"$part${trailing_backslashes(part)}\"")
+    }
+    std.sys.Command.win_shell("cmd.exe", line)
+}
+
+fn collect(mut io: std.sys.IoChild, mut bytes: std.bytes.Bytes, timeout_ms: u64) -> (bool, bool) needs { std.sys.Clock } {
+    let timer = std.time.Timer.start()
+    let exited_at: Option<u64> = .None
+    let passed = false
+    loop {
+        let now = timer.elapsed_ms()
+        if exited_at.is_none() && now >= timeout_ms { break (false, true) }
+        if exited_at is .Some(at) && now >= at + LINGER_MS { break (passed, false) }
+        let got: Option<u64> = try {
+            .Some(io.read_stdout_within(mut bytes, POLL_MS * 1_000_000)?)
+        } catch {
+            std.sys.IoError { kind, .. } => if kind is .TimedOut { .None } else { .Some(0) }
+        }
+        bound(mut bytes)
+        if exited_at.is_none() {
+            let status: Option<std.sys.Exit> = if got == .Some(0) {
+                io.wait_within(EXIT_WAIT_MS * 1_000_000) catch { std.sys.IoError { .. } => .None }
+            } else {
+                io.try_wait() catch { std.sys.IoError { .. } => .None }
+            }
+            if status is .Some(exit) {
+                passed = exit == .Code(0)
+                exited_at = .Some(timer.elapsed_ms())
+            }
+        }
+        if got == .Some(0) { break (passed, false) }
+    }
+}
+
+/// Runs `check` in the project at `root`, killing it and everything it started after `timeout_ms`.
+pub fn run(root: str, check: Check, timeout_ms: u64) -> Outcome needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Failed } {
+    let cmd = command_for(check.command)?
+    std.sys.in_dir(mut cmd, if check.dir.is_empty() { root.clone() } else { "${slashed(root)}/${check.dir}" })
+    cmd.env = .Some(environment())
+    let options = std.sys.SpawnOptions.piped()
+    options.stdin = .Null
+    options.stderr = .MergeStdout
+    let timer = std.time.Timer.start()
+    let io = std.sys.spawn_io(cmd, options) catch {
+        std.sys.IoError { kind, .. } => fail Failed { what: "cannot start ${check.command[0]}: ${std.sys.IoKind.message(kind)}" }
+    }
+    let bytes = std.bytes.Bytes.new()
+    let (passed, timed_out) = collect(mut io, mut bytes, timeout_ms)
+    io.abort()
+    let output = trim_output(plain(text_of(bytes.view_of())))
+    Outcome { passed, output, timed_out, elapsed_ms: timer.elapsed_ms() }
+}

@@ -1,0 +1,5 @@
+Package {
+    name: "vein.output"
+    version: "0.1.0"
+    deps: [Dep { name: "vein.protocol" }]
+}
