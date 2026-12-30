@@ -2,11 +2,11 @@ namespace vein.cli
 
 /// Prints the agent's reply, or nothing. Nothing is always safe: the agent then behaves as if Vein were not installed.
 fn hook(agent_name: str) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
-    let Option.Some(agent) = vein.protocol.Agent.parse(agent_name) else { return }
-    if !running() { return }
+    // Read first, whatever happens next: an agent still writing to a program that is gone gets an error.
     let input = try { std.sys.Stdio.read_all_bytes(STDIN_MAX_BYTES)?.to_str()? } catch {
         std.sys.IoError { .. } | std.Malformed { .. } => { return }
     }
+    let Option.Some(agent) = vein.protocol.Agent.parse(agent_name) else { return }
     let text = hook_message(agent, input)
     if !text.is_empty() { print(text) }
 }
