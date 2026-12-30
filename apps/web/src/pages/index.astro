@@ -133,13 +133,13 @@ const rows = [
         ) : (
           <div class="get">
             <h2>Not out yet</h2>
-            <p class="lead">You can’t download Vein yet. The first release will be for Windows x64, with one command to install it. There’s no Mac or Linux version for now.</p>
+            <p class="lead">You can’t download Vein yet. The first release will be for Windows, Linux and macOS, with one command to install it.</p>
           </div>
         )
       }
       <ul class="steps">
         <li><ListChecks {...icon} /><b>It asks first</b>Vein lists what it would change in Claude Code and Codex. Nothing happens until you say yes.</li>
-        <li><FolderLock {...icon} /><b>It stays on your machine</b>Vein listens only on 127.0.0.1 and keeps its data in <code>%LOCALAPPDATA%\vein</code>.</li>
+        <li><FolderLock {...icon} /><b>It stays on your machine</b>Vein listens only on 127.0.0.1 and keeps its data in one folder of your own.</li>
         <li><Undo2 {...icon} /><b>It leaves cleanly</b>Uninstall takes everything out again. A settings file nothing else has touched gets its old bytes back.</li>
       </ul>
       <Footer />

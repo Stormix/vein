@@ -4,6 +4,7 @@ import { CopyButton } from './CopyButton';
 import { Apple, Linux, Windows } from './Marks';
 
 const WINDOWS = 'irm https://vein.stormix.dev/install.ps1 | iex';
+const UNIX = 'curl -fsSL https://vein.stormix.dev/install.sh | sh';
 const AGENT = 'Install Vein for me. Follow https://vein.stormix.dev/install.md';
 
 const TABS = [
@@ -18,8 +19,28 @@ const TABS = [
       </>
     ),
   },
-  { id: 'macos', name: 'macOS', icon: <Apple />, body: <p>There’s no Mac version yet. Vein only runs on Windows x64 for now.</p> },
-  { id: 'linux', name: 'Linux', icon: <Linux />, body: <p>There’s no Linux version yet. Vein only runs on Windows x64 for now.</p> },
+  {
+    id: 'macos',
+    name: 'macOS',
+    icon: <Apple />,
+    body: (
+      <>
+        <CopyButton text={UNIX} />
+        <p>Paste it into a terminal. It needs a Mac with Apple silicon. It lists what would change in Claude Code and Codex, and asks before it changes anything.</p>
+      </>
+    ),
+  },
+  {
+    id: 'linux',
+    name: 'Linux',
+    icon: <Linux />,
+    body: (
+      <>
+        <CopyButton text={UNIX} />
+        <p>Paste it into a terminal. It needs an x86-64 system with glibc 2.35 or later. It lists what would change in Claude Code and Codex, and asks before it changes anything.</p>
+      </>
+    ),
+  },
   {
     id: 'agent',
     name: 'Your agent',
@@ -28,7 +49,7 @@ const TABS = [
       <>
         <CopyButton text={AGENT} />
         <p>
-          Paste it into Claude Code or Codex on Windows. Your agent shows you the changes and waits for your answer. <a href="/install.md">Read what it’s told</a>.
+          Paste it into Claude Code or Codex. Your agent shows you the changes and waits for your answer. <a href="/install.md">Read what it’s told</a>.
         </p>
       </>
     ),

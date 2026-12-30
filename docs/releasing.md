@@ -24,12 +24,23 @@ Use the key `default`. While Vein is on 0.x:
 
 Skip docs, tests, build tooling and refactors with no user impact. Commit titles don't affect release notes.
 
-## Before the first release
+## What a release holds
 
-- `blood run veindev.main -- release` writes `dist/release/vein-<version>-windows-x86_64.zip` and `dist/release/SHA256SUMS.txt`.
-- The archive must hold `LICENSE`, `THIRD-PARTY-NOTICES.md` and `licenses/`.
-- `SHA256SUMS.txt` has one line per file, `<sha256>  <file name>`, with LF line endings.
-- Check `.changeset/first-release.md` and `THIRD-PARTY-NOTICES.md` against what is actually on `main`.
+| Asset | For |
+| --- | --- |
+| `vein-<version>-windows-x86_64.zip` | Windows x64 |
+| `vein-<version>-linux-x86_64.tar.gz` | Linux x86-64, glibc 2.35 or later |
+| `vein-<version>-macos-arm64.tar.gz` | macOS on Apple silicon |
+| `cliproxy-cache-<version>-windows-x86_64.zip` | The [cache plugin](cache-plugin.md), as `cliproxy-cache.dll` |
+| `cliproxy-cache-<version>-linux-x86_64.tar.gz` | The same, as `cliproxy-cache.so` |
+| `cliproxy-cache-<version>-macos-arm64.tar.gz` | The same, as `cliproxy-cache.dylib` |
+| `SHA256SUMS.txt` | One line per archive, `<sha256>  <file name>`, with LF line endings |
+
+`install.ps1` and `install.sh` on the site find their archive through `SHA256SUMS.txt`, so keep these names. CLIProxyAPI takes a plugin's ID from its file name, so the library keeps its name too.
+
+`blood run veindev.main -- release` builds the Vein archive of the system it runs on, in `dist/release`. Each archive holds its license, third-party notices and `licenses/`. The plugin's version is in `plugins/cliproxy-cache/main.go`.
+
+To try the whole build without publishing, run the Release workflow by hand in Actions.
 
 ## Prepare a release
 
@@ -47,7 +58,7 @@ When you add a package, add its `package.blood` to `knope.toml`, or its version 
 
 ## What happens after the push
 
-[Release](../.github/workflows/release.yml) runs for tags starting with `v`. It checks that the tag is on `main`, runs the checks and the end-to-end run on Windows, builds the package and checks that its name matches the tag. It then publishes the archive and `SHA256SUMS.txt` with that version's section of `CHANGELOG.md` as notes.
+[Release](../.github/workflows/release.yml) runs for tags starting with `v`. It checks that the tag is on `main`, runs the checks and the end-to-end run on Windows, Linux and macOS, builds the packages and the cache plugin, and checks that the names match the tag. It then publishes the archives and `SHA256SUMS.txt` with that version's section of `CHANGELOG.md` as notes.
 
 The programs are unsigned.
 

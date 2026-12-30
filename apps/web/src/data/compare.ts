@@ -26,7 +26,7 @@ export const COMPARISONS: Comparison[] = [
     rows: [
       ['What you work in', 'Claude Code or Codex, in the terminal or in T3 Code', 'Empryo’s own desktop app or terminal, or an editor that speaks ACP'],
       ['Models', 'Whatever Claude Code or Codex runs', 'ChatGPT, Copilot, Grok and other accounts, API keys, or local models'],
-      ['Runs on', 'Windows x64', 'Windows x64, macOS and Linux'],
+      ['Runs on', 'Windows x64, Linux x86-64 and macOS on Apple silicon', 'Windows x64, macOS and Linux'],
       ['From your phone', 'Yes, through T3 Code', 'Yes, on iPhone, iPad, Apple Watch and Android'],
       ['Map of your code', 'Yes. Callers are marked as confirmed or as a guess', 'Yes, called the Genome'],
       ['Edits by name', 'Yes, plus renames through a language server', 'Yes in TypeScript and JavaScript, plus renames through a language server'],
@@ -58,7 +58,7 @@ export const COMPARISONS: Comparison[] = [
     lead: 'Both give your agent a graph of your code. Graphify also maps your documents, and works with far more agents. Vein stays with the agent while it edits.',
     rows: [
       ['Works with', 'Claude Code and Codex, also in T3 Code. Other MCP clients get the tools only', 'Claude Code, Codex, Cursor, Gemini CLI, Copilot and more than 20 others'],
-      ['Runs on', 'Windows x64', 'Windows, macOS and Linux, with Python'],
+      ['Runs on', 'Windows x64, Linux x86-64 and macOS on Apple silicon', 'Windows, macOS and Linux, with Python'],
       ['What goes in the graph', 'Code. No PDFs, images or video', 'Code in about 40 languages, docs, PDFs, images, audio and video'],
       ['How sure it is', 'Callers are confirmed by a language server, or marked as a guess', 'Links are marked as read from the source, or as inferred'],
       ['Keeping up with changes', 'A service watches your project', 'Rebuild it yourself, on each commit, or with a watch command'],

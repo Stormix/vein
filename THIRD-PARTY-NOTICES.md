@@ -8,6 +8,7 @@ Each was copied from the pinned upstream revision named here.
 - [tree-sitter](#tree-sitter)
 - [Grammars](#grammars)
 - [QuickJS-NG](#quickjs-ng)
+- [Cache plugin](#cache-plugin)
 - [Not bundled](#not-bundled)
 
 ## Blood
@@ -18,9 +19,9 @@ The background service also contains packages from the same commit.
 
 | Package | Used by |
 | --- | --- |
-| Runtime and standard library | `vein.exe`, `vein-service.exe` |
-| `bsqlite` 0.1.0, a SQLite-compatible engine written in Blood | `vein-service.exe` |
-| `watch` 0.1.0 and `walk` 0.1.0 | `vein-service.exe` |
+| Runtime and standard library | `vein`, `vein-service` |
+| `bsqlite` 0.1.0, a SQLite-compatible engine written in Blood | `vein-service` |
+| `watch` 0.1.0 and `walk` 0.1.0 | `vein-service` |
 
 Blood is MIT licensed, copyright Anomaly. It includes work by others under their own terms.
 
@@ -69,7 +70,7 @@ is built on the C grammar. Their notices are listed above.
 
 ## QuickJS-NG
 
-[QuickJS-NG](https://github.com/quickjs-ng/quickjs) v0.19.0. It runs scripts inside `vein-service.exe`. Vein adds a time limit check to four
+[QuickJS-NG](https://github.com/quickjs-ng/quickjs) v0.19.0. It runs scripts inside `vein-service`. Vein adds a time limit check to four
 functions in `quickjs.c` when it downloads the source.
 
 MIT license: [text](licenses/quickjs-ng/LICENSE). Copyright:
@@ -82,10 +83,16 @@ MIT license: [text](licenses/quickjs-ng/LICENSE). Copyright:
 
 Its Unicode tables are under the [Unicode license](licenses/quickjs-ng/UNICODE-LICENSE).
 
+## Cache plugin
+
+The optional [CLIProxyAPI plugin](plugins/cliproxy-cache) is a separate download with
+[its own notices](plugins/cliproxy-cache/THIRD-PARTY-NOTICES.md).
+
 ## Not bundled
 
 - **SQLite.** No SQLite source or library is built into Vein. `bsqlite`, above, reads and writes
   the same file format.
-- **Microsoft C runtime.** The programs use `VCRUNTIME140.dll` and the Universal C Runtime from
+- **C libraries of the system.** On Linux and macOS the programs use the system's own.
+- **Microsoft C runtime.** On Windows the programs use `VCRUNTIME140.dll` and the Universal C Runtime from
   Windows. Vein does not ship them.
 - **Language servers.** Vein starts the ones already on your computer. `vein install` downloads the TypeScript one from npm; it is not in the archive.

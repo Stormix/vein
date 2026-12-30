@@ -5,6 +5,7 @@ runs:
   using: composite
   steps:
     - name: Install Blood 0.0.22
+      if: runner.os == 'Windows'
       shell: pwsh
       run: |
         $ErrorActionPreference = 'Stop'
@@ -14,8 +15,44 @@ runs:
         & $installer -Version 0.0.22 -ExpectedSha256 52292dd17861f8f33edab7b8f395e52487d184c5da01c6e2392d2cb2132cfbff -InstallRoot $root -NoPathUpdate -SkipDoctor
         "$root/bin" | Add-Content $env:GITHUB_PATH
 
+    - name: Install Blood 0.0.22
+      if: runner.os != 'Windows'
+      shell: bash
+      run: |
+        case "$RUNNER_OS" in
+          Linux) host=linux-x86_64 sum=f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b ;;
+          macOS) host=macos-arm64 sum=c25990eff1787df0a1be04a66173f5f46c32d0c9c90766ec3b28a70d6f17d5c4 ;;
+        esac
+        cd "$RUNNER_TEMP"
+        archive="blood-0.0.22-$host.tar.gz"
+        curl -fsSL --retry 3 -o install-blood.sh https://raw.githubusercontent.com/anomalyco/blood/0d07ddcf89721ce27cff19f8a346029fc0f28937/tools/install/install.sh
+        curl -fsSL --retry 3 -O "https://github.com/anomalyco/blood/releases/download/v0.0.22/$archive"
+        echo "$sum  $archive" > blood-sums.txt
+        sh install-blood.sh --version 0.0.22 --archive "$archive" --checksums blood-sums.txt
+        echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+    # Ubuntu 22.04 has no Clang that is new enough.
+    - name: Install Clang
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        major=$(clang -dumpversion 2>/dev/null | cut -d. -f1)
+        if [ "${major:-0}" -ge 16 ]; then exit 0; fi
+        . /etc/os-release
+        curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/llvm.asc > /dev/null
+        echo "deb http://apt.llvm.org/$VERSION_CODENAME/ llvm-toolchain-$VERSION_CODENAME-18 main" | sudo tee /etc/apt/sources.list.d/llvm.list
+        sudo apt-get update -q
+        sudo apt-get install -y -q --no-install-recommends clang-18 lld-18
+        echo /usr/lib/llvm-18/bin >> "$GITHUB_PATH"
+
+    # The end-to-end run installs a systemd user unit, and a runner has no login session.
+    - name: Start a user session
+      if: runner.os == 'Linux'
+      shell: bash
+      run: sudo loginctl enable-linger "$USER"
+
     - name: Fetch locked packages
-      shell: pwsh
+      shell: bash
       run: |
         clang --version
         blood --version

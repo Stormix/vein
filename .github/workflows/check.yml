@@ -3,6 +3,7 @@ name: Check
 on:
   push:
     branches: [main]
+    paths-ignore: ["**.md", "docs/**", "examples/**", "apps/web/**"]
   pull_request:
 
 permissions:
@@ -10,13 +11,19 @@ permissions:
 
 concurrency:
   group: check-${{ github.ref }}
-  cancel-in-progress: true
+  # Every push to main gets its answer.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   check:
-    name: Tests and end to end
-    runs-on: windows-2025
+    name: ${{ matrix.task }} on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, ubuntu-24.04, macos-15]
+        task: [check, e2e]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -24,8 +31,5 @@ jobs:
 
       - uses: ./.github/actions/setup-blood
 
-      - name: Check
-        run: blood run veindev.main -- check
-
-      - name: End to end
-        run: blood run veindev.main -- e2e
+      - name: Run
+        run: blood run veindev.main -- ${{ matrix.task }}

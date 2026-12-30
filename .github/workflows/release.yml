@@ -3,6 +3,8 @@ name: Release
 on:
   push:
     tags: ["v*"]
+  # Builds everything as a trial, and publishes nothing.
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -11,11 +13,18 @@ concurrency:
   group: release-${{ github.ref }}
 
 jobs:
-  build:
-    name: Windows x64
+  vein:
+    name: Vein for ${{ matrix.system }}
     if: github.repository == 'Stormix/vein'
-    runs-on: windows-2025
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 60
+    strategy:
+      matrix:
+        # Ubuntu 22.04 keeps the programs working on systems with glibc 2.35.
+        include:
+          - { os: windows-2025, system: windows-x86_64 }
+          - { os: ubuntu-22.04, system: linux-x86_64 }
+          - { os: macos-15, system: macos-arm64 }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -23,6 +32,7 @@ jobs:
           fetch-depth: 0
 
       - name: Require a tag on main
+        if: github.ref_type == 'tag'
         shell: bash
         run: git merge-base --is-ancestor "$GITHUB_SHA" origin/main
 
@@ -38,22 +48,69 @@ jobs:
         run: blood run veindev.main -- release
 
       - name: Match the archive to the tag
+        if: github.ref_type == 'tag'
         shell: bash
-        run: test -f "dist/release/vein-${GITHUB_REF_NAME#v}-windows-x86_64.zip"
+        run: ls dist/release/vein-"${GITHUB_REF_NAME#v}"-${{ matrix.system }}.*
 
-      - name: Upload the package
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: release
-          path: |
-            dist/release/vein-*-windows-x86_64.zip
-            dist/release/SHA256SUMS.txt
+          name: vein-${{ matrix.system }}
+          path: dist/release/vein-*
+          if-no-files-found: error
+          retention-days: 14
+
+  plugin:
+    name: Cache plugin for ${{ matrix.system }}
+    if: github.repository == 'Stormix/vein'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      matrix:
+        include:
+          - { os: windows-2025, system: windows-x86_64, library: cliproxy-cache.dll }
+          - { os: ubuntu-22.04, system: linux-x86_64, library: cliproxy-cache.so }
+          - { os: macos-15, system: macos-arm64, library: cliproxy-cache.dylib }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.26.10"
+          cache-dependency-path: plugins/cliproxy-cache/go.sum
+
+      # The proxy takes the plugin's ID from the file name, so the library keeps its name in the archive.
+      - name: Build
+        run: |
+          version=$(sed -n 's/^\s*version = "\(.*\)"$/\1/p' plugins/cliproxy-cache/main.go)
+          folder="$PWD/dist/plugin/files"
+          mkdir -p "$folder/licenses" dist/release
+          (cd plugins/cliproxy-cache && CGO_ENABLED=1 go build -trimpath -ldflags="-s -w" -buildmode=c-shared -o "$folder/${{ matrix.library }}" .)
+          rm -f "$folder"/*.h
+          cp LICENSE plugins/cliproxy-cache/THIRD-PARTY-NOTICES.md docs/cache-plugin.md "$folder/"
+          cp licenses/cliproxy-cache/* "$folder/licenses/"
+          name="cliproxy-cache-$version-${{ matrix.system }}"
+          if [ "$RUNNER_OS" = Windows ]; then
+            (cd "$folder" && 7z a -tzip "../../release/$name.zip" . > /dev/null)
+          else
+            tar -czf "dist/release/$name.tar.gz" -C "$folder" .
+          fi
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cliproxy-cache-${{ matrix.system }}
+          path: dist/release/cliproxy-cache-*
           if-no-files-found: error
           retention-days: 14
 
   publish:
     name: Publish the release
-    needs: build
+    needs: [vein, plugin]
+    if: github.ref_type == 'tag'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -63,11 +120,11 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Download the package
+      - name: Download the packages
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: release
           path: release
+          merge-multiple: true
 
       - name: Publish
         env:
@@ -76,11 +133,12 @@ jobs:
         run: |
           version="${GITHUB_REF_NAME#v}"
           # The notes are this version's section of the changelog.
-          awk -v heading="## $version " 'index($0, "## ") == 1 { take = index($0, heading) == 1; next } take' CHANGELOG.md > notes.md
+          awk -v heading="## $version" '/^## / { take = ($0 == heading || index($0, heading " ") == 1); next } take' CHANGELOG.md > notes.md
           if ! grep -q '[^[:space:]]' notes.md; then
             echo "::error::CHANGELOG.md has no notes for $version"
             exit 1
           fi
-          (cd release && sha256sum --check SHA256SUMS.txt)
+          test "$(ls release | wc -l)" -eq 6
+          (cd release && sha256sum -- * > SHA256SUMS.txt && cat SHA256SUMS.txt)
           gh release create "$GITHUB_REF_NAME" --verify-tag --title "Vein $GITHUB_REF_NAME" \
             --notes-file notes.md release/*
