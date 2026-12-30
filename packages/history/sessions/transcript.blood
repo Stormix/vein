@@ -72,6 +72,12 @@ pub fn full_path(cwd: str, path: str) -> str {
     std.text.join(parts, "/")
 }
 
+/// `path` from `here`, a folder that `cd` led to from `start`. Git Bash's `/v/dev` means a drive wherever
+/// it is said, and a folder such as `/tmp` has none to tell that by.
+pub fn moved_to(start: str, here: str, path: str) -> str {
+    full_path(if path.starts_with("/") { start } else { here }, path)
+}
+
 fn is_letter(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
 
 /// `path` relative to `root`, or `.None` when it is outside. Drive-letter paths ignore case.

@@ -54,7 +54,9 @@ Paths, globs, `-t` for a few languages, a `grep -v` after the search, and `cut -
 
 When the reads depend on the search, one line gives a script for Vein's [`explore_code`](tools.md#scripts) instead: for `rg -l x | xargs sed`, for a loop over `$(rg -l x)`, for a lone search with context lines, and once after a search when two of the files it found are read.
 
-A command is left out of that call when `look` has no equal for it: a path outside the project, a shell variable, a loop, or a pattern that an extended regular expression can't express. So are steps past about 2,000 characters. The line then says how many it covers. `look` leaves out files that Git ignores, which `rg -g` can bring back.
+A path into Cargo's or Go's package cache becomes `dep:NAME/path`, also when a variable or a loop holds it.
+
+A command is left out of that call when `look` has no equal for it: a path outside the project and its packages, a shell variable, a loop, or a pattern that an extended regular expression can't express. So are steps past about 2,000 characters. The line then says how many it covers. `look` leaves out files that Git ignores, which `rg -g` can bring back.
 
 ## Trimming
 

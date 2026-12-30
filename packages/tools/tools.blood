@@ -115,7 +115,8 @@ fn find_tool(name: str) -> Option<Tool> {
 fn direct(host: Host, store: std.sync.Mutex<vein.store.Store>, servers: std.sync.Mutex<vein.lsp.Pool>, ctx: Context, params: Vec<Param>, name: str, arguments: str, wanted: u64, until: Until) -> vein.protocol.ToolReply needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, vein.grammars.TreeSitter } {
     try {
         validate(params, arguments)?
-        let path = checked_paths(ctx.root, params, arguments)?
+        // These two find their own way, since they read where nothing is edited.
+        let path = if name == "search" || name == "outline" { "." } else { checked_paths(ctx.root, params, arguments)? }
         done(handle(host, store, servers, ctx, name, arguments, path, wanted, until)?)
     } catch {
         BadInput { why } => failed(why)
@@ -130,7 +131,7 @@ fn relative(root: str, arguments: str, name: str) -> str needs { std.sys.Fs } fa
 }
 
 fn handle(host: Host, store: std.sync.Mutex<vein.store.Store>, servers: std.sync.Mutex<vein.lsp.Pool>, ctx: Context, name: str, arguments: str, path: str, wanted: u64, until: Until) -> str needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, vein.grammars.TreeSitter } fails { Failure, BadInput } {
-    let file = relative(ctx.root, arguments, "file")?
+    let file = if name == "outline" { "" } else { relative(ctx.root, arguments, "file")? }
     let symbol = text_arg(arguments, "name")
     if name == "search" {
         let ranked: Vec<vein.graph.RankedFile> = []
@@ -152,7 +153,7 @@ fn handle(host: Host, store: std.sync.Mutex<vein.store.Store>, servers: std.sync
     } else if name == "map" {
         map(ctx, relative(ctx.root, arguments, "folder")?, text_arg(arguments, "query"))?
     } else if name == "outline" {
-        outline(ctx, file)?
+        outline_of(Reach.of(host, ctx.root, arguments, until), text_arg(arguments, "file"))?
     } else if name == "graph_query" {
         graph_query(ctx, text_arg(arguments, "query"), file)?
     } else if name == "duplicates" {
@@ -227,7 +228,7 @@ fn script(host: Host, store: std.sync.Mutex<vein.store.Store>, servers: std.sync
     }
     let until = Until { call: id, deadline: std.sys.Clock.now() + SCRIPT_DEADLINE_NS }
     let start = std.json.encode(vein.script.ChildStart { names: script_names(), source: text_arg(arguments, "script") })
-    let reply = if put(mut child, start) { drive(host, store, servers, ctx, mut child, until) } else { stopped_unexpectedly() }
+    let reply = if put(mut child, start) { drive(host, store, servers, ctx, Reach.of(host, ctx.root, arguments, until), mut child, until) } else { stopped_unexpectedly() }
     std.sys.IoChild.abort(move child)
     reply
 }
@@ -250,7 +251,7 @@ fn within(script: Until, now: u64) -> Until {
 }
 
 /// Answers the child's tool calls until it finishes, or until it has to be killed.
-fn drive(host: Host, store: std.sync.Mutex<vein.store.Store>, servers: std.sync.Mutex<vein.lsp.Pool>, ctx: Context, mut child: std.sys.IoChild, until: Until) -> vein.protocol.ToolReply needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, vein.grammars.TreeSitter } {
+fn drive(host: Host, store: std.sync.Mutex<vein.store.Store>, servers: std.sync.Mutex<vein.lsp.Pool>, ctx: Context, reach: Reach, mut child: std.sys.IoChild, until: Until) -> vein.protocol.ToolReply needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, vein.grammars.TreeSitter } {
     let held = std.bytes.Bytes.new()
     let scanned: u64 = 0
     // Time spent waiting on the child, which is the time the script itself has run.
@@ -287,7 +288,7 @@ fn drive(host: Host, store: std.sync.Mutex<vein.store.Store>, servers: std.sync.
             break failed("${printed}the script was stopped: it made more than ${vein.script.MAX_CALLS} tool calls")
         }
         // The same checks as any other call, in no more time than the script has left.
-        let answer = script_call(host, store, servers, ctx, ranked, m.name, m.text, within(until, std.sys.Clock.now()))
+        let answer = script_call(host, store, servers, ctx, reach, ranked, m.name, m.text, within(until, std.sys.Clock.now()))
         if !put(mut child, std.json.encode(vein.script.ChildAnswer { text: answer.text.clone(), failed: answer.is_error })) { break stopped_unexpectedly() }
     }
 }

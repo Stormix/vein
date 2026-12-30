@@ -113,11 +113,11 @@ fn script_names() -> Vec<str> {
 }
 
 /// One call of a script. The helpers that read code answer in JSON, the other tools in text.
-fn script_call(host: Host, store: std.sync.Mutex<vein.store.Store>, servers: std.sync.Mutex<vein.lsp.Pool>, ctx: Context, ranked: Vec<vein.graph.RankedFile>, name: str, arguments: str, until: Until) -> vein.protocol.ToolReply needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, vein.grammars.TreeSitter } {
+fn script_call(host: Host, store: std.sync.Mutex<vein.store.Store>, servers: std.sync.Mutex<vein.lsp.Pool>, ctx: Context, reach: Reach, ranked: Vec<vein.graph.RankedFile>, name: str, arguments: str, until: Until) -> vein.protocol.ToolReply needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, vein.grammars.TreeSitter } {
     if !helper_takes(name).is_empty() {
         return try {
             validate(helper_params(name), arguments)?
-            done(data(host, servers, ctx, ranked, name, arguments, until)?)
+            done(data(host, servers, ctx, reach, ranked, name, arguments, until)?)
         } catch {
             BadInput { why } => failed(if why.starts_with("there is no ") && why.ends_with("in the project") { why } else { "$why; it takes ${helper_takes(name)}" })
             Failure { why } => failed(why)
@@ -128,38 +128,39 @@ fn script_call(host: Host, store: std.sync.Mutex<vein.store.Store>, servers: std
     direct(host, store, servers, ctx, t.params, name, arguments, NO_LIMIT, until)
 }
 
-fn data(host: Host, servers: std.sync.Mutex<vein.lsp.Pool>, ctx: Context, ranked: Vec<vein.graph.RankedFile>, name: str, arguments: str, until: Until) -> str needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, vein.grammars.TreeSitter } fails { BadInput, Failure } {
-    if name == "search" { return std.json.encode(hits_for(host, ctx.root, ranked, arguments, until)?) }
+fn data(host: Host, servers: std.sync.Mutex<vein.lsp.Pool>, ctx: Context, reach: Reach, ranked: Vec<vein.graph.RankedFile>, name: str, arguments: str, until: Until) -> str needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, vein.grammars.TreeSitter } fails { BadInput, Failure } {
+    if name == "search" { return std.json.encode(hits_for(host, reach, ranked, arguments, until)?) }
     let given = text_arg(arguments, "file")
     if name == "read" {
-        let lines = file_lines(ctx.root, given)?
+        let lines = file_lines(reach, given)?
         let from = std.num.max(number_arg(arguments, "from"), 1)
         let to = if has_arg(arguments, "to") { std.num.min(number_arg(arguments, "to"), lines.len()) } else { lines.len() }
-        if lines.is_empty() { return std.json.encode(Lines { file: project_path(ctx.root, given)?, from: 1, to: 0, total: 0, text: "" }) }
+        if lines.is_empty() { return std.json.encode(Lines { file: reach.readable(given)?.shown(), from: 1, to: 0, total: 0, text: "" }) }
         if from > lines.len() { fail Failure { why: "$given has ${lines.len()} lines" } }
         if from > to { fail BadInput { why: "from is after to" } }
-        return std.json.encode(Lines { file: project_path(ctx.root, given)?, from, to, total: lines.len(), text: text_of(lines, from, to) })
+        return std.json.encode(Lines { file: reach.readable(given)?.shown(), from, to, total: lines.len(), text: text_of(lines, from, to) })
     }
     if name == "read_around" {
-        let lines = file_lines(ctx.root, given)?
+        let lines = file_lines(reach, given)?
         let at = number_arg(arguments, "line")
         if at > lines.len() { fail Failure { why: "$given has ${lines.len()} lines" } }
         let radius = if has_arg(arguments, "radius") { number_arg(arguments, "radius") } else { AROUND_LINES }
         let from = at - std.num.min(radius, at - 1)
         let to = std.num.min(at + std.num.min(radius, lines.len()), lines.len())
-        let path = project_path(ctx.root, given)?
+        let path = reach.readable(given)?.shown()
         let around: Option<Definition> = if smallest_around(outline_in(path, lines), at) is .Some(p) { .Some(definition_of(path, p)) } else { .None }
         return std.json.encode(LinesAround { file: path, from, to, total: lines.len(), text: text_of(lines, from, to), symbol: around })
     }
     if name == "outline" {
-        let path = project_path(ctx.root, given)?
-        let lines = file_lines(ctx.root, given)?
+        let path = reach.readable(given)?.shown()
+        let lines = file_lines(reach, given)?
         if vein.grammars.language_for(path).is_none() { fail Failure { why: "there is no grammar for $path" } }
         let items: Vec<Definition> = []
         for p in outline_in(path, lines) { items.push(definition_of(path, p)) }
         let total = items.len()
         return std.json.encode(Definitions { items, total })
     }
+    if given.starts_with("dep:") { fail Failure { why: "$name covers this project only; use outline or search in a package" } }
     let file = if given.is_empty() { "." } else { project_path(ctx.root, given)? }
     let wanted = text_arg(arguments, "name")
     let .Some(g) = ctx.graph else { fail building() }
@@ -167,7 +168,7 @@ fn data(host: Host, servers: std.sync.Mutex<vein.lsp.Pool>, ctx: Context, ranked
     if file != "." { symbols = symbols.filter { s => s.file == file } }
     if name == "find" {
         let items: Vec<Definition> = []
-        for s in symbols { items.push(as_it_is(ctx.root, s)) }
+        for s in symbols { items.push(as_it_is(reach, s)) }
         let total = items.len()
         return std.json.encode(Definitions { items, total })
     }
@@ -179,7 +180,7 @@ fn data(host: Host, servers: std.sync.Mutex<vein.lsp.Pool>, ctx: Context, ranked
         for r in callers_of(servers, ctx, g, s).found {
             if !told.insert("${r.file}:${r.line}") { continue }
             if !read.contains(r.file) {
-                let lines: Option<Vec<str>> = try file_lines(ctx.root, r.file)
+                let lines: Option<Vec<str>> = try file_lines(reach, r.file)
                 read.insert(r.file.clone(), lines ?? [])
             }
             let text = ""
@@ -200,16 +201,16 @@ fn definition_of(file: str, p: vein.grammars.Outline) -> Definition {
 }
 
 /// A definition of the graph with its lines as the file has them now.
-fn as_it_is(root: str, s: vein.graph.Symbol) -> Definition needs { std.sys.Fs, vein.grammars.TreeSitter } {
-    let lines: Option<Vec<str>> = try file_lines(root, s.file)
+fn as_it_is(reach: Reach, s: vein.graph.Symbol) -> Definition needs { std.sys.Env, std.sys.Fs, vein.grammars.TreeSitter } {
+    let lines: Option<Vec<str>> = try file_lines(reach, s.file)
     if nearest_of(outline_in(s.file, lines ?? []), s) is .Some(p) { return definition_of(s.file, p) }
     Definition { name: s.name.clone(), kind: "", file: s.file.clone(), from: s.line, to: std.num.max(s.end_line, s.line) }
 }
 
-fn hits_for(host: Host, root: str, ranked: Vec<vein.graph.RankedFile>, arguments: str, until: Until) -> Hits needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { BadInput, Failure } {
+fn hits_for(host: Host, reach: Reach, ranked: Vec<vein.graph.RankedFile>, arguments: str, until: Until) -> Hits needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock } fails { BadInput, Failure } {
     let step = Step { kind: "search", subject: text_arg(arguments, "pattern"), raw: arguments.clone() }
     if step.subject.is_empty() { fail BadInput { why: "pattern is empty" } }
-    let found = grep(host, root, step, ranked, NO_LIMIT, until)?
+    let found = grep(host, reach, step, ranked, NO_LIMIT, until)?
     // A script goes on with what it gets, so a path that is not there must not pass for no matches.
     if !found.missing.is_empty() { fail Failure { why: "there is no ${std.text.join(found.missing, " or ")} in the project" } }
     let limit = if has_arg(arguments, "limit") { number_arg(arguments, "limit") } else { SCRIPT_MATCHES }

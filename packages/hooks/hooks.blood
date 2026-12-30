@@ -200,7 +200,7 @@ fn after_tool(agent: vein.protocol.Agent, folder: str, tool: vein.protocol.ToolC
     if switches.search {
         if fresh_answer(agent, folder, tool, facts, mut session) is .Some(found) { out.decision.add_context = .Some(found.text.clone()) }
     }
-    let line: Option<Line> = if switches.search { line_of(folder, tool) } else { .None }
+    let line: Option<Line> = if switches.search { line_of(folder, tool, switches.deps) } else { .None }
     let said: Option<LineCall> = if line is .Some(l) { line_call(agent, facts.root, l) } else { .None }
     let chained: Option<str> = if switches.search { chain_note(agent, folder, tool, line, facts.root, mut session) } else { .None }
     let batched = if line is .Some(l) { !l.alone } else { false }

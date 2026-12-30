@@ -75,26 +75,42 @@ fn look(host: Host, store: std.sync.Mutex<vein.store.Store>, servers: std.sync.M
     for raw in entries_arg(arguments, "steps") { steps.push(step_of(raw, steps.len() + 1)?) }
     let ranked: Vec<vein.graph.RankedFile> = []
     if ctx.graph is .Some(g) { ranked = vein.graph.ranked(g, vein.graph.Boost.none(), vein.graph.file_count(g)) }
+    let reach = Reach.of(host, ctx.root, arguments, until)
     let sections: Vec<Section> = []
     for s in steps {
         if halted(host.gate, until.call) { break }
         let mine = within(until, std.sys.Clock.now())
         let done = try {
-            if s.kind == "search" { find_lines(host, ctx.root, s, ranked, wanted, mine)? }
-            else if s.kind == "read" { read_lines(ctx.root, s, wanted)? }
-            else if s.kind == "files" { find_files(host, ctx.root, s, mine)? }
-            else if s.kind == "list" { rows_of(host, s, folder_rows(host, ctx.root, s, mine)?, "entries", mine)? }
+            if s.kind == "search" { find_lines(host, reach, s, ranked, wanted, mine)? }
+            else if s.kind == "read" { read_lines(reach, s, wanted)? }
+            else if s.kind == "files" { find_files(host, reach, s, mine)? }
+            else if s.kind == "list" { rows_of(host, s, folder_rows(host, reach, s, mine)?, "entries", mine)? }
             else if s.kind == "log" { commits(host, ctx.root, s, mine)? }
             else if s.kind == "changes" { changes(host, ctx.root, s, mine)? }
-            else if s.kind == "symbol" && flag_arg(s.raw, "whole") { whole_symbol(ctx, s)? }
+            else if s.kind == "outline" { rows_of(host, s, outline_of(reach, s.subject)?.lines(), "lines", mine)? }
+            else if s.kind == "symbol" && flag_arg(s.raw, "whole") { whole_symbol(ctx, reach, s)? }
             else { rows_of(host, s, tool_rows(host, store, servers, ctx, s, wanted, mine)?, "lines", mine)? }
         } catch {
             Failure { why } => failed_step(s, why)
             BadInput { why } => failed_step(s, why)
         }
+        if package_note(reach, s) is .Some(found) {
+            let note = found.clone()
+            // With a note there is no line that says nothing was found.
+            if done.note.is_empty() && done.total == 0 { note = "$note; no ${done.noun}" }
+            if done.note.is_empty() { done.note = note } else if !done.note.starts_with("failed") { done.note.push("; $note") }
+        }
         sections.push(done)
     }
     in_parts(sections, wanted)
+}
+
+/// Which version of a package a step read.
+fn package_note(reach: Reach, s: Step) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let places: Vec<str> = if s.kind == "read" || s.kind == "outline" || s.kind == "list" { [s.subject.clone()] } else { list_arg(s.raw, "paths") }
+    if (places.filter { p => p.starts_with("dep:") }).is_empty() { return .None }
+    let found: Option<(Area, Vec<str>)> = try reach.together(places)
+    if found is .Some(f) { if f.0.note.is_empty() { .None } else { .Some(f.0.note.clone()) } } else { .None }
 }
 
 fn failed_step(s: Step, why: str) -> Section {
@@ -117,6 +133,7 @@ fn step_of(raw: str, number: u64) -> Step fails { BadInput } {
     }
     let subject = text_arg(raw, kind)
     if subject.is_empty() { fail BadInput { why: "step $number: $kind is empty" } }
+    if (kind == "symbol" || kind == "callers") && text_arg(raw, "file").starts_with("dep:") { fail BadInput { why: "step $number: $kind covers this project only; use outline or search in a package" } }
     if subject.contains("\0") { fail BadInput { why: "step $number: $kind cannot hold a NUL byte" } }
     Step { kind, subject, raw: raw.clone() }
 }
@@ -185,20 +202,28 @@ fn asked_lines(s: Step) -> Vec<Span> fails { BadInput } {
     out
 }
 
-fn file_lines(root: str, given: str) -> Vec<str> needs { std.sys.Fs } fails { Failure, BadInput } {
-    let file = project_path(root, given)?
-    let entry: Option<std.sys.Stat> = try std.sys.Fs.stat(std.path.join(root, file))
-    let .Some(st) = entry else { fail Failure { why: "there is no $given in the project" } }
+fn file_lines(reach: Reach, given: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs } fails { Failure, BadInput } {
+    file_text(reach.readable(given)?, given)?.lines()
+}
+
+fn file_text(at: Readable, given: str) -> str needs { std.sys.Fs } fails { Failure } {
+    let entry: Option<std.sys.Stat> = try std.sys.Fs.stat(at.full())
+    let .Some(st) = entry else { fail at.nothing_there(given) }
     if st.kind is .Dir { fail Failure { why: "$given is a folder; use list" } }
-    let text = try { std.sys.Fs.read_text(std.path.join(root, file))? } catch {
+    try { std.sys.Fs.read_text(at.full())? } catch {
         std.sys.IoError { .. } | std.Malformed { .. } => fail Failure { why: "$given cannot be read as text" }
     }
-    text.lines()
+}
+
+/// An outline by path, also of a file that is in no graph.
+fn outline_of(reach: Reach, given: str) -> str needs { std.sys.Env, std.sys.Fs, vein.grammars.TreeSitter } fails { Failure, BadInput } {
+    let at = reach.readable(given)?
+    outline(at.shown(), file_text(at, given)?)?
 }
 
 /// Lines of a file, each after its number.
-fn read_lines(root: str, s: Step, wanted: u64) -> Section needs { std.sys.Fs } fails { Failure, BadInput } {
-    let lines = file_lines(root, s.subject)?
+fn read_lines(reach: Reach, s: Step, wanted: u64) -> Section needs { std.sys.Env, std.sys.Fs } fails { Failure, BadInput } {
+    let lines = file_lines(reach, s.subject)?
     let out = Section.of(s, "lines")
     let width = width_of(s, std.u64.MAX)
     if lines.is_empty() {
@@ -261,18 +286,16 @@ struct Matches {
 }
 
 /// The matches of a search step after `lines`, `and` and `not`, best files first.
-fn grep(host: Host, root: str, s: Step, ranked: Vec<vein.graph.RankedFile>, wanted: u64, until: Until) -> Matches needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Failure, BadInput } {
-    let places = places_of(root, said_places(s.raw))?
+fn grep(host: Host, reach: Reach, s: Step, ranked: Vec<vein.graph.RankedFile>, wanted: u64, until: Until) -> Matches needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Failure, BadInput } {
+    let (area, said) = reach.together(said_places(s.raw))?
+    let places = places_of(area.root, said)?
     let ranges = asked_lines(s)?
-    let args: Vec<str> = ["grep", "-n", "-z", "-I", "--untracked", "--no-color", "--max-count=${FILE_MATCHES_MAX}"]
-    for a in pattern_args(s.subject, Reading.of(s.raw))? { args.push(a.clone()) }
-    args.push("--")
-    for place in places.specs { args.push(place.clone()) }
+    let output = grep_runs(host, area, places, pattern_args(s.subject, Reading.of(s.raw))?, FILE_MATCHES_MAX, until)?
     let rows: Vec<str> = []
     let more: Vec<str> = []
     let file = ""
     let count: u64 = 0
-    for row in git(host.gate, root, args, until)?.split("\n") {
+    for row in output.split("\n") {
         let parts = row.split("\0")
         if parts.len() < 3 { continue }
         count = if parts[0] == file { count + 1 } else { 1 }
@@ -285,7 +308,7 @@ fn grep(host: Host, root: str, s: Step, ranked: Vec<vein.graph.RankedFile>, want
         rows.push(row.replace("\r", "").clone())
     }
     let plain: Vec<str> = []
-    for row in rows { plain.push(row.replace("\0", ":")) }
+    for row in rows { plain.push("${area.prefix}${row.replace("\0", ":")}") }
     let keep = kept(host, plain, s, until)?
     let found: Map<str, Vec<Match>> = Map.new()
     let hits: Vec<FileHits> = []
@@ -299,14 +322,14 @@ fn grep(host: Host, root: str, s: Step, ranked: Vec<vein.graph.RankedFile>, want
         found.insert(parts[0].clone(), list)
     }
     let out = Matches { files: [], missing: places.missing, more }
-    for h in checked_hits(root, order_hits(move hits, ranked), wanted) { out.files.push(FileMatches { file: h.file.clone(), matches: found.remove(h.file) ?? [] }) }
+    for h in checked_hits(area.root, order_hits(move hits, ranked), wanted) { out.files.push(FileMatches { file: "${area.prefix}${h.file}", matches: found.remove(h.file) ?? [] }) }
     out
 }
 
-fn find_lines(host: Host, root: str, s: Step, ranked: Vec<vein.graph.RankedFile>, wanted: u64, until: Until) -> Section needs { std.sys.Process, std.sys.Fs, std.sys.Clock, vein.grammars.TreeSitter } fails { Failure, BadInput } {
+fn find_lines(host: Host, reach: Reach, s: Step, ranked: Vec<vein.graph.RankedFile>, wanted: u64, until: Until) -> Section needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, vein.grammars.TreeSitter } fails { Failure, BadInput } {
     let show = text_arg(s.raw, "show")
     let out = Section.of(s, if show == "files" || show == "count" { "files" } else { "matches" })
-    let found = grep(host, root, s, ranked, wanted, until)?
+    let found = grep(host, reach, s, ranked, wanted, until)?
     if !found.missing.is_empty() { out.note = "there is no ${std.text.join(found.missing, " or ")} in the project" }
     if !found.more.is_empty() { out.note = "only the first $FILE_MATCHES_MAX matches of ${std.text.join(found.more, " and ")} are counted; narrow the search with lines or a longer pattern" }
     let context = number_arg(s.raw, "context")
@@ -337,7 +360,7 @@ fn find_lines(host: Host, root: str, s: Step, ranked: Vec<vein.graph.RankedFile>
         }
         if mine.is_empty() { continue }
         if whole || before + after > 0 {
-            for u in blocks(root, h.file, mine, before, after, whole, if whole && !has_arg(s.raw, "width") { std.u64.MAX } else { width })? {
+            for u in blocks(reach, h.file, mine, before, after, whole, if whole && !has_arg(s.raw, "width") { std.u64.MAX } else { width })? {
                 for row in u.rows { size += row.len() }
                 out.units.push(Unit { rows: u.rows.clone(), count: u.count, file: u.file.clone(), first: u.first })
             }
@@ -351,8 +374,8 @@ fn find_lines(host: Host, root: str, s: Step, ranked: Vec<vein.graph.RankedFile>
 }
 
 /// The definitions the matches are in, or the lines around them. Those that touch are shown as one.
-fn blocks(root: str, file: str, matches: Vec<Match>, before: u64, after: u64, whole: bool, width: u64) -> Vec<Unit> needs { std.sys.Fs, vein.grammars.TreeSitter } fails { Failure, BadInput } {
-    let lines = file_lines(root, file)?
+fn blocks(reach: Reach, file: str, matches: Vec<Match>, before: u64, after: u64, whole: bool, width: u64) -> Vec<Unit> needs { std.sys.Env, std.sys.Fs, vein.grammars.TreeSitter } fails { Failure, BadInput } {
+    let lines = file_lines(reach, file)?
     let parts: Vec<vein.grammars.Outline> = if whole { outline_in(file, lines) } else { [] }
     let spans: Vec<Span> = []
     for m in matches {
@@ -409,7 +432,7 @@ fn nearest_of(parts: Vec<vein.grammars.Outline>, symbol: vein.graph.Symbol) -> O
     best
 }
 
-fn whole_symbol(ctx: Context, s: Step) -> Section needs { std.sys.Fs, vein.grammars.TreeSitter } fails { Failure, BadInput } {
+fn whole_symbol(ctx: Context, reach: Reach, s: Step) -> Section needs { std.sys.Env, std.sys.Fs, vein.grammars.TreeSitter } fails { Failure, BadInput } {
     let .Some(g) = ctx.graph else { fail building() }
     let given = text_arg(s.raw, "file")
     let file = if given.is_empty() { "." } else { project_path(ctx.root, given)? }
@@ -420,7 +443,7 @@ fn whole_symbol(ctx: Context, s: Step) -> Section needs { std.sys.Fs, vein.gramm
             skip -= 1
             continue
         }
-        let lines = file_lines(ctx.root, symbol.file)?
+        let lines = file_lines(reach, symbol.file)?
         let span = Span { from: symbol.line, to: std.num.max(symbol.end_line, symbol.line), count: 1 }
         if nearest_of(outline_in(symbol.file, lines), symbol) is .Some(p) { span = Span { from: p.first_line, to: p.last_line, count: 1 } }
         out.total += 1
@@ -435,7 +458,7 @@ fn tool_rows(host: Host, store: std.sync.Mutex<vein.store.Store>, servers: std.s
     let name = if s.kind == "symbol" { "find_symbol" } else { s.kind.clone() }
     let .Some(tool) = find_tool(name) else { fail Failure { why: "there is no $name" } }
     let arguments = "{"
-    arguments.push("${std.json.encode(if s.kind == "outline" { "file" } else { "name" })}:${std.json.encode(s.subject)}")
+    arguments.push("\"name\":${std.json.encode(s.subject)}")
     if s.kind == "callers" && has_arg(s.raw, "file") { arguments.push(",\"file\":${std.json.encode(text_arg(s.raw, "file"))}") }
     arguments.push("}")
     let reply = direct(host, store, servers, ctx, tool.params, name, arguments, wanted, until)
@@ -444,10 +467,21 @@ fn tool_rows(host: Host, store: std.sync.Mutex<vein.store.Store>, servers: std.s
     reply.text.lines().filter { row => s.kind != "symbol" || given.is_empty() || row.starts_with("$given:") }
 }
 
-fn folder_rows(host: Host, root: str, s: Step, until: Until) -> Vec<str> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Failure, BadInput } {
-    let folder = project_path(root, s.subject)?
-    if !(std.sys.Fs.exists(std.path.join(root, folder)) ?? false) { fail Failure { why: "there is no ${s.subject} in the project" } }
-    list_folder(host.gate, root, folder, until)?.lines()
+fn folder_rows(host: Host, reach: Reach, s: Step, until: Until) -> Vec<str> needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Failure, BadInput } {
+    let at = reach.readable(s.subject)?
+    if !(std.sys.Fs.exists(at.full()) ?? false) { fail at.nothing_there(s.subject) }
+    let places = Places { wanted: [at.path.clone()], bases: [at.path.clone()], left_out: [], missing: [] }
+    if (runs_of(host, at.area, places, until).filter { r => r.loose }).is_empty() { return list_folder(host.gate, reach.root, at.path, until)?.lines() }
+    let folders: Vec<str> = []
+    let files: Vec<str> = []
+    for e in std.sys.Fs.list(at.full()) catch { std.sys.IoError { .. } => fail Failure { why: "${s.subject} is not a folder" } } {
+        // A link is shown as the folder it is for whoever reads it.
+        if e.kind is .File { files.push(e.name.clone()) } else { folders.push("${e.name}/") }
+    }
+    folders.sort()
+    files.sort()
+    for f in files { folders.push(f.clone()) }
+    folders
 }
 
 /// Rows that need nothing but `and`, `not`, `skip` and `limit`.
@@ -501,24 +535,55 @@ fn kept(host: Host, rows: Vec<str>, s: Step, until: Until) -> Vec<bool> needs { 
     out
 }
 
+/// A glob as an expression for a whole path. As in a search, `*` crosses folders unless there is a `**`.
+fn glob_expression(glob: str) -> str {
+    let deep = glob.contains("**")
+    let ways: Vec<str> = []
+    for one in spellings(glob) {
+        let out = std.bytes.Bytes.new()
+        let i: u64 = 0
+        while i < one.len() {
+            let b = one.byte(i)
+            let rest = one[i..one.len()]
+            if rest.starts_with("**/") {
+                out.push_str("(.*/)?")
+                i += 3
+                continue
+            }
+            if rest.starts_with("**") {
+                out.push_str(".*")
+                i += 2
+                continue
+            }
+            if b == '*' { out.push_str(if deep { "[^/]*" } else { ".*" }) }
+            else if b == '?' { out.push_str(if deep { "[^/]" } else { "." }) }
+            else {
+                if vein.output.one_byte_of(".+()^$$|{}", b) { out.push_byte('\\') }
+                out.push_byte(b)
+            }
+            i += 1
+        }
+        ways.push(out.to_str() ?? "")
+    }
+    "^(${std.text.join(ways, "|")})$$"
+}
+
 /// Files by a glob, by text in their path, or by a regular expression.
-fn find_files(host: Host, root: str, s: Step, until: Until) -> Section needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Failure, BadInput } {
+fn find_files(host: Host, reach: Reach, s: Step, until: Until) -> Section needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Failure, BadInput } {
     let regex = flag_arg(s.raw, "regex")
-    let places = places_of(root, list_arg(s.raw, "paths"))?
-    let paths = listed(host, root, places.specs, until)?
+    let (area, said) = reach.together(list_arg(s.raw, "paths"))?
+    let places = places_of(area.root, said)?
+    let paths = files_in(host, area, places, until)?
     let subject = s.subject.replace("\\", "/")
     let ignores = flag_arg(s.raw, "ignore_case")
-    if regex {
-        let step = Step { kind: "files", subject: "", raw: "{\"and\":${std.json.encode(if ignores { "(?i)${s.subject}" } else { s.subject.clone() })}}" }
-        let keep = kept(host, paths, step, until)?
+    let globs = subject.contains("*") || subject.contains("?") || spellings(subject).len() > 1
+    if regex || globs {
+        let expression = if !regex { glob_expression(if subject.contains("/") || subject.starts_with("*.") { subject } else { "**/$subject" }) }
+            else if ignores { "(?i)${s.subject}" } else { s.subject.clone() }
+        let keep = kept(host, paths, Step { kind: "files", subject: "", raw: "{\"and\":${std.json.encode(expression)}}" }, until)?
         let some: Vec<str> = []
         for i in 0..paths.len() { if keep[i] { some.push(paths[i].clone()) } }
         paths = some
-    } else if subject.contains("*") || subject.contains("?") {
-        let glob = if subject.contains("/") || subject.starts_with("*.") { subject } else { "**/$subject" }
-        let named: Set<str> = Set.new()
-        for path in listed(host, root, places_of(root, [glob])?.specs, until)? { let _ = named.insert(path.clone()) }
-        paths = paths.filter { p => named.contains(p) }
     } else if subject != "." {
         let text = if ignores { lowered(subject) } else { subject }
         paths = paths.filter { p => (if ignores { lowered(p) } else { p.clone() }).contains(text) }
@@ -527,10 +592,13 @@ fn find_files(host: Host, root: str, s: Step, until: Until) -> Section needs { s
         if paths.len() > COUNTED_FILES_MAX { fail Failure { why: "${paths.len()} files are too many to count the lines of; narrow it" } }
         let rows: Vec<str> = []
         for p in paths {
-            let lines: Option<Vec<str>> = try file_lines(root, p)
+            let lines: Option<Vec<str>> = try file_lines(reach, "${area.prefix}$p")
             rows.push(if lines is .Some(l) { "$p: ${l.len()} lines" } else { "$p: not text" })
         }
         paths = rows
+    }
+    if !area.prefix.is_empty() {
+        for p in mut paths { p = "${area.prefix}$p" }
     }
     let out = rows_of(host, s, paths, "files", until)?
     if out.total == 0 && !regex && s.subject.contains("|") { out.note = "no files; set regex for | to mean or" }
@@ -574,7 +642,7 @@ fn history_places(root: str, said: Vec<str>) -> Vec<str> needs { std.sys.Fs } fa
     for one in said {
         let found: Option<Places> = try places_of(root, [one.clone()])
         if found is .Some(p) {
-            for spec in p.specs { if !(spec == "." && one.starts_with("!")) { out.push(spec.clone()) } }
+            for spec in p.specs() { if !(spec == "." && one.starts_with("!")) { out.push(spec.clone()) } }
         } else {
             out.push(":(literal)${project_path(root, one)?}")
         }

@@ -1,0 +1,151 @@
+namespace vein.hooks
+
+/// Where a cache keeps its packages, below a home folder or wherever it was moved to.
+const CARGO_SOURCES: str = ".cargo/registry/src/"
+const GO_SOURCES: str = "go/pkg/mod/"
+
+/// The line with paths into a package cache written as Vein names them, `dep:NAME@VERSION/path`. A
+/// variable or a loop that only stands for such a path is put in its place.
+fn with_packages(line: str) -> str {
+    if !in_a_cache(line) { return line.clone() }
+    let known: Map<str, str> = Map.new()
+    let out: Vec<str> = []
+    let looping = false
+    for raw in statements(line) {
+        let statement = raw.clone()
+        if looping {
+            if statement == "done" {
+                looping = false
+                continue
+            }
+            if statement.starts_with("do ") { statement = statement[3..statement.len()].trim().clone() }
+        }
+        for name in known.keys_view() { statement = put_in(statement, name, known.lookup(name) ?? "") }
+        if assigned(statement) is .Some(a) {
+            known.insert(a.0.clone(), a.1.clone())
+            continue
+        }
+        let words = statement.split(" ")
+        if words.len() == 4 && words[0] == "for" && words[2] == "in" && in_a_cache(words[3]) {
+            known.insert(words[1].clone(), words[3].clone())
+            looping = true
+            continue
+        }
+        out.push(named_packages(statement))
+    }
+    std.text.join(out, "; ")
+}
+
+fn in_a_cache(path: str) -> bool { path.contains(CARGO_SOURCES) || path.contains(GO_SOURCES) }
+
+/// `NAME=PATH` and `NAME=$(ls -d PATH | head -1)`, for a path into a cache.
+fn assigned(statement: str) -> Option<(str, str)> {
+    let equals: Option<u64> = try statement.find("=")
+    let .Some(at) = equals else { return .None }
+    let name = statement[0..at].clone()
+    if !vein.context.is_identifier(name) { return .None }
+    let value = statement[at + 1..statement.len()].clone()
+    if value.starts_with("$$(ls ") && value.ends_with(")") {
+        let stages = value[2..value.len() - 1].clone().split("|")
+        for i in 1..stages.len() {
+            let pick = stages[i].trim()
+            if !pick.starts_with("head -") && !pick.starts_with("tail -") { return .None }
+        }
+        let paths = (stages[0].split(" ")).filter { w => !w.is_empty() && w != "ls" && !w.starts_with("-") }
+        if paths.len() != 1 { return .None }
+        value = paths[0].clone()
+    }
+    value = value.replace("\"", "")
+    if !in_a_cache(value) || value.contains(" ") { return .None }
+    .Some((name, value))
+}
+
+fn put_in(statement: str, name: str, value: str) -> str {
+    let mark = "$$$name"
+    let braced = "$$"
+    braced.push("{")
+    braced.push(name)
+    braced.push("}")
+    let out = statement.replace(braced, mark)
+    let done = ""
+    loop {
+        let found: Option<u64> = try out.find(mark)
+        let .Some(at) = found else { break }
+        let end = at + mark.len()
+        let whole = end == out.len() || !(vein.output.is_letter_or_digit(out.byte(end)) || out.byte(end) == '_')
+        done.push(out[0..at])
+        done.push(if whole { value } else { mark })
+        out = out[end..out.len()].clone()
+    }
+    done.push(out)
+    done
+}
+
+/// Every path into a cache in a statement, from `~`, `$HOME` or a drive on.
+fn named_packages(statement: str) -> str {
+    let done = ""
+    let rest = statement.clone()
+    loop {
+        let cargo: Option<u64> = try rest.find(CARGO_SOURCES)
+        let go: Option<u64> = try rest.find(GO_SOURCES)
+        let at = std.num.min(cargo ?? std.u64.MAX, go ?? std.u64.MAX)
+        if at == std.u64.MAX { break }
+        let rust = cargo == .Some(at)
+        let from = at
+        while from > 0 && !vein.output.one_byte_of(" (=;|", rest.byte(from - 1)) { from -= 1 }
+        let to = at + (if rust { CARGO_SOURCES.len() } else { GO_SOURCES.len() })
+        let start = to
+        while to < rest.len() && !vein.output.one_byte_of(" )\"';|", rest.byte(to)) { to += 1 }
+        done.push(rest[0..from])
+        // A quote that opens before the path closes after it.
+        let before = rest[from..at].clone()
+        for mark in ["\"", "'"] { if before.split(mark).len() % 2 == 0 { done.push(mark) } }
+        let name: Option<str> = if rust { crate_path(rest[start..to].clone()) } else { .Some(go_path(rest[start..to].clone())) }
+        done.push(name ?? rest[from..to].clone())
+        rest = rest[to..rest.len()].clone()
+    }
+    done.push(rest)
+    done
+}
+
+/// `HASH/image-0.25.10/src/x.rs` as `dep:image@0.25.10/src/x.rs`. The version may end in a `*`.
+fn crate_path(path: str) -> Option<str> {
+    let parts = path.split("/")
+    if parts.len() < 2 || parts[1].is_empty() { return .None }
+    let folder = parts[1].clone()
+    let name = folder.clone()
+    let version = ""
+    for i in 2..folder.len() {
+        if folder.byte(i - 1) != '-' || folder.byte(i) < '0' || folder.byte(i) > '9' { continue }
+        name = folder[0..i - 1].clone()
+        version = folder[i..folder.len()].clone()
+        break
+    }
+    version = version.replace("*", "")
+    while version.ends_with(".") { version = version[0..version.len() - 1].clone() }
+    if name.ends_with("*") { name = name.replace("*", "") }
+    if name.ends_with("-") { name = name[0..name.len() - 1].clone() }
+    if name.is_empty() || name.contains("*") { return .None }
+    let out = if version.is_empty() { "dep:$name" } else { "dep:$name@$version" }
+    for i in 2..parts.len() { if !parts[i].is_empty() { out.push("/${parts[i]}") } }
+    .Some(out)
+}
+
+/// Go writes a capital in a folder's name as `!` and the small letter.
+fn go_path(path: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("dep:")
+    let capital = false
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b == '!' {
+            capital = true
+            continue
+        }
+        out.push_byte(if capital && b >= 'a' && b <= 'z' { b - 32 } else { b })
+        capital = false
+    }
+    let text = out.to_str() ?? ""
+    while text.ends_with("/") { text = text[0..text.len() - 1].clone() }
+    text
+}

@@ -106,7 +106,7 @@ vein.read({file, from?, to?}) -> {file, from, to, text}
 vein.read_around(hit, radius) -> {file, from, to, text, symbol: {name, kind, file, from, to} or null}
 vein.find({name, file?}), vein.outline({file}) -> [{name, kind, file, from, to}]
 vein.callers(symbol or {name, file?}) -> [{file, line, text, confirmed}]
-paths takes files, folders and globs; '!crates/x' leaves one out. If limit (500) cut a list, list.cut is true and list.total says how many there are.
+paths takes files, folders and globs; '!crates/x' leaves one out. Any path may be dep:NAME/path, in the source of a Cargo or Go package this project locks. If limit (500) cut a list, list.cut is true and list.total says how many there are.
 print(value) shows any of these as file:line: text or numbered lines. The prints share 36,000 characters fairly, and a cut one says how to get the rest.
 Example:
 const hits = await vein.search({pattern: 'parseConfig', paths: ['src']});
@@ -145,7 +145,7 @@ pub fn list() -> Vec<Tool> {
         tool("duplicates", FIND_CAP, "Report blocks of code that repeat.", [may("folder", .Text, "Only this folder")]),
         tool("dead_code", FIND_CAP, "Report functions and types that nothing uses.", [may("folder", .Text, "Only this folder")]),
         tool("search", SEARCH_CAP, "Search the project's text. Returns file:line: text, with the most relevant files first. Skips ignored files. Replaces rg, grep and git grep in the shell.", query_params()),
-        tool("look", vein.protocol.READING_CAP, "Look at many things in one call: searches with context, whole definitions, file reads, file names, folders, Git history and changes. Replaces a shell line of rg, sed, cat, awk, head, ls, fd, git grep, git log and git diff. Put everything you want to know next in one call; when a step needs what another found, use explore_code. Results come in the order asked, each under a heading, and a long one says how to ask for its rest.", [
+        tool("look", vein.protocol.READING_CAP, "Look at many things in one call: searches with context, whole definitions, file reads, file names, folders, Git history and changes. Replaces a shell line of rg, sed, cat, awk, head, ls, fd, git grep, git log and git diff. Put everything you want to know next in one call; when a step needs what another found, use explore_code. Results come in the order asked, each under a heading, and a long one says how to ask for its rest. Wherever a path goes, dep:NAME/path is the source of a Cargo or Go package this project locks, such as dep:serde/src/lib.rs.", [
             need("steps", .Steps, "In order. Each step has exactly one of search, symbol, callers, outline, read, files, list, log and changes, and options. For example [{'search': 'fn export|Format', 'regex': true, 'paths': ['crates', '!crates/x'], 'not': 'tests/'}, {'symbol': 'FilmFormat', 'whole': true}, {'read': 'src/a.rs', 'lines': '40-80,120-140'}, {'files': 'export*'}, {'log': 'crates', 'text': 'WebPEncoder'}]"),
         ]),
         tool("edit_symbol", FIND_CAP, "Replace a whole definition by its name, without quoting the old code. Replaces reading a function only to copy it into an edit.", [

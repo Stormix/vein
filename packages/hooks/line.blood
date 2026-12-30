@@ -60,8 +60,12 @@ const PLACES_MAX: u64 = 24
 
 /// What a command line searches and reads, or nothing when where it does so is not certain. A search
 /// that filters what another command prints is not one of the project.
-fn read_line(cwd: str, command: str) -> Option<Line> {
+/// With `deps`, paths into a package cache are followed too.
+fn read_line(cwd: str, command: str, deps: bool) -> Option<Line> {
     let line = vein.output.unwrap_shell(command.trim())
+    let written = if deps { with_packages(line) } else { line.clone() }
+    let in_package = written != line
+    line = written
     // The text of a heredoc would be read as commands.
     if line.contains("<<") { return .None }
     let folder = cwd.clone()
@@ -77,7 +81,7 @@ fn read_line(cwd: str, command: str) -> Option<Line> {
         let plain = reads_plainly(statement)
         if program == "cd" {
             if !plain || stages.len() != 1 || words.len() != 2 || words[1].starts_with("-") { return .None }
-            folder = vein.history.sessions.full_path(folder, words[1])
+            folder = vein.history.sessions.moved_to(cwd, folder, words[1])
         } else if searches(program, words) {
             if out.chain.is_none() && plain { out.chain = piped_chain(statement, stages, folder) }
             let whole = true
@@ -99,7 +103,8 @@ fn read_line(cwd: str, command: str) -> Option<Line> {
             }
         }
     }
-    if out.steps.len() + out.missed != 1 { out.alone = false }
+    // Nothing orders the files of a package, but the call for them is always worth telling.
+    if out.steps.len() + out.missed != 1 || in_package { out.alone = false }
     .Some(out)
 }
 

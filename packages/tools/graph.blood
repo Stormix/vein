@@ -251,11 +251,8 @@ fn map(ctx: Context, folder: str, query: str) -> str fails { Failure } {
     if out.is_empty() { "no files are indexed there" } else { std.text.join(out, "\n") }
 }
 
-fn outline(ctx: Context, file: str) -> str needs { std.sys.Fs, vein.grammars.TreeSitter } fails { Failure } {
+fn outline(file: str, text: str) -> str needs { vein.grammars.TreeSitter } fails { Failure } {
     let .Some(language) = vein.grammars.language_for(file) else { fail Failure { why: "there is no grammar for $file" } }
-    let text = try { std.sys.Fs.read_text(vein.lsp.full_path(ctx.root, file))? } catch {
-        std.sys.IoError { .. } | std.Malformed { .. } => fail Failure { why: "$file cannot be read as text" }
-    }
     let items = try { vein.grammars.outline(language, text)? } catch {
         vein.protocol.NotReady { what } => fail Failure { why: "no outline: $what" }
     }

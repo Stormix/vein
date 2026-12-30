@@ -134,7 +134,7 @@ fn codex_line(line: str, mut session: Session) fails { std.json.Bad } {
         if wrapped {
             for step in shell_steps(here, argv[argv.len() - 1]) { session.steps.push(step.clone()) }
         } else {
-            part_steps(mut here, argv, mut session.steps)
+            part_steps(session.cwd.clone(), mut here, argv, mut session.steps)
         }
     } else if what == "FileChange" {
         if item.str_or("status", "")? != "completed" { return }

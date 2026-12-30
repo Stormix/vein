@@ -34,10 +34,11 @@ A hook brings the variables of the agent it runs in, so setting one before you s
 | `bugfix_ranking` | `VEIN_BUGFIX_RANKING` | off | Files that often needed fixes rank higher in the map | works |
 | `small_model` | `VEIN_SMALL_MODEL` | off | Ask a small model to sort search results, notes and errors. Needs an address, see [tools.md](tools.md#small-model) | tried with a stand-in model |
 | `auto_scout` | `VEIN_AUTO_SCOUT` | off | Ask the agent to run the `vein-scout` skill before its first task | the note reaches the agent |
+| `deps` | `VEIN_DEPS` | on | Let `look`, `search`, `outline` and `explore_code` read the packages the project depends on, and nothing else outside it | works |
 
 [hooks.md](hooks.md) says what each one does at which moment.
 
-Switches control hooks. They don't remove MCP tools.
+Switches control hooks. They don't remove MCP tools. `deps` also counts for the tools; the service reads it from its own environment and from `settings.json`.
 
 ## Other variables
 

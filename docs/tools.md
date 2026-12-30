@@ -9,7 +9,7 @@ On a large Rust project `rust-analyzer` can use several GB of memory. Reading a 
 ## Common rules
 
 - A tool works on the Git top level of the folder `vein mcp` runs in, or on that folder when it is not in Git. `search` and `list_folder` need Git.
-- Paths must stay inside the project, also after links and junctions are followed.
+- Paths must stay inside the project, also after links and junctions are followed. Reads may also go into [its packages](#packages-the-project-depends-on).
 - Unknown arguments, wrong types and missing required arguments are refused.
 - Numbers must be 1 or more.
 - A result over its cap keeps the start and says how much was removed. Caps are in characters.
@@ -70,7 +70,15 @@ In the tables, **bold** arguments are required.
 
 A step that fails says why and doesn't stop the others. When the results don't all fit in the cap, the long ones share what the short ones leave. A step that was cut says what is missing and gives the step that asks for it.
 
-`look` stays inside the project, like every tool. The sources of installed packages, such as `~/.cargo/registry`, need the shell.
+### Packages the project depends on
+
+`look`, `search`, `outline` and the helpers of `explore_code` can also read the source of Cargo and Go packages. Write `dep:NAME/path` where a path goes, such as `dep:image/src/lib.rs` or `"paths": ["dep:image"]`. The version is the one in `Cargo.lock` or `go.mod`, and the result says which. When several are locked, Vein takes the one the project itself depends on; if that doesn't settle it, it lists them and you add `@VERSION`.
+
+- A full path into the cache works too: `~/.cargo/registry/src/*/image-0.25.10/src/lib.rs`. For Rust the caches are `registry/src` and `git/checkouts` in `CARGO_HOME`, for Go `GOMODCACHE`. Each is open only when the project has a `Cargo.toml` or a `go.mod`.
+- npm and Python packages are inside the project, in `node_modules` or `.venv`. Name their path. A search goes into a folder that Git ignores only when you name it.
+- These reads change nothing. Links are followed first, and a path that then leaves the package is refused, like everything else outside the project.
+- `symbol`, `callers`, `log` and `changes` cover the project only.
+- [`VEIN_DEPS=0`](settings.md#switches) turns this off.
 
 ## Edit
 

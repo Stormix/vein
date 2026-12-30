@@ -8,7 +8,7 @@ pub fn shell_steps(cwd: str, command: str) -> Vec<Step> {
     for part in split_command(command) {
         // A heredoc's body follows; none of it is a command.
         let heredoc = opens_heredoc(part)
-        part_steps(mut here, without_redirects(part), mut steps)
+        part_steps(cwd, mut here, without_redirects(part), mut steps)
         if heredoc { break }
     }
     steps
@@ -129,12 +129,12 @@ fn looks_like_file(word: str) -> bool {
     name.contains(".") && !name.ends_with(".")
 }
 
-/// Adds what one simple command reads or searches; `cd` moves `cwd` for the ones after it.
-fn part_steps(mut cwd: str, part: Vec<str>, mut steps: Vec<Step>) {
+/// Adds what one simple command reads or searches; `cd` moves `cwd` for the ones after it. The line began in `start`.
+fn part_steps(start: str, mut cwd: str, part: Vec<str>, mut steps: Vec<Step>) {
     if part.is_empty() { return }
     let program = program_name(part[0])
     if program == "cd" || program == "set-location" || program == "pushd" {
-        if part.len() > 1 { cwd = full_path(cwd, part[part.len() - 1]) }
+        if part.len() > 1 { cwd = moved_to(start, cwd, part[part.len() - 1]) }
         return
     }
     let first: u64 = 1
@@ -147,7 +147,7 @@ fn part_steps(mut cwd: str, part: Vec<str>, mut steps: Vec<Step>) {
     if reader {
         if program == "sed" && part.contains("-i") { return }
         for i in first..part.len() {
-            if looks_like_file(part[i]) { steps.push(Step { kind: .Read, value: full_path(cwd, part[i]) }) }
+            if looks_like_file(part[i]) { steps.push(Step { kind: .Read, value: moved_to(start, cwd, part[i]) }) }
         }
     } else if searcher {
         let i = first

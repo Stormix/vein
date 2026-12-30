@@ -19,9 +19,9 @@ pub struct HandSearch {
 }
 
 /// What a call searched and read.
-fn line_of(cwd: str, tool: vein.protocol.ToolCall) -> Option<Line> {
+fn line_of(cwd: str, tool: vein.protocol.ToolCall, deps: bool) -> Option<Line> {
     if cwd.is_empty() { return .None }
-    if tool.kind == .Shell { return read_line(cwd, tool.command ?? "") }
+    if tool.kind == .Shell { return read_line(cwd, tool.command ?? "", deps) }
     let .Some(s) = tool.text_search else { return .None }
     let globs: Vec<Place> = []
     if !s.glob.is_empty() {
@@ -43,7 +43,8 @@ fn line_of(cwd: str, tool: vein.protocol.ToolCall) -> Option<Line> {
 /// The search a call made, when that is all it did and its output is `file:line:text` for more than
 /// one file.
 pub fn hand_search(cwd: str, tool: vein.protocol.ToolCall) -> Option<HandSearch> {
-    let .Some(line) = line_of(cwd, tool) else { return .None }
+    // Files of a package are in no graph, so there is nothing to order them by.
+    let .Some(line) = line_of(cwd, tool, false) else { return .None }
     results_of(line, tool)
 }
 
@@ -114,7 +115,7 @@ fn own_paths(root: str, folder: str, places: Vec<Place>) -> Option<Vec<str>> {
     for p in places {
         let text = ""
         if p.glob {
-            text = if here.is_empty() { p.text.clone() } else { "$here/${p.text}" }
+            text = if here.is_empty() || p.text.starts_with("dep:") { p.text.clone() } else { "$here/${p.text}" }
         } else {
             let .Some(path) = inside(root, folder, p.text) else { return .None }
             text = path
@@ -133,7 +134,8 @@ fn own_paths(root: str, folder: str, places: Vec<Place>) -> Option<Vec<str>> {
 /// `path` relative to the project, "" for the project itself.
 fn inside(root: str, folder: str, path: str) -> Option<str> {
     if path.starts_with("~") || folder.contains("~") { return .None }
-    let full = vein.history.sessions.full_path(folder, path)
+    if path.starts_with("dep:") { return .Some(path.clone()) }
+    let full = vein.history.sessions.moved_to(root, folder, path)
     if plain_path(full) == plain_path(root) { return .Some("") }
     vein.history.sessions.relative_to(root, full)
 }
@@ -196,8 +198,9 @@ fn line_call(agent: vein.protocol.Agent, root: str, line: Line) -> Option<LineCa
     if items.len() > 1 { return .Some(LineCall { call: look_call(agent, items), done: items.len(), total }) }
     // One read or listing is what the agent's own command does as well.
     let .Some(q) = search else { return .None }
-    // The search tool cuts long results itself, and has no other options.
-    if !(q.more.filter { a => a.name != "limit" && a.name != "width" }).is_empty() {
+    // The search tool cuts long results itself, has no other options, and does not say which version
+    // of a package it read.
+    if !(q.more.filter { a => a.name != "limit" && a.name != "width" }).is_empty() || !(q.paths.filter { p => p.starts_with("dep:") }).is_empty() {
         return if items.is_empty() { .None } else { .Some(LineCall { call: look_call(agent, items), done: 1, total }) }
     }
     let args: Vec<Arg> = [Arg.text("pattern", q.pattern.text)]

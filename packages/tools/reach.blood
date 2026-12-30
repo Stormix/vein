@@ -1,0 +1,424 @@
+namespace vein.tools
+
+@derive(Eq, Show, Copy)
+enum CacheKind { Registry, Checkouts, Go }
+
+/// A folder that packages are kept in, outside the project.
+@derive(Eq, Show)
+struct Cache {
+    kind: CacheKind
+    folder: str
+}
+
+/// A package of `Cargo.lock`. `source` is empty for the project's own.
+@derive(Eq, Show)
+struct Locked {
+    name: str
+    version: str
+    source: str
+    /// One of the project's own packages depends on this version.
+    direct: bool
+}
+
+/// Where reads may go: the project, and with `on` the packages it depends on.
+struct Reach {
+    root: str
+    on: bool
+    caches: Vec<Cache>
+    crates: Vec<Locked>
+    /// Go modules with the version that is built.
+    modules: Vec<(str, str)>
+}
+
+/// The one folder a read stays in. Everything in it is named relative to `root`, and shown after `prefix`.
+@derive(Eq, Show)
+struct Area {
+    root: str
+    prefix: str
+    /// Not part of the repository, so Git has to be told to read it anyway.
+    loose: bool
+    /// Which package it is, "" for the project.
+    note: str
+}
+
+/// `text` is what the caller sent. The lock files are only read when it names something in them.
+fn Reach.of(host: Host, root: str, text: str, until: Until) -> Reach needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let on = vein.protocol.Settings.load(host.data_dir, vein.protocol.Overrides.from_env()).deps
+    let out = Reach { root: root.clone(), on, caches: [], crates: [], modules: [] }
+    let names_one = text.contains("dep:") || text.contains("registry") || text.contains("checkouts") || (text.contains("pkg") && text.contains("mod"))
+    if !on || !names_one { return out }
+    let found: Option<Vec<str>> = try listed(host, root, [":(glob)**/Cargo.lock", ":(glob)**/Cargo.toml", ":(glob)**/go.mod"], until)
+    let files = found ?? []
+    // A lock file may be ignored.
+    if !files.contains("Cargo.lock") && (std.sys.Fs.exists(std.path.join(root, "Cargo.lock")) ?? false) { files.push("Cargo.lock") }
+    // The nearest to the root comes first, and its versions win.
+    files.sort_by({ a, b => a.split("/").len().cmp(b.split("/").len()) })
+    let rust = false
+    let go = false
+    for file in files {
+        let read: Option<str> = if file.ends_with("Cargo.toml") { .None } else { try std.sys.Fs.read_text(std.path.join(root, file)) }
+        if file.ends_with("go.mod") {
+            go = true
+            for m in go_modules(read ?? "") { out.modules.push((m.0.clone(), m.1.clone())) }
+        } else {
+            rust = true
+            for c in locked_crates(read ?? "") { if !out.crates.contains(c) { out.crates.push(c.clone()) } }
+        }
+    }
+    let home = vein.protocol.user_home()
+    if rust {
+        let cargo = std.sys.Env.var_non_empty("CARGO_HOME") ?? std.path.join(home, ".cargo")
+        add_cache(mut out, .Registry, std.path.join(cargo, "registry/src"))
+        add_cache(mut out, .Checkouts, std.path.join(cargo, "git/checkouts"))
+    }
+    if go {
+        let path = std.sys.Env.var_non_empty("GOPATH") ?? std.path.join(home, "go")
+        add_cache(mut out, .Go, std.sys.Env.var_non_empty("GOMODCACHE") ?? std.path.join(path, "pkg/mod"))
+    }
+    out
+}
+
+fn add_cache(mut reach: Reach, kind: CacheKind, folder: str) needs { std.sys.Fs } {
+    if real_path(folder) is .Some(real) { reach.caches.push(Cache { kind, folder: real }) }
+}
+
+/// Where a path leads once links are followed, with `/` between folders.
+fn real_path(path: str) -> Option<str> needs { std.sys.Fs } {
+    let found: Option<str> = try std.sys.Fs.resolve(path)
+    let .Some(real) = found else { return .None }
+    let out = vein.lsp.slashed(real)
+    if out.starts_with("//?/") { out = out[4..out.len()].clone() }
+    .Some(out)
+}
+
+fn locked_crates(text: str) -> Vec<Locked> {
+    let out: Vec<Locked> = []
+    let used: Set<str> = Set.new()
+    for block in text.replace("\r", "").split("[[package]]") {
+        let one = Locked { name: "", version: "", source: "", direct: false }
+        let needs_: Vec<str> = []
+        for line in block.split("\n") {
+            if quoted_after(line, "name = ") is .Some(v) { one.name = v }
+            else if quoted_after(line, "version = ") is .Some(v) { one.version = v }
+            else if quoted_after(line, "source = ") is .Some(v) { one.source = v }
+            else if quoted_after(line, " ") is .Some(v) { needs_.push(v) }
+        }
+        if one.name.is_empty() { continue }
+        if one.source.is_empty() { for n in needs_ { let _ = used.insert(n.clone()) } }
+        out.push(one)
+    }
+    // A version is only written beside the name when there are several.
+    for c in mut out { c.direct = used.contains("${c.name} ${c.version}") }
+    out
+}
+
+fn quoted_after(line: str, start: str) -> Option<str> {
+    if !line.starts_with("$start\"") { return .None }
+    let rest = line[start.len() + 1..line.len()].clone()
+    let end: Option<u64> = try rest.find("\"")
+    if end is .Some(at) { .Some(rest[0..at].clone()) } else { .None }
+}
+
+fn go_modules(text: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let swaps: Vec<Vec<str>> = []
+    for line in text.replace("\r", "").split("\n") {
+        let words = (line.replace("\t", " ").split(" ")).filter { w => !w.is_empty() && w != "require" && w != "replace" && w != "(" }
+        if words.contains("=>") { swaps.push(words) }
+        else if words.len() >= 2 && words[1].starts_with("v") && words[0].contains(".") { out.push((words[0].clone(), words[1].clone())) }
+    }
+    for swap in swaps {
+        // `old [v1] => new v2`. A folder in place of a module has no version, and is read by its path.
+        let last = swap[swap.len() - 1].clone()
+        out = out.filter { m => m.0 != swap[0] }
+        if last.starts_with("v") && swap.len() >= 4 { out.push((swap[0].clone(), "${swap[swap.len() - 2]}@$last")) }
+    }
+    out
+}
+
+/// What a refusal says about where reads may go.
+fn Reach.allows(reach: Reach) -> str {
+    if reach.on { "reads stay in this project and the packages it depends on, as dep:NAME/path" } else { "reads stay in this project; the switch `deps` for its packages is off" }
+}
+
+fn Reach.project(reach: Reach) -> Area { Area { root: reach.root.clone(), prefix: "", loose: false, note: "" } }
+
+/// The area a path is in and the path in it, "." for the whole of it.
+fn Reach.find(reach: Reach, given: str) -> (Area, str) needs { std.sys.Env, std.sys.Fs } fails { BadInput } {
+    let path = given.replace("\\", "/")
+    if path.starts_with("dep:") {
+        if !reach.on { fail BadInput { why: "$given cannot be read: ${reach.allows()}" } }
+        return reach.package(path[4..path.len()])?
+    }
+    let at_home = path == "~" || path.starts_with("~/") || path.starts_with("$$HOME/")
+    if at_home || (vein.lsp.is_absolute(path) && !vein.lsp.is_under(reach.root, path) && vein.lsp.path_key(path) != vein.lsp.path_key(reach.root)) {
+        if reach.cached(path) is .Some(found) { return found }
+        fail BadInput { why: "$given is outside the project: ${reach.allows()}" }
+    }
+    (reach.project(), given.clone())
+}
+
+/// A path written out in full, when it is in one of the caches.
+fn Reach.cached(reach: Reach, path: str) -> Option<(Area, str)> needs { std.sys.Env, std.sys.Fs } {
+    let home = vein.lsp.slashed(vein.protocol.user_home())
+    let full = if path.starts_with("~/") { "$home/${path[2..path.len()]}" } else if path.starts_with("$$HOME/") { "$home/${path[6..path.len()]}" } else { vein.history.sessions.full_path(reach.root, path) }
+    if full.split("/").contains("..") { return .None }
+    for cache in reach.caches {
+        let base = "${cache.folder}/"
+        if full.len() <= base.len() || !full.is_char_boundary(base.len()) || vein.lsp.path_key(full[0..base.len()].clone()) != vein.lsp.path_key(base) { continue }
+        let rest = full[base.len()..full.len()].clone()
+        // The registry's own folder has a hash in its name, which nobody knows by heart.
+        if rest.starts_with("*/") {
+            let entries: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(cache.folder)
+            for e in entries ?? [] {
+                let first = rest.split("/").get_cloned(1) ?? ""
+                if std.sys.Fs.exists("$base${e.name}/$first") ?? false {
+                    rest = "${e.name}/${rest[2..rest.len()]}"
+                    break
+                }
+            }
+        }
+        return .Some((Area { root: cache.folder.clone(), prefix: base, loose: true, note: "" }, rest))
+    }
+    .None
+}
+
+/// `NAME[@VERSION][/path]`, with the version the lock file has.
+fn Reach.package(reach: Reach, text: str) -> (Area, str) needs { std.sys.Fs } fails { BadInput } {
+    if reach.modules_named(text) is .Some(found) { return reach.module(found.0, found.1, found.2)? }
+    let slash: Option<u64> = try text.find("/")
+    let first = text[0..slash ?? text.len()].clone()
+    let rest = if slash is .Some(at) { text[at + 1..text.len()].clone() } else { "" }
+    let parts = first.split("@")
+    let name = parts[0].clone()
+    let asked = parts.get_cloned(1) ?? ""
+    let same = reach.crates.filter { c => c.name.replace("-", "_") == name.replace("-", "_") }
+    if same.is_empty() {
+        let why = if reach.caches.is_empty() { "this project has no Cargo.toml or go.mod" } else { "no lock file of this project has $name" }
+        fail BadInput { why: "$why. Packages of npm and Python are read by their path, in node_modules or .venv" }
+    }
+    let fits = same.filter { c => asked.is_empty() || c.version == asked || c.version.starts_with("$asked.") }
+    let versions: Vec<str> = []
+    for c in same { if !versions.contains(c.version) { versions.push(c.version.clone()) } }
+    if fits.is_empty() { fail BadInput { why: "$name is locked at ${std.text.join(versions, " and ")}, not $asked" } }
+    let picked = fits[0].clone()
+    if (fits.filter { c => c.version != picked.version }).len() > 0 {
+        let direct = fits.filter { c => c.direct }
+        if direct.is_empty() || (direct.filter { c => c.version != direct[0].version }).len() > 0 {
+            fail BadInput { why: "$name is locked at ${std.text.join(versions, " and ")}; say which, as dep:$name@${versions[0]}" }
+        }
+        picked = direct[0].clone()
+    }
+    if picked.source.is_empty() { fail BadInput { why: "$name is part of this project; read it by its path" } }
+    let .Some(folder) = reach.crate_folder(picked) else { fail BadInput { why: "$name ${picked.version} is not in Cargo's cache; `cargo fetch` puts it there" } }
+    let others = versions.filter { v => v != picked.version }
+    let note = "$name ${picked.version}, from Cargo.lock"
+    if !others.is_empty() { note.push("; ${std.text.join(others, " and ")} is locked too") }
+    (Area { root: folder, prefix: "dep:${picked.name}@${picked.version}/", loose: true, note }, if rest.is_empty() { "." } else { rest })
+}
+
+/// How deep in a checked out repository a crate's folder is looked for.
+const CRATE_DEPTH: u64 = 4
+
+fn Reach.crate_folder(reach: Reach, c: Locked) -> Option<str> needs { std.sys.Fs } {
+    let kind: CacheKind = if c.source.starts_with("git+") { .Checkouts } else { .Registry }
+    for cache in reach.caches {
+        if cache.kind != kind { continue }
+        if kind == .Registry {
+            let entries: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(cache.folder)
+            for e in entries ?? [] {
+                if real_path("${cache.folder}/${e.name}/${c.name}-${c.version}") is .Some(found) { return .Some(found) }
+            }
+        } else {
+            // `git+https://host/owner/repo?rev=x#commit` is checked out as `repo-hash/commit`, shortened.
+            let ends = c.source.split("#")
+            let url = ends[0].split("?")[0].clone()
+            while url.ends_with("/") { url = url[0..url.len() - 1].clone() }
+            let named = url.split("/")
+            let repo = named[named.len() - 1].replace(".git", "")
+            let commit = ends[ends.len() - 1].clone()
+            let entries: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(cache.folder)
+            for e in entries ?? [] {
+                if !e.name.starts_with("$repo-") { continue }
+                let heads: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list("${cache.folder}/${e.name}")
+                for h in heads ?? [] {
+                    if h.name.len() < 7 || !commit.starts_with(h.name) { continue }
+                    if crate_in("${cache.folder}/${e.name}/${h.name}", c.name, CRATE_DEPTH) is .Some(found) { return real_path(found) }
+                }
+            }
+        }
+    }
+    .None
+}
+
+fn crate_in(folder: str, name: str, depth: u64) -> Option<str> needs { std.sys.Fs } {
+    let manifest: Option<str> = try std.sys.Fs.read_text("$folder/Cargo.toml")
+    if manifest is .Some(text) {
+        for line in text.replace(" ", "").replace("\r", "").split("\n") {
+            if line == "name=\"$name\"" { return .Some(folder.clone()) }
+        }
+    }
+    if depth == 0 { return .None }
+    let entries: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(folder)
+    for e in entries ?? [] {
+        if !(e.kind is .Dir) || e.name.starts_with(".") || e.name == "target" { continue }
+        if crate_in("$folder/${e.name}", name, depth - 1) is .Some(found) { return .Some(found) }
+    }
+    .None
+}
+
+/// The Go module that `text` starts with, its version, and what is after it.
+fn Reach.modules_named(reach: Reach, text: str) -> Option<(str, str, str)> {
+    let best: Option<(str, str, str)> = .None
+    for m in reach.modules {
+        if !text.starts_with(m.0) { continue }
+        let rest = text[m.0.len()..text.len()].clone()
+        let version = m.1.clone()
+        if rest.starts_with("@") {
+            let ends = rest[1..rest.len()].clone().split("/")
+            // The locked version may already be there, as Vein prints it.
+            if ends[0] != m.1 && !m.1.starts_with(ends[0]) && !m.1.ends_with("@${ends[0]}") { version = ends[0].clone() }
+            rest = rest[1 + ends[0].len()..rest.len()].clone()
+        } else if !rest.is_empty() && !rest.starts_with("/") { continue }
+        let longer = if best is .Some(b) { m.0.len() > b.0.len() } else { true }
+        if longer { best = .Some((m.0.clone(), version, if rest.is_empty() { rest } else { rest[1..rest.len()].clone() })) }
+    }
+    best
+}
+
+fn Reach.module(reach: Reach, name: str, version: str, rest: str) -> (Area, str) needs { std.sys.Fs } fails { BadInput } {
+    // A replaced module is kept under the other name.
+    let kept_as = if version.contains("@") { version.clone() } else { "$name@$version" }
+    let coded = std.bytes.Bytes.new()
+    for i in 0..kept_as.len() {
+        let b = kept_as.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            coded.push_byte('!')
+            coded.push_byte(b + 32)
+        } else { coded.push_byte(b) }
+    }
+    let ends = version.split("@")
+    let number = ends[ends.len() - 1].clone()
+    for cache in reach.caches {
+        if cache.kind != .Go { continue }
+        if real_path("${cache.folder}/${coded.to_str() ?? ""}") is .Some(folder) {
+            return (Area { root: folder, prefix: "dep:$name@$number/", loose: true, note: "$name $number, from go.mod" }, if rest.is_empty() { "." } else { rest.clone() })
+        }
+    }
+    fail BadInput { why: "$name $number is not in Go's module cache; `go mod download` puts it there" }
+}
+
+/// One area for all the places of a step, with the places in it.
+fn Reach.together(reach: Reach, said: Vec<str>) -> (Area, Vec<str>) needs { std.sys.Env, std.sys.Fs } fails { BadInput } {
+    let area: Option<Area> = .None
+    let out: Vec<str> = []
+    let own: Option<str> = .None
+    for one in said {
+        let left_out = one.starts_with("!")
+        let (here, path) = reach.find(if left_out { one[1..one.len()].clone() } else { one.clone() })?
+        if here.prefix.is_empty() {
+            if !left_out { own = .Some(one.clone()) }
+        } else {
+            if area is .Some(before) { if before.root != here.root { fail BadInput { why: "$one is in another package than the places before it; make them two steps" } } }
+            area = .Some(here)
+        }
+        out.push(if left_out { "!$path" } else { path })
+    }
+    let .Some(found) = area else { return (reach.project(), out) }
+    if own is .Some(place) { fail BadInput { why: "$place is in the project and the other places are not; make them two steps" } }
+    (found, out)
+}
+
+/// `given` as a path in `root` that may be read, though not always edited: also in `node_modules`, and
+/// through a link that stays in `root`.
+fn read_path(root: str, given: str) -> str needs { std.sys.Fs } fails { BadInput } {
+    let plain: Result<str, BadInput> = try project_path(root, given)
+    if plain is .Ok(path) { return path.clone() }
+    let text = given.replace("\\", "/")
+    let names = text.split("/")
+    let full = vein.lsp.full_path(root, text)
+    let colon = if vein.lsp.is_absolute(text) && text.len() > 2 { text[2..text.len()].contains(":") } else { text.contains(":") }
+    if colon || names.contains("..") || !vein.lsp.is_under(root, text) || in_git(text) { return plain? }
+    let .Some(real) = real_path(full) else { return full[vein.lsp.slashed(root).len() + 1..full.len()].clone() }
+    let base = real_path(root) ?? vein.lsp.slashed(root)
+    if vein.lsp.path_key(real) == vein.lsp.path_key(base) { return "." }
+    if !vein.lsp.path_key(real).starts_with("${vein.lsp.path_key(base)}/") || in_git(real[base.len()..real.len()].clone()) { fail BadInput { why: "$given leads outside the project" } }
+    real[base.len() + 1..real.len()].clone()
+}
+
+fn in_git(path: str) -> bool {
+    for name in path.split("/") { if std.text.ascii_lower_str(name) == ".git" { return true } }
+    false
+}
+
+/// A file or folder that may be read.
+struct Readable {
+    area: Area
+    /// Relative to the area.
+    path: str
+}
+
+fn Reach.readable(reach: Reach, given: str) -> Readable needs { std.sys.Env, std.sys.Fs } fails { BadInput } {
+    let (area, path) = reach.find(given)?
+    let real = try { read_path(area.root, path)? } catch { BadInput { why } => fail BadInput { why: if area.loose { "$given leads out of the package: ${reach.allows()}" } else if why.contains("outside the project") { "$why: ${reach.allows()}" } else { why } } }
+    Readable { area, path: real }
+}
+
+fn Readable.full(r: Readable) -> str { if r.path == "." { r.area.root.clone() } else { std.path.join(r.area.root, r.path) } }
+
+fn Readable.nothing_there(r: Readable, given: str) -> Failure { Failure { why: "there is no $given in ${if r.area.loose { "the package" } else { "the project" }}" } }
+
+/// As it is named to the agent, and as it can be given back.
+fn Readable.shown(r: Readable) -> str { "${r.area.prefix}${r.path}" }
+
+/// One way to go through a search's places.
+struct Run {
+    /// Also what Git ignores and what is in no repository.
+    loose: bool
+    specs: Vec<str>
+}
+
+/// Places that Git ignores are searched when they are named, and only they: a search of the whole
+/// project never goes through `node_modules`.
+fn runs_of(host: Host, area: Area, places: Places, until: Until) -> Vec<Run> needs { std.sys.Process, std.sys.Clock } {
+    if area.loose { return [Run { loose: true, specs: places.specs() }] }
+    let named = places.bases.filter { b => b != "." }
+    if named.is_empty() { return [Run { loose: false, specs: places.specs() }] }
+    let args: Vec<str> = ["check-ignore", "--"]
+    for b in named {
+        args.push(b.clone())
+        // A `.venv` is ignored by a file inside it, which says nothing about the folder itself.
+        args.push("$b/_")
+    }
+    let answer: Option<str> = try git(host.gate, area.root, args, until)
+    let ignored = (answer ?? "").replace("\r", "").split("\n")
+    let tight = Run { loose: false, specs: [] }
+    let loose = Run { loose: true, specs: [] }
+    for i in 0..places.wanted.len() {
+        if places.bases[i] != "." && (ignored.contains(places.bases[i]) || ignored.contains("${places.bases[i]}/_")) { loose.specs.push(places.wanted[i].clone()) } else { tight.specs.push(places.wanted[i].clone()) }
+    }
+    let out: Vec<Run> = []
+    for run in [tight, loose] {
+        if run.specs.is_empty() { continue }
+        let one = Run { loose: run.loose, specs: run.specs.clone() }
+        for spec in places.left_out { one.specs.push(spec.clone()) }
+        out.push(one)
+    }
+    out
+}
+
+/// The files of a search's places. Those in ignored folders and packages come without empty ones.
+fn files_in(host: Host, area: Area, places: Places, until: Until) -> Vec<str> needs { std.sys.Process, std.sys.Clock } fails { Failure } {
+    let out: Vec<str> = []
+    for run in runs_of(host, area, places, until) {
+        if !run.loose {
+            for path in listed(host, area.root, run.specs, until)? { out.push(path.clone()) }
+            continue
+        }
+        let args: Vec<str> = ["grep", "--no-index", "-l", "-z", "-a", "--no-color", "-e", "", "--"]
+        for spec in run.specs { args.push(spec.clone()) }
+        for path in git(host.gate, area.root, args, until)?.split("\0") { if !path.is_empty() { out.push(path.clone()) } }
+    }
+    out.sort()
+    out
+}

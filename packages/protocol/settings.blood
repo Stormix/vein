@@ -20,13 +20,15 @@ pub struct Settings {
     pub bugfix_ranking: bool
     pub small_model: bool
     pub auto_scout: bool
+    /// Reads may go into the packages the project depends on.
+    pub deps: bool
 }
 
 pub fn Settings.defaults() -> Settings {
     Settings {
         trim: true, noise: true, search: true, search_deny: false, outline: true, ranges: true, dedupe: true,
         hints: true, map: true, lookup: true, changed: true, recall: true, note: true,
-        bugfix_ranking: false, small_model: false, auto_scout: false,
+        bugfix_ranking: false, small_model: false, auto_scout: false, deps: true,
     }
 }
 
@@ -54,7 +56,7 @@ pub fn Overrides.from_env() -> Overrides needs { std.sys.Env } {
     let found = Overrides.none()
     let names: Vec<str> = [
         "trim", "noise", "search", "search_deny", "outline", "ranges", "dedupe", "hints", "map", "lookup", "changed",
-        "recall", "note", "bugfix_ranking", "small_model", "auto_scout",
+        "recall", "note", "bugfix_ranking", "small_model", "auto_scout", "deps",
     ]
     for name in names {
         let variable = std.bytes.Bytes.new()
@@ -93,6 +95,7 @@ pub fn Settings.load(dir: str, overrides: Overrides) -> Settings needs { std.sys
         bugfix_ranking: from.switch("bugfix_ranking", d.bugfix_ranking),
         small_model: from.switch("small_model", d.small_model),
         auto_scout: from.switch("auto_scout", d.auto_scout),
+        deps: from.switch("deps", d.deps),
     }
 }
 
