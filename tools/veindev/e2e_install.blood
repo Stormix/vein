@@ -111,9 +111,7 @@ pub fn e2e_install() -> bool needs { std.sys.Process, std.sys.Stdio, std.sys.Fs,
     let dry = run_with(["install", "--dry-run"], flags, env)
     expect(mut failed, dry.code == 0 && dry.stdout.contains("which runs the service at login") && untouched(homes) && vein_tasks(task_listed()) == tasks_before, "a dry run lists the changes and makes none")
 
-    let broken = env.clone()
-    broken.push("VEIN_SERVICE=${native("$root/no-such-program.exe")}")
-    let refused = run_with(["install"], flags, broken)
+    let refused = install_without_a_service(root, flags, env)
     expect(mut failed, refused.code == 1 && untouched(homes) && vein_tasks(task_listed()) == tasks_before, "when the service does not answer, install leaves nothing behind")
 
     let installed = run_with(["install"], flags, env)
@@ -180,6 +178,25 @@ pub fn e2e_install() -> bool needs { std.sys.Process, std.sys.Stdio, std.sys.Fs,
     try { std.sys.Fs.remove_tree(root)? } catch { std.sys.IoError { path, .. } => say("could not remove $path") }
     if failed == 0 { say("e2e install passed") } else { say("e2e install FAILED: ${failed}") }
     failed == 0
+}
+
+/// An install whose service can never answer. launchd starts the service as soon as it knows it,
+/// whatever this process's environment says, so there and on Linux the program itself is missing.
+fn install_without_a_service(root: str, flags: Vec<str>, env: Vec<str>) -> Ran needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    if std.os.target() is .Windows {
+        let broken = env.clone()
+        broken.push("VEIN_SERVICE=${native("$root/no-such-program.exe")}")
+        return run_with(["install"], flags, broken)
+    }
+    let alone = "$root/alone/vein"
+    let copied = try {
+        std.sys.Fs.make_dir_all("$root/alone")?
+        std.sys.Fs.copy_file(built("vein"), alone)?
+    }
+    if copied.is_err() { return Ran { code: 999, stdout: "", ms: 0 } }
+    let args: Vec<str> = ["install"]
+    for flag in flags { args.push(flag.clone()) }
+    vein_at(alone, root, args, "", env)
 }
 
 fn starts_at_login(task: str) -> bool {
