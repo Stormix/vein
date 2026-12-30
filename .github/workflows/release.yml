@@ -88,7 +88,8 @@ jobs:
       # The proxy takes the plugin's ID from the file name, so the library keeps its name in the archive.
       - name: Build
         run: |
-          version=$(sed -n 's/^\s*version = "\(.*\)"$/\1/p' plugins/cliproxy-cache/main.go)
+          version=$(sed -n 's/^[[:space:]]*version = "\(.*\)"$/\1/p' plugins/cliproxy-cache/main.go)
+          test -n "$version"
           folder="$PWD/dist/plugin/files"
           mkdir -p "$folder/licenses" dist/release
           (cd plugins/cliproxy-cache && CGO_ENABLED=1 go build -trimpath -ldflags="-s -w" -buildmode=c-shared -o "$folder/${{ matrix.library }}" .)
