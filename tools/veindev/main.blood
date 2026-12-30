@@ -35,10 +35,17 @@ pub fn main() -> u8 {
 /// The whole end-to-end run, or one part of it. The parts can run side by side.
 fn end_to_end(part: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Net, std.tasks.Tasks } {
     let all = part.is_empty() || part.starts_with("--")
-    if (all || part == "service") && !(e2e() && (if std.os.target() is .Windows { windowless() } else { together() }) && crash() && idle()) { return false }
-    if (all || part == "install") && !e2e_install() { return false }
-    if (all || part == "mcp") && !e2e_mcp() { return false }
-    all || part == "service" || part == "install" || part == "mcp"
+    let ok = all || part == "service" || part == "install" || part == "mcp"
+    // Every part runs, so one run shows everything that is wrong.
+    if all || part == "service" {
+        ok = e2e() && ok
+        ok = (if std.os.target() is .Windows { windowless() } else { together() }) && ok
+        ok = crash() && ok
+        ok = idle() && ok
+    }
+    if all || part == "install" { ok = e2e_install() && ok }
+    if all || part == "mcp" { ok = e2e_mcp() && ok }
+    ok
 }
 
 fn say(line: str) needs { std.sys.Stdio } {
