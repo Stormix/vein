@@ -128,6 +128,23 @@ pub fn running(pool: Pool) -> u64 {
     n
 }
 
+/// How far the server for a file has come.
+@derive(Eq, Show, Copy)
+pub enum Phase { Off, Loading, Loaded }
+
+/// The phase of the server for `file`, without starting it. `.None` when none is installed.
+pub fn phase(pool: Pool, root: str, file: str) -> Option<Phase> needs { std.sys.Env, std.sys.Fs } {
+    let found: Option<Spec> = try configured(pool.config, root, file)
+    let .Some(spec) = found else { return .None }
+    let key = slot_key(root, spec)
+    for i in 0..pool.slots.len() {
+        if pool.slots[i].key != key { continue }
+        if pool.slots[i].child.is_none() { break }
+        return .Some(if loaded(pool.slots[i].session) { Phase.Loaded } else { Phase.Loading })
+    }
+    .Some(Phase.Off)
+}
+
 /// Reads what running servers sent while nobody was asking, so their pipes never fill up.
 pub fn drain(mut pool: Pool) needs { std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
     for i in 0..pool.slots.len() {
@@ -158,8 +175,10 @@ fn configured(config: Config, root: str, file: str) -> Spec needs { std.sys.Env,
     spec
 }
 
+fn slot_key(root: str, spec: Spec) -> str { "${path_key(root)}|${spec.name}" }
+
 fn slot_for(mut pool: Pool, root: str, spec: Spec) -> u64 {
-    let key = "${path_key(root)}|${spec.name}"
+    let key = slot_key(root, spec)
     for i in 0..pool.slots.len() {
         if pool.slots[i].key == key { return i }
     }

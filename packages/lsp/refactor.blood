@@ -170,9 +170,14 @@ fn range_json(start_line: u64, start_char: u64, end_line: u64, end_char: u64) ->
     "{\"start\":{\"line\":$start_line,\"character\":$start_char},\"end\":{\"line\":$end_line,\"character\":$end_char}}"
 }
 
-/// The published diagnostic that `problem` came from.
+/// The server's diagnostic that `problem` came from.
 fn find_diagnostic(s: Session, path: str, problem: Problem) -> Option<(str, str)> {
-    let .Some(published) = s.published.get_view(path_key(path)) else { return .None }
+    let pulled = find_in(s.pulled, path, problem)
+    if pulled.is_some() { pulled } else { find_in(s.published, path, problem) }
+}
+
+fn find_in(reports: Map<str, Published>, path: str, problem: Problem) -> Option<(str, str)> {
+    let .Some(published) = reports.get_view(path_key(path)) else { return .None }
     for d in published.items {
         if d.problem.at.line == problem.at.line && d.problem.message == problem.message {
             let range = range_json(d.problem.at.line - 1, d.start_char, d.end_line, d.end_char)
@@ -186,7 +191,8 @@ fn do_fixes(mut s: Session, mut io: std.sys.IoChild, problem: Problem, until: u6
     let path = full_path(s.root, problem.at.file)
     let _ = sync(mut s, mut io, path)?
     wait_loaded(mut s, mut io, until)?
-    let _ = wait_settled(mut s, mut io, [path.clone()], until)?
+    // rust-analyzer already gave the diagnostic when it was asked.
+    if !(s.spec.ready is .Quiescent) { let _ = wait_settled(mut s, mut io, [path.clone()], until)? }
     let out: Vec<Fix> = []
     let .Some(found) = find_diagnostic(s, path, problem) else { return out }
     let at = Where { path: path.clone(), range: found.0.clone(), diagnostics: found.1.clone(), only: "[\"quickfix\"]" }
@@ -255,7 +261,8 @@ fn do_organize(mut s: Session, mut io: std.sys.IoChild, file: str, until: u64) -
     }
     let rust = language_of(path) == .Some("rust")
     if rust {
-        // Unused imports are known only once the file has been checked.
+        // Unused imports are known only once the compiler has checked the file.
+        if !settled(s, path) && !s.checking { check_with_compiler(mut s, mut io, path)? }
         let _ = wait_settled(mut s, mut io, [path.clone()], until)?
     }
     let at = Where { path: path.clone(), range: whole_file(path), diagnostics: "", only: if rust { "" } else { "[\"source.organizeImports\"]" } }

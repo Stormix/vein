@@ -25,6 +25,9 @@ pub struct Problem {
 pub struct Diagnostics {
     pub problems: Vec<Problem>
     pub complete: bool
+    /// The compiler's own errors are in `problems` too. A server that has no separate compiler
+    /// check always says so.
+    pub compiled: bool
 }
 
 /// Why a language server gave no answer.

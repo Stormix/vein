@@ -34,21 +34,24 @@ fn is_code(path: str) -> bool { vein.lsp.language_of(path).is_some() }
 fn to_warm(event: vein.protocol.HookEvent, root: str) -> Option<Warm> {
     if event.kind != .AfterTool { return .None }
     let .Some(tool) = event.tool else { return .None }
-    if tool.failed || tool.kind != .Read { return .None }
-    let .Some(path) = tool.files.get_cloned(0) else { return .None }
-    let file = vein.history.sessions.full_path(event.cwd, path)
-    if is_code(file) { .Some(Warm { root: root.clone(), file, tries: WARM_TRIES }) } else { .None }
+    // Codex reads through the shell, so a command that prints a file counts too.
+    for path in vein.hooks.read_paths(event.cwd, tool) {
+        let file = vein.history.sessions.full_path(event.cwd, path)
+        if is_code(file) { return .Some(Warm { root: root.clone(), file, tries: WARM_TRIES }) }
+    }
+    .None
 }
 
-/// Turns of `keep` a server gets to come up, half a minute or more.
-const WARM_TRIES: u64 = 60
+/// Turns of `keep` a server gets to come up, three minutes or more. rust-analyzer took two on a
+/// large project whose dependencies were not built yet.
+const WARM_TRIES: u64 = 900
 
 /// Has the server open a file the agent just read, so that the check before an edit finds it ready.
 /// Says whether it is.
 fn warm_server(server: Server, brain: Brain, w: Warm) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
     let env = try { std.sys.EnvMap.from(server.env)? } catch { std.Malformed { .. } => std.sys.EnvMap.empty() }
     provide { std.sys.Env.Fixed(move env) } {
-        let checked = brain.servers.try_with { mut pool => vein.edit.check_before(mut pool, w.root, [w.file.clone()]).ready }
+        let checked = brain.servers.try_with { mut pool => vein.edit.warm(mut pool, w.root, w.file) }
         checked ?? false
     }
 }
@@ -78,7 +81,7 @@ fn edit_hook(server: Server, brain: Brain, event: vein.protocol.HookEvent, root:
         if event.kind == .BeforeTool {
             let before: Vec<Option<str>> = []
             for p in paths { before.push(content(p)) }
-            let baseline = if code.is_empty() { vein.edit.Baseline { problems: [], ready: false } }
+            let baseline = if code.is_empty() { vein.edit.Baseline { problems: [], ready: false, compiled: false } }
                 else { brain.servers.with { mut pool => vein.edit.check_before(mut pool, root, code) } }
             let holder: Option<Pending> = .Some(Pending { paths: paths.clone(), before, baseline })
             brain.pending.with { mut waiting =>

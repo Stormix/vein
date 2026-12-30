@@ -7,6 +7,11 @@ pub const MAX_NEW_ERRORS_ELSEWHERE: u64 = 3
 pub const BEFORE_EDIT_MS: u64 = 300
 pub const AFTER_EDIT_MS: u64 = 1_500
 pub const BEFORE_TOOL_EDIT_MS: u64 = 5_000
+/// One look at a server that is still loading, which holds up every other use of the servers.
+const WARM_LOOK_MS: u64 = 20
+/// Servers running at once before reading a file no longer starts another. On a large project one
+/// can take 4 GB.
+const WARM_SERVERS_MAX: u64 = 3
 /// Part of `AFTER_EDIT_MS` kept back for quick fixes.
 const FIX_RESERVE_MS: u64 = 400
 /// No quick fix is asked for with less time than this left.
@@ -18,6 +23,8 @@ const FIX_MARGIN_MS: u64 = 100
 pub struct Baseline {
     pub problems: Vec<vein.lsp.Problem>
     pub ready: bool
+    /// The compiler's errors are in the list. Without them, those it reports later are not new.
+    pub compiled: bool
 }
 
 @derive(std.Json, Eq, Show)
@@ -149,19 +156,32 @@ pub fn check_before_tool(mut pool: vein.lsp.Pool, root: str, files: Vec<str>) ->
     check_within(mut pool, root, files, BEFORE_TOOL_EDIT_MS)
 }
 
+/// Gets the server for `file` ready before the first edit. Says whether there is nothing left to
+/// wait for.
+pub fn warm(mut pool: vein.lsp.Pool, root: str, file: str) -> bool needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let .Some(phase) = vein.lsp.phase(pool, root, file) else { return true }
+    if phase == .Off && vein.lsp.running(pool) >= WARM_SERVERS_MAX { return true }
+    check_within(mut pool, root, [file.clone()], if phase == .Loaded { BEFORE_EDIT_MS } else { WARM_LOOK_MS }).ready
+}
+
 fn check_within(mut pool: vein.lsp.Pool, root: str, files: Vec<str>, budget_ms: u64) -> Baseline needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
-    let found: Result<vein.lsp.Diagnostics, vein.lsp.Unavailable> = try vein.lsp.diagnostics(mut pool, root, files, budget_ms)
+    let found: Result<vein.lsp.Diagnostics, vein.lsp.Unavailable> = try vein.lsp.diagnostics(mut pool, root, files, true, budget_ms)
     match found {
-        .Ok(d) => Baseline { problems: d.problems.clone(), ready: d.complete },
-        .Err(_) => Baseline { problems: [], ready: false },
+        .Ok(d) => Baseline { problems: d.problems.clone(), ready: d.complete, compiled: d.compiled },
+        .Err(_) => Baseline { problems: [], ready: false, compiled: false },
     }
 }
 
 /// The errors the edit of `files` introduced, however it was made. `.None` when there are none or
 /// the servers could not say within `AFTER_EDIT_MS`.
 pub fn check_after(mut pool: vein.lsp.Pool, root: str, files: Vec<str>, baseline: Baseline) -> Option<Report> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    // A server that is still loading would only use up the time.
+    if !baseline.ready {
+        let loaded = files.any { f => vein.lsp.phase(pool, root, f) == .Some(.Loaded) }
+        if !loaded { return .None }
+    }
     let timer = std.time.Timer.start()
-    let found: Result<vein.lsp.Diagnostics, vein.lsp.Unavailable> = try vein.lsp.diagnostics(mut pool, root, files, AFTER_EDIT_MS - FIX_RESERVE_MS)
+    let found: Result<vein.lsp.Diagnostics, vein.lsp.Unavailable> = try vein.lsp.diagnostics(mut pool, root, files, baseline.compiled, AFTER_EDIT_MS - FIX_RESERVE_MS)
     let current: Vec<vein.lsp.Problem> = match found {
         .Ok(d) => d.problems.clone(),
         .Err(_) => return .None,

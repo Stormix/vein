@@ -14,6 +14,10 @@ const HOOK_TOOL_JSON: str = "{\"name\":\"vein_hook\",\"description\":\"Used by V
 /// Listed only when the service has never been reached, so the agent can still learn what is wrong.
 const STATUS_TOOL_JSON: str = "{\"name\":\"status\",\"description\":\"Say whether Vein is running and which project it sees.\",\"inputSchema\":{\"type\":\"object\"}}"
 
+/// What a client shows its model about the server as a whole. Codex lists servers by this text
+/// alone, so without it the model never learns what the tools are for.
+const INSTRUCTIONS: str = "Vein knows this project's code: a graph of its symbols, callers and imports, and its language servers. Prefer these tools to shell search and whole-file reads. To look around: map, outline, find_symbol, callers, references, search. To change code: edit_symbol, rename, move_symbol, safe_delete, and undo to take an edit back. To test, lint or build: detect_checks, then run_check. recall finds notes from earlier sessions. Never call vein_hook."
+
 const OFF: str = "Vein is switched off (VEIN=0)."
 
 const DOWN: str = "Vein's service is not running, so this tool cannot answer. Start it with `vein service start`, then call the tool again."
@@ -296,13 +300,13 @@ fn failure(id: str, code: i64, message: str) -> str {
     "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":${std.json.encode(message.clone())}}}"
 }
 
-fn initialize(params: str) -> str {
+fn initialize(params: str) -> str needs { std.sys.Env } {
     let asked: Option<str> = try std.json.Cursor.new(params).str_or("protocolVersion", "")
     let version = asked ?? ""
     // 2025-03-26 is left out: it requires batches.
     let supported = version == "2024-11-05" || version == "2025-06-18" || version == LATEST_PROTOCOL
     let spoken = if supported { version.clone() } else { LATEST_PROTOCOL.clone() }
-    "{\"protocolVersion\":${std.json.encode(spoken)},\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"vein\",\"version\":${std.json.encode(vein.protocol.version())}}}"
+    "{\"protocolVersion\":${std.json.encode(spoken)},\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"vein\",\"version\":${std.json.encode(vein.protocol.version())}},\"instructions\":${std.json.encode(if vein.protocol.enabled() { INSTRUCTIONS } else { OFF })}}"
 }
 
 /// The service's tools, kept in the data folder so a client that starts while the service is down

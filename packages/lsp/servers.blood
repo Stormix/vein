@@ -144,6 +144,15 @@ pub fn lacks_lock_file(root: str, file: str) -> bool needs { std.sys.Fs } {
     }
 }
 
+/// The main checkout of the repository that the worktree `root` belongs to. Elsewhere, `root`.
+fn repository(root: str) -> str needs { std.sys.Fs } {
+    let link = slashed(std.sys.Fs.read_text("${slashed(root)}/.git") ?? "").trim().clone()
+    let end = link.find("/worktrees/") ?? 0
+    if end == 0 || !link.starts_with("gitdir: ") { return root.clone() }
+    let shared = link["gitdir: ".len()..end].clone()
+    if shared.ends_with("/.git") { shared[0..shared.len() - "/.git".len()].clone() } else { shared }
+}
+
 /// The server to start for `file`, when one is installed.
 pub fn spec_for(root: str, file: str, data_dir: str) -> Option<Spec> needs { std.sys.Env, std.sys.Fs } {
     let .Some(language) = language_of(file) else { return .None }
@@ -152,14 +161,18 @@ pub fn spec_for(root: str, file: str, data_dir: str) -> Option<Spec> needs { std
     } else if language == "rust" {
         let .Some(path) = program("rust-analyzer") else { return .None }
         // A target folder of our own keeps cargo's output out of the project and off the user's lock.
-        let target = "${slashed(data_dir)}/cargo-target/${std.hash.xxh64(std.bytes.of_str(path_key(root)).view_of(), 0)}"
+        // Worktrees share it, so the dependencies are built and stored once.
+        let target = std.json.encode("${slashed(data_dir)}/cargo-target/${std.hash.xxh64(std.bytes.of_str(path_key(repository(root))).view_of(), 0)}")
         .Some(Spec {
             name: "rust-analyzer",
             program: path,
             args: [],
             ready: .Quiescent,
-            // Locked and offline, so cargo writes nothing into the project and fetches nothing.
-            options: "{\"cargo\":{\"targetDir\":${std.json.encode(target)},\"extraArgs\":[\"--locked\",\"--offline\"],\"metadataExtraArgs\":[\"--locked\",\"--offline\"]}}",
+            // Locked and offline, so cargo writes nothing into the project and fetches nothing. A
+            // project can set `build-dir` apart from the target folder, and only the variable
+            // overrides that. Vein asks for compiler checks itself, see `check_with_compiler`. The
+            // server's own check reports unknown names only as experimental.
+            options: "{\"checkOnSave\":false,\"diagnostics\":{\"experimental\":{\"enable\":true}},\"cargo\":{\"targetDir\":$target,\"extraEnv\":{\"CARGO_BUILD_BUILD_DIR\":$target},\"extraArgs\":[\"--locked\",\"--offline\"],\"metadataExtraArgs\":[\"--locked\",\"--offline\"]}}",
             settle_ms: SETTLE_RUST_MS,
         })
     } else if language == "go" {

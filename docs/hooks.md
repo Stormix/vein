@@ -92,7 +92,7 @@ Outlines and grown ranges work in every language Vein has a grammar for. The [no
 
 ## New errors after an edit
 
-After an edit, by the agent's own tool or by Vein, the language server checks the file and the new errors are added to the conversation. The first read of a file it knows starts the server, so it is usually ready by the first edit. A server nobody uses stops after about 10 minutes. An edit made before that gets a line saying it was not checked; a file in a language without a server gets none.
+After an edit, by the agent's own tool or by Vein, the language server checks the file and the new errors are added to the conversation. The first read of a file it knows starts the server, so it is usually ready by the first edit. A server nobody uses stops after about 10 minutes. An edit made before that gets a line saying it was not checked; a file in a language without a server gets none. For Rust the errors come from `rust-analyzer` itself. `cargo check` adds its own, such as borrow errors, only on projects where it takes a few seconds or less.
 
 Edits by the agent's own tools also go in the undo journal, so the `undo` tool can take them back. There is one journal per project, shared by both agents. It keeps edits for 7 days.
 

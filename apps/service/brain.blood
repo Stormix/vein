@@ -37,8 +37,8 @@ struct Warm {
     tries: u64
 }
 
-/// Files waiting for their language server; more would only delay the newest.
-const WARM_MAX: u64 = 4
+/// Servers being waited for at once.
+const WARM_MAX: u64 = 8
 
 fn Later.none() -> Later { Later { log: [], notes_used: [], stats: false, warm: [] } }
 
@@ -114,7 +114,7 @@ fn hook(server: Server, brain: Brain, event: vein.protocol.HookEvent) -> vein.pr
         for id in outcome.notes_used { later.notes_used.push(id) }
         if counts { later.stats = true }
         if warm is .Some(w) {
-            let known = (later.warm.filter { x => x.file == w.file }).len() > 0
+            let known = (later.warm.filter { x => x.root == w.root && vein.lsp.language_of(x.file) == vein.lsp.language_of(w.file) }).len() > 0
             if !known && later.warm.len() < WARM_MAX { later.warm.push(w.clone()) }
         }
     }

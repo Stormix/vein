@@ -158,6 +158,24 @@ fn stale(s: Session, file: str) -> bool {
     !(s.spec.ready is .Quiescent) && doc.sent_seq > 0 && seq <= doc.sent_seq
 }
 
+/// What rust-analyzer said about `paths` when asked and, with `compiler`, what the compiler said
+/// so far about any file. An error both know is listed once.
+fn rust_problems(s: Session, paths: Vec<str>, compiler: bool) -> Vec<Problem> {
+    let out: Vec<Problem> = []
+    for path in paths {
+        if s.pulled.get_view(path_key(path)) is .Some(p) {
+            for d in p.items { out.push(d.problem.clone()) }
+        }
+    }
+    if !compiler { return out }
+    let own = out.clone()
+    for p in all_problems(s) {
+        let known = own.any { o => o.at.file == p.at.file && o.at.line == p.at.line && !o.code.is_empty() && o.code == p.code }
+        if !known { out.push(p.clone()) }
+    }
+    out
+}
+
 /// Every problem the server has published, for all files of the project it reported on.
 fn all_problems(s: Session) -> Vec<Problem> {
     let out: Vec<Problem> = []
@@ -183,7 +201,7 @@ fn with_lines(root: str, move problems: Vec<Problem>) -> Vec<Problem> needs { st
     problems
 }
 
-fn do_diagnostics(mut s: Session, mut io: std.sys.IoChild, files: Vec<str>, until: u64) -> Diagnostics needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { Unavailable } {
+fn do_diagnostics(mut s: Session, mut io: std.sys.IoChild, files: Vec<str>, compiler: bool, until: u64) -> Diagnostics needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { Unavailable } {
     refresh(mut s, mut io)?
     let paths: Vec<str> = []
     // One file that cannot be read this way must not hide the errors of the others.
@@ -204,17 +222,28 @@ fn do_diagnostics(mut s: Session, mut io: std.sys.IoChild, files: Vec<str>, unti
     if paths.is_empty() {
         if skipped is .Some(why) { fail why.clone() }
     }
+    if s.spec.ready is .Quiescent {
+        wait_loaded(mut s, mut io, until)?
+        let answered = skipped.is_none()
+        for path in paths {
+            if !pull(mut s, mut io, path, until)? { answered = false }
+        }
+        let compiled = compiler && compiler_keeps_up(s) && wait_settled(mut s, mut io, paths, until)?
+        return Diagnostics { problems: with_lines(s.root, rust_problems(s, paths, compiler)), complete: answered, compiled }
+    }
     let complete = wait_settled(mut s, mut io, paths, until)? && skipped.is_none()
     let problems = with_lines(s.root, all_problems(s))
-    Diagnostics { problems, complete }
+    Diagnostics { problems, complete, compiled: true }
 }
 
 /// The errors and warnings after the servers have read `files` from disk. Other files the servers
 /// report on are included. Waits at most `budget_ms`, and says so when that was not enough.
-pub fn diagnostics(mut pool: Pool, root: str, files: Vec<str>, budget_ms: u64) -> Diagnostics needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { Unavailable } {
+/// `compiler` also waits for Rust's compiler, where it is quick enough.
+pub fn diagnostics(mut pool: Pool, root: str, files: Vec<str>, compiler: bool, budget_ms: u64) -> Diagnostics needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { Unavailable } {
     let timer = std.time.Timer.start()
     let problems: Vec<Problem> = []
     let complete = true
+    let compiled = true
     let answered = false
     let seen: Vec<str> = []
     let missing: Unavailable = .NoServer("these files")
@@ -230,7 +259,7 @@ pub fn diagnostics(mut pool: Pool, root: str, files: Vec<str>, budget_ms: u64) -
         let left = if budget_ms > spent { budget_ms - spent } else { 0 }
         let one: Result<Diagnostics, Unavailable> = try {
             let link = acquire(mut pool, root, file, left)?
-            let r = try do_diagnostics(mut pool.slots[link.slot].session, mut link.io, group, link.until)
+            let r = try do_diagnostics(mut pool.slots[link.slot].session, mut link.io, group, compiler, link.until)
             release(mut pool, move link)
             r?
         }
@@ -238,6 +267,7 @@ pub fn diagnostics(mut pool: Pool, root: str, files: Vec<str>, budget_ms: u64) -
             .Ok(d) => {
                 answered = true
                 if !d.complete { complete = false }
+                if !d.compiled { compiled = false }
                 for p in d.problems {
                     problems.push(p.clone())
                 }
@@ -249,5 +279,5 @@ pub fn diagnostics(mut pool: Pool, root: str, files: Vec<str>, budget_ms: u64) -
         }
     }
     if !answered { fail missing }
-    Diagnostics { problems, complete }
+    Diagnostics { problems, complete, compiled }
 }

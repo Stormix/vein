@@ -34,6 +34,13 @@ struct Published {
     at: u64
 }
 
+/// A compiler check this slow never answers in time for an edit. Longer than the pause between two
+/// reads of an idle server, which a check's measured time can include.
+const SLOW_CHECK_MS: u64 = 8_000
+/// After this many slow ones in a row, edits no longer start one. The first may only have been slow
+/// because it built the dependencies.
+const SLOW_CHECKS_MAX: u64 = 2
+
 /// How long past its deadline a read may go on while messages are already waiting.
 const CATCH_UP_MS: u64 = 50
 
@@ -48,6 +55,9 @@ struct Session {
     replies: Map<u64, str>
     docs: Map<str, Doc>
     published: Map<str, Published>
+    /// What rust-analyzer answered when asked about a file. Its `published` holds only what the
+    /// compiler said.
+    pulled: Map<str, Published>
     seq: u64
     init_id: u64
     initialized: bool
@@ -58,6 +68,11 @@ struct Session {
     checking: bool
     checks: u64
     checked_at: u64
+    check_began: u64
+    /// The running check was replaced by a newer one, so its end means nothing.
+    check_replaced: bool
+    /// Slow compiler checks in a row.
+    slow_checks: u64
     /// `workspace/applyEdit` requests the server sent, as raw JSON.
     applied: Vec<str>
     stderr_tail: str
@@ -84,6 +99,7 @@ fn Session.new(spec: Spec, root: str, clock: std.time.Timer) -> Session {
         replies: Map.new(),
         docs: Map.new(),
         published: Map.new(),
+        pulled: Map.new(),
         seq: 0,
         init_id: 0,
         initialized: false,
@@ -94,6 +110,9 @@ fn Session.new(spec: Spec, root: str, clock: std.time.Timer) -> Session {
         checking: false,
         checks: 0,
         checked_at: 0,
+        check_began: 0,
+        check_replaced: false,
+        slow_checks: 0,
         applied: [],
         stderr_tail: "",
         stalls: 0,
@@ -299,7 +318,10 @@ fn progress(mut s: Session, params: std.json.Cursor) needs { std.sys.Clock } fai
     if kind == "begin" {
         let title = value.str_or("title", "")?
         if title == loads { s.loading += 1 }
-        if is_check { s.checking = true }
+        if is_check {
+            s.checking = true
+            s.check_began = s.now()
+        }
         s.titles.insert(move token, move title)
     } else if kind == "end" {
         if s.titles.lookup(token) is .Some(title) {
@@ -310,7 +332,12 @@ fn progress(mut s: Session, params: std.json.Cursor) needs { std.sys.Clock } fai
         }
         if is_check {
             s.checking = false
+            if s.check_replaced {
+                s.check_replaced = false
+                return
+            }
             s.checks += 1
+            s.slow_checks = if s.now() - s.check_began >= SLOW_CHECK_MS { s.slow_checks + 1 } else { 0 }
             s.checked_at = s.heard_at()
         }
     }
@@ -425,7 +452,9 @@ fn ask(mut s: Session, mut io: std.sys.IoChild, method: str, params: str, until:
 fn start_handshake(mut s: Session, mut io: std.sys.IoChild) needs { std.sys.Clock, std.tasks.Tasks } fails { Unavailable } {
     let uri = std.json.encode(to_uri(s.root))
     let options = if s.spec.options.is_empty() { "null" } else { s.spec.options.clone() }
-    let capabilities = "{\"window\":{\"workDoneProgress\":true},\"workspace\":{\"configuration\":true,\"workspaceFolders\":true,\"applyEdit\":true,\"workspaceEdit\":{\"documentChanges\":true,\"resourceOperations\":[\"create\",\"rename\",\"delete\"]},\"fileOperations\":{\"willRename\":true}},\"textDocument\":{\"publishDiagnostics\":{\"versionSupport\":true},\"rename\":{},\"documentSymbol\":{\"hierarchicalDocumentSymbolSupport\":true},\"codeAction\":{\"codeActionLiteralSupport\":{\"codeActionKind\":{\"valueSet\":[\"quickfix\",\"refactor\",\"refactor.extract\",\"refactor.move\",\"source\",\"source.organizeImports\"]}}}},\"experimental\":{\"serverStatusNotification\":true}}"
+    // Other servers would stop publishing if they were told this.
+    let pulls = if s.spec.ready is .Quiescent { "\"diagnostic\":{\"dynamicRegistration\":false}," } else { "" }
+    let capabilities = "{\"window\":{\"workDoneProgress\":true},\"workspace\":{\"configuration\":true,\"workspaceFolders\":true,\"applyEdit\":true,\"workspaceEdit\":{\"documentChanges\":true,\"resourceOperations\":[\"create\",\"rename\",\"delete\"]},\"fileOperations\":{\"willRename\":true}},\"textDocument\":{$pulls\"publishDiagnostics\":{\"versionSupport\":true},\"rename\":{},\"documentSymbol\":{\"hierarchicalDocumentSymbolSupport\":true},\"codeAction\":{\"codeActionLiteralSupport\":{\"codeActionKind\":{\"valueSet\":[\"quickfix\",\"refactor\",\"refactor.extract\",\"refactor.move\",\"source\",\"source.organizeImports\"]}}}},\"experimental\":{\"serverStatusNotification\":true}}"
     let params = "{\"processId\":null,\"rootUri\":$uri,\"workspaceFolders\":[{\"uri\":$uri,\"name\":\"project\"}],\"initializationOptions\":$options,\"capabilities\":$capabilities}"
     s.init_id = request(mut s, mut io, "initialize", params)?
 }
@@ -464,6 +493,45 @@ fn file_event(mut s: Session, mut io: std.sys.IoChild, path: str, kind: u64) nee
     notify(mut s, mut io, "workspace/didChangeWatchedFiles", "{\"changes\":[{\"uri\":$uri,\"type\":$kind}]}")?
 }
 
+/// Whether an edit is worth a compiler check: rust-analyzer only, and not where they are slow.
+fn compiler_keeps_up(s: Session) -> bool {
+    s.spec.ready is .Quiescent && s.slow_checks < SLOW_CHECKS_MAX
+}
+
+/// Has rust-analyzer run `cargo check` for the project of `path`.
+fn check_with_compiler(mut s: Session, mut io: std.sys.IoChild, path: str) needs { std.sys.Clock, std.tasks.Tasks } fails { Unavailable } {
+    if s.checking && !s.check_replaced {
+        if s.now() - s.check_began >= SLOW_CHECK_MS { s.slow_checks += 1 }
+        s.check_replaced = true
+    }
+    let uri = std.json.encode(to_uri(path))
+    notify(mut s, mut io, "rust-analyzer/runFlycheck", "{\"textDocument\":{\"uri\":$uri}}")?
+}
+
+/// Asks rust-analyzer for its own errors in `path`, which needs no compiler. False when it did not
+/// answer before `until`.
+fn pull(mut s: Session, mut io: std.sys.IoChild, path: str, until: u64) -> bool needs { std.sys.Clock, std.tasks.Tasks } fails { Unavailable } {
+    let uri = std.json.encode(to_uri(path))
+    let answer: Result<str, Unavailable> = try ask(mut s, mut io, "textDocument/diagnostic", "{\"textDocument\":{\"uri\":$uri}}", until)
+    let result: str = match answer {
+        .Ok(r) => r.clone(),
+        .Err(why) => {
+            if s.dead { fail why.clone() }
+            return false
+        }
+    }
+    let bytes = std.bytes.of_str(result)
+    let items = try {
+        let list = std.json.Cursor.new(bytes.view_of()).field("items")?
+        parse_diagnostics(s, path, mut list)?
+    } catch {
+        std.json.Bad { .. } => fail bad_json(),
+    }
+    s.seq += 1
+    s.pulled.insert(path_key(path), Published { items, seq: s.seq, at: s.now() })
+    true
+}
+
 /// Makes the server's copy of `path` match the file on disk. True when something was sent.
 fn sync(mut s: Session, mut io: std.sys.IoChild, path: str) -> bool needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { Unavailable } {
     // Anything already on its way describes the old text, so read it first.
@@ -477,6 +545,7 @@ fn sync(mut s: Session, mut io: std.sys.IoChild, path: str) -> bool needs { std.
         }
         if s.docs.remove(key).is_none() { return false }
         let _ = s.published.remove(key)
+        let _ = s.pulled.remove(key)
         notify(mut s, mut io, "textDocument/didClose", "{\"textDocument\":{\"uri\":$uri}}")?
         file_event(mut s, mut io, path, 3)?
         return true
@@ -491,10 +560,13 @@ fn sync(mut s: Session, mut io: std.sys.IoChild, path: str) -> bool needs { std.
         notify(mut s, mut io, "textDocument/didChange", "{\"textDocument\":{\"uri\":$uri,\"version\":$version},\"contentChanges\":[{\"text\":$encoded}]}")?
         notify(mut s, mut io, "textDocument/didSave", "{\"textDocument\":{\"uri\":$uri}}")?
         file_event(mut s, mut io, path, 2)?
+        if compiler_keeps_up(s) { check_with_compiler(mut s, mut io, path)? }
     } else {
         let id = language_id(path)
         s.docs.insert(key, Doc { path: slashed(path), version: 1, hash, sent_seq: 0, sent_at: now, sent_checks: 0 })
         notify(mut s, mut io, "textDocument/didOpen", "{\"textDocument\":{\"uri\":$uri,\"languageId\":\"$id\",\"version\":1,\"text\":$encoded}}")?
+        // Later files were on disk when the first check ran.
+        if s.docs.len() == 1 && compiler_keeps_up(s) { check_with_compiler(mut s, mut io, path)? }
     }
     true
 }

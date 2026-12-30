@@ -54,7 +54,7 @@ One feature can be off on its own. See [Switches](settings.md#switches).
 - **Codex refuses the tools:** approve them when Codex asks. `codex exec` can't ask, so set [`default_tools_approval_mode`](agents.md#what-you-approve-on-codex).
 - **The code graph is still being built:** the first time in a project, wait a few seconds and try again.
 - **Definitions, references or renames fail:** those need a [language server](tools.md). For TypeScript, install needs `node` and `npm` on `PATH`.
-- **`This edit was not checked for new errors`:** the language server was still starting. Later edits are checked.
+- **`This edit was not checked for new errors`:** the language server was still starting. Later edits are checked. On a large Rust project the first start can take two minutes, because the dependencies are built first.
 
 ## Long results aren't cut on Codex
 

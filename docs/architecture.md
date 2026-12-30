@@ -81,7 +81,7 @@ Everything Vein writes goes in `%LOCALAPPDATA%\vein`, or in `VEIN_HOME` when tha
 | `outputs/` | Full tool output that was trimmed, kept 7 days |
 | `logs/service.log` | The service's stderr |
 | `servers/` | The TypeScript language server that install adds |
-| `cargo-target/`, `blood/` | What `rust-analyzer` and the Blood compiler build while they check your code |
+| `cargo-target/`, `blood/` | What `rust-analyzer` and the Blood compiler build while they check your code. Worktrees of one repository share a `cargo-target` folder |
 | `pids/` | Which service processes belong to this folder |
 | `install/` | `manifest.json`, what install changed, and `task.xml`, the scheduled task. Copies of the changed files sit beside them in the agents' homes, not here |
 

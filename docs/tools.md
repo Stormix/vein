@@ -4,6 +4,8 @@ Vein has 33 tools. `vein mcp` is an MCP server on stdin and stdout that offers t
 
 The definition, references and refactoring tools need a language server. `vein install` adds the one for TypeScript. For Rust, Go, C and Python Vein uses `rust-analyzer`, `gopls`, `clangd` and `basedpyright` or `pyright` when they are on `PATH`. A server that is not used for about 10 minutes stops, and the next call starts it again.
 
+On a large Rust project `rust-analyzer` can use several GB of memory. Reading a file starts a server only while fewer than three are running; an edit always starts the one it needs.
+
 ## Common rules
 
 - A tool works on the Git top level of the folder `vein mcp` runs in, or on that folder when it is not in Git. `search` and `list_folder` need Git.
