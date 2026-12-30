@@ -135,6 +135,28 @@ func hashValue(v ojson.Result, skip map[string]bool) digest {
 	return sum(h)
 }
 
+// codexOutput lists what the model reads back from its own output items. The rest
+// differs between the server's copy and the one Codex restores from disk.
+var codexOutput = map[string][]string{
+	"reasoning":        {"encrypted_content"},
+	"function_call":    {"namespace", "name", "call_id", "arguments"},
+	"custom_tool_call": {"namespace", "name", "call_id", "input"},
+}
+
+func hashItem(item ojson.Result, skip map[string]bool) digest {
+	kind := item.Get("type").String()
+	fields := codexOutput[kind]
+	if fields == nil || (kind == "reasoning" && item.Get("encrypted_content").String() == "") {
+		return hashValue(item, skip)
+	}
+	h := sha256.New()
+	writeString(h, kind)
+	for _, field := range fields {
+		writeString(h, item.Get(field).String())
+	}
+	return sum(h)
+}
+
 // hashBlock hashes one content block, so that plain string content and its
 // single text block form compare equal.
 func hashBlock(v ojson.Result, skip map[string]bool) digest {
@@ -173,7 +195,7 @@ func (f *fingerprint) addMessage(item ojson.Result, skip map[string]bool) {
 	content := item.Get("content")
 	if role == "" || (kind != "" && kind != "message") {
 		m.label = capName(strings.TrimPrefix(capName(role)+" "+capName(kind), " "))
-		m.blocks = []digest{hashValue(item, skip)}
+		m.blocks = []digest{hashItem(item, skip)}
 		f.messages = append(f.messages, m)
 		return
 	}

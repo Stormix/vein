@@ -114,7 +114,7 @@ A plugin that has seen no requests yet answers:
 
 ## 5. Read the findings
 
-Use your agent through the proxy for a while, then ask again. This answer is from a test against a stand-in provider, after the second system block changed in the middle of a conversation:
+Use your agent through the proxy for a while, then ask again. This answer is from a test of version 0.1.0, which did not yet report `session`, `input_tokens` and the message counts, against a stand-in provider, after the second system block changed in the middle of a conversation:
 
 ```json
 {
@@ -150,7 +150,7 @@ Here 1,926 tokens should have come from the cache and 847 did.
 | `misses` | Requests that read at least a tenth less from the cache than expected |
 | `skipped` | Events it dropped because it was behind |
 | `errors` | Its own failures |
-| `findings` | The last 40 misses with a visible change, newest first |
+| `findings` | The last 40 misses it could name, newest first |
 
 In each finding:
 
@@ -158,15 +158,18 @@ In each finding:
 | --- | --- |
 | `at` | When the request arrived, in UTC |
 | `provider`, `model` | Where it went, and the model the client asked for |
+| `session` | A hash. Findings with the same one came from one client session |
 | `conversation` | A made-up ID. Findings with the same ID belong to one conversation |
 | `changes` | What was different from the previous request, see below |
 | `account` | The account that answered, by the `auth_index` the proxy's management API uses. It is not a key |
 | `expected_cached_tokens` | What the previous request left in the cache |
 | `cache_read_tokens` | What this request read from it |
+| `input_tokens` | The whole input of this request |
+| `previous_messages`, `messages` | How many messages the previous request and this one had |
 | `idle_seconds` | Time since the previous request |
 | `expired` | `true` when the conversation was idle longer than its cache lives. It would have missed anyway |
 
-Two things in a finding are measured: the cache read less, and the request changed. That the change caused the loss is a conclusion. With several changes in one finding, any of them can be the cause. When `misses` is higher than the number of findings, the rest had no change the plugin could see.
+Two things in a finding are measured: the cache read less, and the request changed. That the change caused the loss is a conclusion. With several changes in one finding, any of them can be the cause. When `misses` is higher than the number of findings, the rest had no change the plugin could see and lost fewer than 20,000 tokens, or the client went back to an earlier point.
 
 ## 6. Fix the cause
 
@@ -176,7 +179,11 @@ Two things in a finding are measured: the cache read less, and the request chang
 | `tool-added`, `tool-removed` | The tool list. The label is the tool's name | Connect MCP servers before you start, and don't switch them during a conversation |
 | `tool-changed` | A tool's description or input | Look for changing text in that tool's description |
 | `tools-reordered` | The same tools in another order | Make the client or MCP server list its tools in a fixed order |
-| `message-edited` | A message before the latest one. The label gives its number and role | Expected once after compaction. If it keeps happening, something rewrites old messages, such as a tool that shortens earlier results |
+| `message-edited` | A message before the latest one. The label gives its number and role | Something rewrites old messages, such as a tool that shortens earlier results |
+| `compacted` | The client replaced the history with a shorter one. The label counts the messages before and after | Nothing. One miss after compaction is normal |
+| `new-history` | A known session sent a long history the plugin had not seen, and at least 100,000 tokens of it were not cached | Expected after some compactions. Otherwise look for a model or setting that changed how the client builds its requests |
+| `expired` | Nothing. The conversation was idle longer than its cache lives | Before a long break, finish the task or compact |
+| `unexplained` | Nothing the plugin can see | Check whether the proxy rewrites requests. The provider may also have dropped the cache early |
 | `parameters-changed` | `tool_choice` or `thinking`. Claude format only | Keep both the same for the whole conversation |
 | `account-switched` | The proxy used another account, and each account has its own cache. The label shows both | Set `session-affinity: true` under `routing` in the proxy's config. A switch after a rate limit can't be avoided |
 | `model-changed` | The model. Each model has its own cache | Switch models when you start a new task |
@@ -188,7 +195,7 @@ If `expired` is `true`, the pause was the reason, and there is nothing to fix in
 - Findings are kept in memory. A change to another proxy setting keeps them. They are lost when the proxy restarts or the plugin is turned off.
 - The plugin sees the request as the client sent it, before the proxy adapts it for the provider. It can't name a change the proxy makes itself.
 - A request that differs from the previous one only in its last message counts as a side request, not as an edit.
-- It was run on CLIProxyAPI v8.1.39 only. On Windows, every kind above was produced against a stand-in provider that imitates caching. That was with a plugin built from source. The released Windows, Linux and macOS files were loaded in the official proxy and answered with an empty list of findings, but no real cache miss was run through them. The proxy's Docker image was not tried.
+- It was run on CLIProxyAPI v8.1.39 only. On Windows, every kind above except `compacted`, `new-history`, `expired` and `unexplained` was produced against a stand-in provider that imitates caching. That was with a plugin built from source. The released Windows, Linux and macOS files were loaded in the official proxy and answered with an empty list of findings, but no real cache miss was run through them. The proxy's Docker image was not tried.
 
 ## Turn it off or remove it
 

@@ -29,17 +29,23 @@ const (
 
 // Finding is one cache miss and what caused it.
 type Finding struct {
-	At           time.Time `json:"at"`
-	Provider     string    `json:"provider"`
-	Model        string    `json:"model"`
-	Conversation string    `json:"conversation"`
-	Changes      []Change  `json:"changes"`
+	At       time.Time `json:"at"`
+	Provider string    `json:"provider"`
+	Model    string    `json:"model"`
+	// Session is a hash that groups the conversations of one client session.
+	Session      string   `json:"session"`
+	Conversation string   `json:"conversation"`
+	Changes      []Change `json:"changes"`
 	// Account is the auth_index the Management API uses, never a credential.
 	Account string `json:"account,omitempty"`
 	// ExpectedTokens is what the previous request left in cache.
 	ExpectedTokens  int64 `json:"expected_cached_tokens"`
 	CacheReadTokens int64 `json:"cache_read_tokens"`
+	InputTokens     int64 `json:"input_tokens"`
 	IdleSeconds     int64 `json:"idle_seconds"`
+	// PreviousMessages and Messages count the history before and in this request.
+	PreviousMessages int `json:"previous_messages"`
+	Messages         int `json:"messages"`
 	// Expired means the cache had already lapsed, whatever changed.
 	Expired bool `json:"expired"`
 }
@@ -230,8 +236,19 @@ func (e *engine) settle(record pluginapi.UsageRecord) {
 		// Overlapping requests: a newer one has already been compared.
 		return
 	}
+	finding := Finding{
+		At: p.at.UTC(), Provider: record.Provider, Model: print.model, Session: session, Account: account,
+		CacheReadTokens: read, InputTokens: total, Messages: len(print.messages),
+	}
 	if conv == nil {
+		known := slices.ContainsFunc(e.convs, func(c *conversation) bool { return c.session == session })
 		conv = &conversation{session: session, id: shortHash(session, p.at.String())}
+		if known && total-read >= minNewHistory {
+			e.misses++
+			finding.Conversation = conv.id
+			finding.Changes = []Change{{KindNewHistory, "no earlier request of this session starts this way"}}
+			e.record(finding)
+		}
 		e.convs = append(e.convs, conv)
 	} else {
 		changes := diagnose(conv.print, print)
@@ -241,7 +258,7 @@ func (e *engine) settle(record pluginapi.UsageRecord) {
 		if conv.account != account && !expired {
 			changes = append(changes, Change{KindAccountSwitched, conv.account + " -> " + account})
 		}
-		expected := conv.prefix
+		expected, before, whole := conv.prefix, len(conv.print.messages), continues(conv.print, print)
 		// The main history keeps its own fingerprint when this request leaves it.
 		if branches(conv.print, print) {
 			conv = &conversation{session: session, id: shortHash(session, p.at.String()), ttl: conv.ttl}
@@ -250,12 +267,17 @@ func (e *engine) settle(record pluginapi.UsageRecord) {
 		// Providers round cached counts, so only a loss above a tenth counts.
 		if read < expected*9/10 {
 			e.misses++
+			if len(changes) == 0 && whole && expected-read >= minUnexplained {
+				if expired {
+					changes = []Change{{KindExpired, "idle " + idle.Truncate(time.Second).String()}}
+				} else {
+					changes = []Change{{KindUnexplained, "nothing visible changed"}}
+				}
+			}
 			if len(changes) > 0 {
-				e.record(Finding{
-					At: p.at.UTC(), Provider: record.Provider, Model: print.model, Conversation: conv.id,
-					Changes: changes, Account: account, ExpectedTokens: expected, CacheReadTokens: read,
-					IdleSeconds: int64(idle.Seconds()), Expired: expired,
-				})
+				finding.Conversation, finding.Changes, finding.ExpectedTokens = conv.id, changes, expected
+				finding.PreviousMessages, finding.IdleSeconds, finding.Expired = before, int64(idle.Seconds()), expired
+				e.record(finding)
 			}
 		}
 		print.inherit(conv.print)

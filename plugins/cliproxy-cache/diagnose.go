@@ -16,6 +16,19 @@ const (
 	KindMessageEdited   = "message-edited"
 	KindParameters      = "parameters-changed"
 	KindAccountSwitched = "account-switched"
+	// KindCompacted is a history the client replaced with a summary.
+	KindCompacted = "compacted"
+	// These name a large miss that no change in the client's request explains.
+	KindExpired     = "expired"
+	KindUnexplained = "unexplained"
+	// KindNewHistory is a long history that no earlier request of its session starts with.
+	KindNewHistory = "new-history"
+)
+
+const (
+	// minUnexplained and minNewHistory are the lost tokens worth a finding of their own.
+	minUnexplained = 20_000
+	minNewHistory  = 100_000
 )
 
 // Change names one difference from the previous request of a conversation.
@@ -73,10 +86,34 @@ func diagnose(previous, current fingerprint) []Change {
 	}
 	// A shorter history that still matches is a rewind, which reads the cache.
 	i := commonMessages(previous.messages, current.messages)
-	if i < len(previous.messages) && i < len(current.messages) {
-		add(KindMessageEdited, "message "+strconv.Itoa(i+1)+" ("+current.messages[i].label+")")
+	switch {
+	case i == len(previous.messages) || i == len(current.messages):
+	case compacted(previous.messages, current.messages, i):
+		add(KindCompacted, strconv.Itoa(len(previous.messages))+" -> "+strconv.Itoa(len(current.messages))+" messages")
+	default:
+		label := current.messages[i].label
+		if before := previous.messages[i].label; before != label {
+			label = before + " -> " + label
+		}
+		add(KindMessageEdited, "message "+strconv.Itoa(i+1)+" ("+label+")")
 	}
 	return changes
+}
+
+// compacted tells a history replaced by a shorter one from an edit, which leaves the
+// latest messages in place, and from a rewind, which adds only a new prompt.
+func compacted(previous, current []message, common int) bool {
+	if len(current) >= len(previous) || common >= len(current)-1 {
+		return false
+	}
+	last := previous[len(previous)-1].blocks
+	return !slices.ContainsFunc(current, func(m message) bool { return slices.Equal(m.blocks, last) })
+}
+
+// continues reports that current only adds to previous, so all of its cache should be read.
+func continues(previous, current fingerprint) bool {
+	return previous.incremental || current.incremental ||
+		commonMessages(previous.messages, current.messages) == len(previous.messages)
 }
 
 // branches reports that only the previous request's last message differs: a side
