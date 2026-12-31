@@ -916,11 +916,38 @@ input[type='range']::-moz-range-thumb {
   line-height: 1;
 }
 
+/* Measurements */
+.measured dl {
+  margin: 0;
+}
+.measured dl div {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 20px;
+  padding: 15px 0;
+  border-top: 1px solid var(--faint);
+}
+.measured dt {
+  flex: 0 0 38%;
+  min-width: 11em;
+  font-weight: 500;
+}
+.measured dd {
+  flex: 1 1 18em;
+  max-width: 36em;
+  margin: 0;
+  color: var(--grey);
+}
+.measured p {
+  max-width: 36em;
+  margin-top: 32px;
+}
+
 /* Comparisons */
-.others {
+:is(.measured, .others) {
   padding: clamp(100px, 12vw, 210px) var(--edge) 0;
 }
-.others h2 {
+:is(.measured, .others) h2 {
   margin-bottom: 28px;
   font-size: clamp(1.5rem, 2.2vw, 2.625rem);
 }
@@ -1209,6 +1236,9 @@ input[type='range']::-moz-range-thumb {
   }
   .facts thead :is(th, td) {
     font-size: 1.5rem;
+  }
+  .measured dt {
+    flex-basis: 100%;
   }
   .steps li {
     padding: 0 0 0 44px;
