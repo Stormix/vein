@@ -37,7 +37,7 @@ If it stops again, look at the end of `logs/service.log` in the [data folder](se
 | --- | --- |
 | `the database is in use; is another service running on this folder?` | Run `vein service stop`, which also ends service processes left over from earlier, then start it again |
 | `the database comes from a newer Vein` | You started an older version. Use the newer one |
-| `crashed 5 times in a minute, not starting it again` | [Report it](https://github.com/Stormix/vein/issues), with the lines above it |
+| `crashed 5 times in a minute, not starting it again` | [Report it](https://github.com/stormixlabs/vein/issues), with the lines above it |
 | `this Windows cannot make a console without a window` | Nothing is broken. Before Windows 11 24H2, `git`, `npm` and language servers may flash a window |
 
 If install says `vcruntime140.dll is missing`, install the Microsoft Visual C++ Redistributable (x64) and run it again.

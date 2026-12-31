@@ -7,8 +7,8 @@ Vein is at version 0.1, so things will still change.
 ## Before you start
 
 - **Security problems** go in a [private report](SECURITY.md), never a public issue.
-- **Bugs** start with something you saw happen. Search [issues](https://github.com/Stormix/vein/issues) first, then use the [bug report form](https://github.com/Stormix/vein/issues/new?template=bug-report.yml).
-- **New behavior** starts with a [feature request](https://github.com/Stormix/vein/issues/new?template=feature-request.yml). Wait for a maintainer to agree before you build a feature, a broad refactor or a new dependency.
+- **Bugs** start with something you saw happen. Search [issues](https://github.com/stormixlabs/vein/issues) first, then use the [bug report form](https://github.com/stormixlabs/vein/issues/new?template=bug-report.yml).
+- **New behavior** starts with a [feature request](https://github.com/stormixlabs/vein/issues/new?template=feature-request.yml). Wait for a maintainer to agree before you build a feature, a broad refactor or a new dependency.
 
 ## Rules for outside pull requests
 

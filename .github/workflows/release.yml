@@ -15,7 +15,7 @@ concurrency:
 jobs:
   vein:
     name: Vein for ${{ matrix.system }}
-    if: github.repository == 'Stormix/vein'
+    if: github.repository == 'stormixlabs/vein'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
@@ -62,7 +62,7 @@ jobs:
 
   plugin:
     name: Cache plugin for ${{ matrix.system }}
-    if: github.repository == 'Stormix/vein'
+    if: github.repository == 'stormixlabs/vein'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     strategy:

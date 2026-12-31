@@ -23,7 +23,7 @@ It only reports: it never changes or blocks a request. It never stores prompt te
 
 ### Download it
 
-Take the archive for your system from the [v0.1.0 release](https://github.com/Stormix/vein/releases/tag/v0.1.0). The plugin inside already has the right name.
+Take the archive for your system from the [v0.1.0 release](https://github.com/stormixlabs/vein/releases/tag/v0.1.0). The plugin inside already has the right name.
 
 | Archive | File inside |
 | --- | --- |
@@ -36,7 +36,7 @@ Compare the archive's SHA-256 hash with its line in `SHA256SUMS.txt` on the same
 ### Or build it
 
 ```text
-git clone https://github.com/Stormix/vein
+git clone https://github.com/stormixlabs/vein
 cd vein/plugins/cliproxy-cache
 ```
 

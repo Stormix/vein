@@ -9,7 +9,7 @@ set -eu
 fail() { printf '%s Nothing was installed.\n' "$1" >&2; exit 1; }
 
 main() {
-  source=${VEIN_INSTALL_FROM:-https://github.com/Stormix/vein/releases/latest/download}
+  source=${VEIN_INSTALL_FROM:-https://github.com/stormixlabs/vein/releases/latest/download}
   folder=$HOME/.local/lib/vein
   link=$HOME/.local/bin/vein
   vein=$folder/vein

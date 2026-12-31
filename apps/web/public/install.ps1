@@ -9,7 +9,7 @@
 
     function Say-Failed($why) { Write-Host "$why Nothing was installed." -ForegroundColor Red }
 
-    $source = if ($env:VEIN_INSTALL_FROM) { $env:VEIN_INSTALL_FROM } else { 'https://github.com/Stormix/vein/releases/latest/download' }
+    $source = if ($env:VEIN_INSTALL_FROM) { $env:VEIN_INSTALL_FROM } else { 'https://github.com/stormixlabs/vein/releases/latest/download' }
     $folder = Join-Path $env:LOCALAPPDATA 'Programs\Vein'
     $vein = Join-Path $folder 'vein.exe'
     $work = Join-Path ([IO.Path]::GetTempPath()) ("vein-install-" + [Guid]::NewGuid().ToString('N'))

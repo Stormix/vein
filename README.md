@@ -3,7 +3,7 @@
   <h1>Vein</h1>
   <p>A code graph for Claude Code and Codex.<br>See what's attached before you pull.</p>
 
-[![Check](https://github.com/Stormix/vein/actions/workflows/check.yml/badge.svg)](https://github.com/Stormix/vein/actions/workflows/check.yml)
+[![Check](https://github.com/stormixlabs/vein/actions/workflows/check.yml/badge.svg)](https://github.com/stormixlabs/vein/actions/workflows/check.yml)
 [![License: AGPL v3](https://img.shields.io/badge/license-AGPL--3.0-df1f3a)](LICENSE)
 [![MCP server](https://img.shields.io/badge/MCP-34_tools-f4f0ee)](docs/tools.md)
 
@@ -16,7 +16,7 @@
 <p align="center"><a href="docs/media/vein.mp4">Watch the film with sound</a> (65 seconds)</p>
 
 > [!WARNING]
-> Vein is a work in progress. Expect bugs, and breaking changes between releases. If something goes wrong, [open an issue](https://github.com/Stormix/vein/issues).
+> Vein is a work in progress. Expect bugs, and breaking changes between releases. If something goes wrong, [open an issue](https://github.com/stormixlabs/vein/issues).
 
 ## Install Vein
 

@@ -1,4 +1,4 @@
-module github.com/Stormix/vein/plugins/cliproxy-cache
+module github.com/stormixlabs/vein/plugins/cliproxy-cache
 
 go 1.26.10
 

@@ -2,7 +2,7 @@
 
 ## Report a vulnerability privately
 
-Email [hello@stormix.co](mailto:hello@stormix.co) with “Vein security” in the subject. If the [Security tab](https://github.com/Stormix/vein/security) shows **Report a vulnerability**, you can use that form instead.
+Email [hello@stormix.co](mailto:hello@stormix.co) with “Vein security” in the subject. If the [Security tab](https://github.com/stormixlabs/vein/security) shows **Report a vulnerability**, you can use that form instead.
 
 Keep the details out of public issues and pull requests until you and the maintainer have agreed on disclosure. Include what you can of the following.
 
@@ -33,4 +33,4 @@ These are the boundaries Vein keeps. A way around one of them is worth reporting
 
 ## Downloads
 
-Get Vein from [GitHub Releases](https://github.com/Stormix/vein/releases) and compare the file with `SHA256SUMS.txt`. The programs are unsigned, so your system may warn you. The checksum detects a damaged or altered download, but it does not prove who built it.
+Get Vein from [GitHub Releases](https://github.com/stormixlabs/vein/releases) and compare the file with `SHA256SUMS.txt`. The programs are unsigned, so your system may warn you. The checksum detects a damaged or altered download, but it does not prove who built it.

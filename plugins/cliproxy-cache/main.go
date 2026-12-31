@@ -47,7 +47,7 @@ func handle(call *wire.Call) (result *wire.Result, err error) {
 			"schema_version": schemaVersion,
 			"metadata": pluginapi.Metadata{
 				Name: "cliproxy-cache", Version: version, Author: "Stormix",
-				GitHubRepository: "https://github.com/Stormix/vein",
+				GitHubRepository: "https://github.com/stormixlabs/vein",
 			},
 			"capabilities": map[string]any{
 				"request_interceptor":                 true,

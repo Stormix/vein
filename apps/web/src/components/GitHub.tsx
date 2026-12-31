@@ -1,4 +1,4 @@
-const REPO = 'https://github.com/Stormix/vein';
+const REPO = 'https://github.com/stormixlabs/vein';
 
 /** GitHub's own mark, so it isn't from the icon set. */
 export const GitHub = () => (
