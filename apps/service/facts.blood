@@ -124,6 +124,12 @@ fn order_of(listed: Listed, scores: Vec<vein.graph.RankedFile>) -> Vec<str> {
 /// Everything that needs the graph.
 fn graph_facts(g: vein.graph.Graph, event: vein.protocol.HookEvent, at: Around, prompt: str, changed: Vec<str>, led: Vec<str>, mut facts: vein.hooks.Facts) {
     if vein.hooks.searched_name(event) is .Some(name) { search_facts(g, at.root, event.cwd, name, mut facts) }
+    if event.kind == .AfterTool && at.settings.search {
+        for name in vein.hooks.searched_names(at.root, event) {
+            let known = vein.graph.find(g, name)
+            if known.complete { facts.names.push(vein.hooks.NameFound { name: name.clone(), places: found_list(known.symbols, at.root, event.cwd) }) }
+        }
+    }
     if event.kind == .AfterTool && at.settings.hints {
         if touched_file(event, at) is .Some(t) {
             facts.partners = partners_of(vein.graph.pairs(g, t.file), at.root, at.cwd)

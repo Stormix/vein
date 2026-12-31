@@ -106,6 +106,28 @@ fn only_name(names: Vec<str>) -> Option<str> {
     if is_bare_name(name) { .Some(name) } else { .None }
 }
 
+/// The names in a pattern that is one name or a choice of names, such as `a|b` or `\b(a|b)\b`.
+fn names_in(pattern: str, syntax: vein.output.Syntax) -> Vec<str> {
+    let out: Vec<str> = []
+    let parts: Vec<str> = match syntax {
+        .Plain => [pattern.clone()],
+        .Basic => pattern.split("\\|"),
+        .Extended | .Ripgrep => pattern.split("|"),
+    }
+    for part in parts {
+        let name = part.clone()
+        for mark in ["\\b", "(", "\\b"] {
+            if name.starts_with(mark) { name = name[mark.len()..name.len()].clone() }
+        }
+        for mark in ["\\b", ")", "\\b"] {
+            if name.ends_with(mark) { name = name[0..name.len() - mark.len()].clone() }
+        }
+        if !is_bare_name(name) { return [] }
+        out.push(name)
+    }
+    out
+}
+
 /// `rg`, `grep -r` and `git grep` over the current folder.
 fn search_words(words: Vec<str>) -> Option<str> {
     if words.is_empty() { return .None }
@@ -233,6 +255,29 @@ fn under(symbols: Vec<Found>, folder: str) -> Vec<Found> {
         if plain_path(s.file).starts_with(start) { out.push(s.clone()) }
     }
     out
+}
+
+/// Definitions listed for each name. A name with more says little about any of them.
+const PLACES_SHOWN: u64 = 3
+
+/// Where the names in a call's searches are defined, each told once in a conversation.
+fn names_answer(facts: Facts, mut session: Session) -> Option<str> {
+    let rows: Vec<str> = []
+    for found in facts.names {
+        let key = "search:${found.name}"
+        if found.places.is_empty() || session.refused.contains(key) { continue }
+        remember(mut session.refused, key, REFUSED_MAX)
+        let places: Vec<str> = []
+        for i in 0..std.num.min(found.places.len(), PLACES_SHOWN) {
+            let s = found.places[i].clone()
+            let end = if s.end_line is .Some(last) { if last > s.line { "-$last" } else { "" } } else { "" }
+            places.push("${s.kind} at ${s.file}:${s.line}$end")
+        }
+        if found.places.len() > PLACES_SHOWN { places.push("${found.places.len() - PLACES_SHOWN} more") }
+        rows.push("- ${found.name}: ${std.text.join(places, ", ")}")
+    }
+    if rows.is_empty() { return .None }
+    .Some("[vein] Answered from the code graph. Defined in this project:\n${std.text.join(rows, "\n")}")
 }
 
 /// `folder` is where the search ran: only symbols under it answer it.

@@ -28,6 +28,7 @@ The `vein` MCP server answers from a graph of this repository. Reach for it befo
 
 - A caller marked as a guess comes from the name alone. Open it before you rely on it.
 - A tool that says it is not available in this build, or that the service is down, leaves you your own tools. Carry on with them.
+- Save a note with `remember` when the user decides or corrects something, or when a trap cost you time. Notes only come back if someone saved them.
 - Cut output says how to ask for less. Ask narrower rather than reading the saved file whole.
 
 ## Graph context for another agent

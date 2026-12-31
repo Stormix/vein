@@ -16,7 +16,7 @@ const STATUS_TOOL_JSON: str = "{\"name\":\"status\",\"description\":\"Say whethe
 
 /// What a client shows its model about the server as a whole. Codex lists a server by the first
 /// 250 characters of this alone, so those have to say what the tools are for.
-const INSTRUCTIONS: str = "Vein answers from this project's code graph. Use it before shell search and whole-file reads: find_symbol, callers, references, outline, search, map. look does many of these, file reads, listings and git log or diff in one call. To edit: edit_symbol, rename, move_symbol, safe_delete, undo. To test or build: run_check. detect_checks says which checks exist. recall finds notes from earlier sessions. Never call vein_hook."
+const INSTRUCTIONS: str = "Vein answers from this project's code graph. Use it before shell search and whole-file reads: find_symbol, callers, references, outline, search, map. look does many of these, file reads, listings and git log or diff in one call. To edit: edit_symbol, rename, move_symbol, safe_delete, undo. To test or build: run_check. detect_checks says which checks exist. remember saves a decision, a correction from the user or a trap for later sessions, and recall finds them. Never call vein_hook."
 
 const OFF: str = "Vein is switched off (VEIN=0)."
 

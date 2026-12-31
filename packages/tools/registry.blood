@@ -181,10 +181,10 @@ pub fn list() -> Vec<Tool> {
         tool(SCRIPT_TOOL, vein.protocol.READING_CAP, SCRIPT_ABOUT, [
             need("script", .Text, "The body of an async function"),
         ]),
-        tool("remember", FIND_CAP, "Save a note about this project for later sessions.", [
+        tool("remember", FIND_CAP, "Save a note about this project for later sessions: a decision and its reason, a correction from the user, or a trap that cost you time. One fact in one or two sentences. Leave out secrets and what the code or its history already says.", [
             need("text", .Text, "The note"),
             choice("kind", "preference|decision|gotcha|context", "What sort of note"),
-            may("files", .List, "Files the note is about"),
+            may("files", .List, "Files the note is about; it comes back when they are in use"),
             may("pinned", .Flag, "Keep it near the top"),
         ]),
         tool("recall", FIND_CAP, "Find saved notes that match a question or files.", [
@@ -227,7 +227,7 @@ pub fn list_json() -> str {
     let out: Vec<str> = []
     // Claude Code shows its model only the names of an MCP server's tools until it searches for
     // one, and then they go unused. These few are sent whole.
-    let always: Vec<str> = ["find_symbol", "callers", "references", "outline", "search", "look", SCRIPT_TOOL, "map", "edit_symbol"]
+    let always: Vec<str> = ["find_symbol", "callers", "references", "outline", "search", "look", SCRIPT_TOOL, "map", "edit_symbol", "remember"]
     for t in list() {
         let meta = if always.contains(t.name) { ",\"_meta\":{\"anthropic/alwaysLoad\":true}" } else { "" }
         out.push("{\"name\":${std.json.encode(t.name)},\"description\":${std.json.encode(t.description)},\"inputSchema\":${schema(t.params)}$meta}")

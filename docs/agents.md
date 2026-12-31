@@ -11,7 +11,7 @@ One set of rules serves both. The differences come from what each agent lets a h
 | Code mode | Not applicable | Adds context only, never trims |
 | Read rules (outline, ranges, unchanged lines) | Yes | No, there is no read tool. A long file read in the shell gets its outline added |
 | Map, lookup, notes, changed files, hints, running log | Yes | Yes, also in code mode |
-| Answer to a bare-name search | Added beside the result | Added beside the result |
+| Answer to a search for names | Added beside the result | Added beside the result |
 | New errors after an edit | Yes | Yes |
 | Added context limit | 10,000 characters | 9,500 bytes |
 | Note that results are cut | Yes | No |

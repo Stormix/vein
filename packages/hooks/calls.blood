@@ -62,3 +62,9 @@ fn tools_note(agent: vein.protocol.Agent) -> str {
     let uses = match agent { .Claude => "$callers and ${OWN_TOOLS}references list", .Codex => "$callers lists" }
     "[vein] Use Vein's tools before shell search and whole-file reads; they answer from the code graph and return less. $find finds a definition by name. $uses where it is used. $outline lists a file's definitions with their lines. $search finds text, most relevant files first. For several of these at once, and for context lines, line ranges, whole definitions, file names, folders, Git history and changes, make one call instead of a shell line of rg, sed, cat, ls and git: $look. When a step needs what another found, make one script: $script."
 }
+
+/// What a new conversation is told about notes: they are only recalled when someone saves them.
+fn memory_note(agent: vein.protocol.Agent) -> str {
+    let remember = own_tool(agent, "remember", [Arg.text("text", "x"), Arg.text("kind", "gotcha")])
+    "[vein] Save what a later session would need and could not see in the code or its history: a decision and its reason, a correction from the user, or a trap that cost you time. Use $remember when it happens, one fact in each note. Matching notes come back with later messages, for Claude Code and Codex alike."
+}

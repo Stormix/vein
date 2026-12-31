@@ -10,10 +10,10 @@ Vein registers seven events. There is no matcher, so tool events fire for every 
 
 | Event | What Vein does |
 | --- | --- |
-| `SessionStart` | Adds the note that long results are cut (not on `resume`). On `compact` and `clear` it forgets what was read. After `compact` it adds the map and the running log. A new session gets nothing from an earlier one. |
+| `SessionStart` | Adds the note that long results are cut and the note on when to save a lesson with `remember` (not on `resume`). On `compact` and `clear` it forgets what was read. After `compact` it adds the map and the running log. A new session gets nothing from an earlier one. |
 | `UserPromptSubmit` | Adds the map with the first message, then only what changed in it. Adds the files and names your message mentions, files changed since your last message, and matching notes. With `auto_scout` on, asks once for the `vein-scout` skill. Ignores background task notices. |
 | `PreToolUse` | Nothing by default. With `search_deny` on, denies a bare-name search and gives the answer as the reason. |
-| `PostToolUse` | Trims the result. Applies the [read rules](#reads). Adds the graph's answer beside a bare-name search, whose own matches stay. [Orders the matches](#searches) of a search made by hand. Names related files after a read or an edit. Reports [new errors](#new-errors-after-an-edit) after an edit. |
+| `PostToolUse` | Trims the result. Applies the [read rules](#reads). Adds the graph's answer beside a [search for names](#searches), whose own matches stay. [Orders the matches](#searches) of a search made by hand. Names related files after a read or an edit. Reports [new errors](#new-errors-after-an-edit) after an edit. |
 | `PostToolUseFailure` | A failed result can't be replaced. May add a search answer. |
 | `SubagentStart` | Adds the note and the map. |
 | `PreCompact` | Forgets what was read. Adds nothing. |
@@ -35,7 +35,7 @@ Vein registers six events: `SessionStart`, `UserPromptSubmit`, `PreToolUse`, `Po
 
 | Event | What Vein does |
 | --- | --- |
-| `SessionStart` | Forgets what was read on `compact` and `clear`. After `compact` it adds the map and the running log. |
+| `SessionStart` | Adds the note on when to save a lesson with `remember` (not on `resume`). Forgets what was read on `compact` and `clear`. After `compact` it adds the map and the running log. |
 | `UserPromptSubmit` | The same as on Claude Code. |
 | `PreToolUse` | Nothing by default. `search_deny` applies here too. |
 | `PostToolUse` | Trims `Bash` and MCP results for direct calls only. [Orders the matches](#searches) of a search made by hand, for direct calls only. Adds search answers, hints and new errors, also in code mode. |
@@ -47,6 +47,8 @@ A call whose `tool_use_id` starts with `exec-` was made from a script in code mo
 Codex sends no exit code. A result that starts with `Exit code: ` or `Process exited with code ` and a number other than 0 counts as failed.
 
 ## Searches
+
+When a search looks for one name, or for a choice of names such as `a|b`, Vein adds where each is defined. This also works for searches inside a longer command line, and for ones limited to some files. It covers up to 6 names for each call and 3 definitions for each name, and tells each name once in a conversation. A name is left out while the graph is not sure it has every definition.
 
 When `Grep`, `rg`, `grep -r` or `git grep` prints `file:line:text` for more than one file, Vein puts the files the graph ranks highest first, as its own `search` does. Every match stays, and a long result is cut after it is put in order. The last line gives the call to Vein's `search` that does the same. Where the result can't be replaced, only that line is added.
 

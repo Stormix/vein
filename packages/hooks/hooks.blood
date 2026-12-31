@@ -35,6 +35,10 @@ pub fn decide(event: vein.protocol.HookEvent, facts: Facts, switches: vein.proto
             // A new conversation gets the map with its first message, which orders it.
             if source == .Startup || source == .Clear { session.map_due = true }
             let head = if source == .Resume { "" } else { opening(event.agent, switches, store.dir) }
+            if source != .Resume && switches.recall {
+                if !head.is_empty() { head.push("\n") }
+                head.push(memory_note(event.agent))
+            }
             // The log is the only copy of what was compacted away, so the map gets what it leaves.
             let used: u64 = if head.is_empty() { 0 } else { head.len() + 2 }
             let first: Vec<str> = if head.is_empty() { [] } else { [head] }
@@ -199,6 +203,7 @@ fn after_tool(agent: vein.protocol.Agent, folder: str, tool: vein.protocol.ToolC
     // The answer goes beside the search's own matches, so a wrong one hides nothing.
     if switches.search {
         if fresh_answer(agent, folder, tool, facts, mut session) is .Some(found) { out.decision.add_context = .Some(found.text.clone()) }
+        add_context(mut out, names_answer(facts, mut session))
     }
     let line: Option<Line> = if switches.search { line_of(folder, tool, switches.deps) } else { .None }
     let said: Option<LineCall> = if line is .Some(l) { line_call(agent, facts.root, l) } else { .None }

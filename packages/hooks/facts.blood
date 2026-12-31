@@ -11,6 +11,13 @@ pub struct Found {
     pub end_line: Option<u64>
 }
 
+/// Where a name that a search looked for is defined.
+@derive(std.Json, Eq, Show)
+pub struct NameFound {
+    pub name: str
+    pub places: Vec<Found>
+}
+
 /// The lines a definition covers.
 @derive(std.Json, Eq, Show)
 pub struct Span {
@@ -38,6 +45,8 @@ pub struct Facts {
     /// Symbols with exactly the searched name, and symbols whose names contain it.
     pub exact: Vec<Found>
     pub similar: Vec<Found>
+    /// For the names in any other search: the ones whose definitions are all known.
+    pub names: Vec<NameFound> = []
     /// The project's folder, when Vein knows the project.
     pub root: str = ""
     /// The files in the output of a search made by hand, as it printed them, in the graph's order.
@@ -84,4 +93,24 @@ pub fn Facts.none() -> Facts {
 pub fn searched_name(event: vein.protocol.HookEvent) -> Option<str> {
     let .Some(tool) = event.tool else { return .None }
     search_name(tool)
+}
+
+/// Names looked up for one call.
+const NAMES_MAX: u64 = 6
+
+/// The names that the searches of a finished call looked for in this project, when it was more than
+/// one bare-name search.
+pub fn searched_names(root: str, event: vein.protocol.HookEvent) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(tool) = event.tool else { return out }
+    if root.is_empty() || search_name(tool).is_some() { return out }
+    let .Some(line) = line_of(event.cwd, tool, false) else { return out }
+    for step in line.steps {
+        let .Search(asked) = step else { continue }
+        if own_paths(root, asked.folder, asked.places).is_none() { continue }
+        for name in names_in(asked.pattern, asked.syntax) {
+            if out.len() < NAMES_MAX && !out.contains(name) { out.push(name.clone()) }
+        }
+    }
+    out
 }

@@ -24,13 +24,13 @@ A hook brings the variables of the agent it runs in, so setting one before you s
 | `outline` | `VEIN_OUTLINE` | on | Long files return their start and an outline. Beside a shell read, only the outline is added | works; Codex gets the shell part |
 | `ranges` | `VEIN_RANGES` | on | Grow a read range to whole definitions | works, Claude |
 | `dedupe` | `VEIN_DEDUPE` | on | Leave out lines already read | works, Claude |
-| `search` | `VEIN_SEARCH` | on | Add the graph's answer beside a bare-name search, and put the matches of a search made by hand in the graph's order | works |
+| `search` | `VEIN_SEARCH` | on | Add the graph's answer beside a search for names, and put the matches of a search made by hand in the graph's order | works |
 | `search_deny` | `VEIN_SEARCH_DENY` | off | Answer by denying the search before it runs. Needs `search` | not tried in real use |
 | `hints` | `VEIN_HINTS` | on | Name related files after reads and edits | works |
 | `map` | `VEIN_MAP` | on | Ranked project map | works |
 | `lookup` | `VEIN_LOOKUP` | on | Look up files and names in your message | works |
 | `changed` | `VEIN_CHANGED` | on | List files changed since your last message, without those only Git wrote | works |
-| `recall` | `VEIN_RECALL` | on | Add saved notes | works |
+| `recall` | `VEIN_RECALL` | on | Add saved notes, and tell a new conversation when to save one | works |
 | `bugfix_ranking` | `VEIN_BUGFIX_RANKING` | off | Files that often needed fixes rank higher in the map | works |
 | `small_model` | `VEIN_SMALL_MODEL` | off | Ask a small model to sort search results, notes and errors. Needs an address, see [tools.md](tools.md#small-model) | tried with a stand-in model |
 | `auto_scout` | `VEIN_AUTO_SCOUT` | off | Ask the agent to run the `vein-scout` skill before its first task | the note reaches the agent |
