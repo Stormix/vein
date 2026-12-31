@@ -246,7 +246,7 @@ fn fit(move notes: Vec<Note>) -> Vec<Note> {
 
 /// The 3 notes that fit the work best, within 2,400 characters once rendered. Counts them as shown.
 pub fn recall(mut s: vein.store.Store, root: str, query: Query, now_ms: u64) -> Vec<Note> needs { std.sys.Fs, vein.memory.Embeddings } fails { bsqlite.Error } {
-    let rows = vein.store.notes(mut s, project_key(root))?
+    let rows = vein.store.notes(mut s, notes_key(root))?
     if rows.is_empty() { return [] }
     let words = vein.history.sessions.words(query.text)
     if words.len() > MAX_QUERY_WORDS { words = words.slice(0, MAX_QUERY_WORDS) }

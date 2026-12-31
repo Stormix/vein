@@ -110,7 +110,7 @@ Each result is capped at 8,000.
 | `list_notes` | none |
 | `forget` | **`id`** string |
 
-A `run_check` result is capped at 14,000, the others at 8,000. Notes belong to the project, and both agents see the same ones.
+A `run_check` result is capped at 14,000, the others at 8,000. Notes belong to the project, and both agents see the same ones. A Git worktree shares the notes of its main checkout, and they stay when the worktree is deleted.
 
 ## Small model
 

@@ -41,6 +41,7 @@ pub fn is_letter_or_digit(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' &
 fn extended(pattern: str, syntax: Syntax) -> Option<str> {
     let out = std.bytes.Bytes.new()
     let repeated = false
+    let opened = false
     // How many groups deep it is inside one that ignores case.
     let folding: u64 = 0
     let i: u64 = 0
@@ -49,10 +50,13 @@ fn extended(pattern: str, syntax: Syntax) -> Option<str> {
         let next: u8 = if i + 1 < pattern.len() { pattern.byte(i + 1) } else { 0 }
         let after_repeat = repeated
         repeated = false
+        let start = i == 0 || opened
+        opened = false
         if b == '\\' {
             let .Some(piece) = escaped(next, syntax) else { return .None }
             out.push_str(piece)
             repeated = syntax == .Basic && (next == '+' || next == '?' || next == '}')
+            opened = next == '(' || next == '|'
             i += 2
         } else if b == '[' {
             if folding > 0 { return .None }
@@ -60,7 +64,6 @@ fn extended(pattern: str, syntax: Syntax) -> Option<str> {
             out.push_str(set.text)
             i = set.end
         } else if syntax == .Basic {
-            let start = i == 0 || pattern[0..i].ends_with("\\(") || pattern[0..i].ends_with("\\|")
             let last = i + 1 == pattern.len()
             if (b == '*' && start) || (b == '^' && !start) || (b == '$' && !last) { return .None }
             if one_byte_of(BASIC_PLAIN, b) { out.push_byte('\\') }

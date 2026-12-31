@@ -46,14 +46,8 @@ fn is_work(path: str) -> bool {
     false
 }
 
-/// The main checkout of the project at `root`: worktrees share their lessons with it.
-fn main_checkout(root: str) -> str needs { std.sys.Fs } {
-    let text = std.sys.Fs.read_text("$root/.git") ?? ""
-    if !text.starts_with("gitdir:") { return root.clone() }
-    let gitdir = text[7..text.len()].trim().replace("\\", "/")
-    let at: Option<u64> = try gitdir.find("/.git/worktrees/")
-    if at is .Some(end) { tidy_root(gitdir[0..end].clone()) } else { root.clone() }
-}
+/// Worktrees share their lessons with the main checkout.
+fn main_checkout(root: str) -> str needs { std.sys.Fs } { tidy_root(vein.memory.main_checkout(root)) }
 
 fn last_part(path: str) -> str {
     let parts = path.split("/")

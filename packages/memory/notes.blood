@@ -60,6 +60,18 @@ pub fn project_key(root: str) -> str {
     if full.len() > 1 && full.byte(1) == ':' { std.text.ascii_lower_str(full) } else { full }
 }
 
+/// The main checkout of the project at `root`, which is `root` itself unless it is a Git worktree.
+pub fn main_checkout(root: str) -> str needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("$root/.git") ?? ""
+    if !text.starts_with("gitdir:") { return root.clone() }
+    let gitdir = vein.history.sessions.full_path(root, text[7..text.len()].trim())
+    let at: Option<u64> = try gitdir.find("/.git/worktrees/")
+    if at is .Some(end) { gitdir[0..end].clone() } else { root.clone() }
+}
+
+/// The name a project's notes are stored under. Worktrees share them, and they outlive a worktree.
+fn notes_key(root: str) -> str needs { std.sys.Fs } { project_key(main_checkout(root)) }
+
 /// A path as notes keep it: relative to the project when it is inside it.
 fn note_path(root: str, path: str) -> str {
     let full = vein.history.sessions.full_path(root, path)
@@ -114,7 +126,7 @@ pub fn save(mut s: vein.store.Store, root: str, note: Note, agent: vein.protocol
     let embedding = if vector_of(note.text) is .Some(v) { std.json.encode(v) } else { "" }
     let row = vein.store.NoteRow {
         id: 0,
-        project: if shared { "" } else { project_key(root) },
+        project: if shared { "" } else { notes_key(root) },
         kind: note.kind.name(),
         body: note.text.clone(),
         pinned: note.pinned,
@@ -142,18 +154,18 @@ fn to_note(mut s: vein.store.Store, row: vein.store.NoteRow) -> Note needs { std
 /// The project's notes and the global ones, oldest first.
 pub fn list(mut s: vein.store.Store, root: str) -> Vec<Note> needs { std.sys.Fs } fails { bsqlite.Error } {
     let out: Vec<Note> = []
-    for row in vein.store.notes(mut s, project_key(root))? { out.push(to_note(mut s, row)?) }
+    for row in vein.store.notes(mut s, notes_key(root))? { out.push(to_note(mut s, row)?) }
     out
 }
 
 /// False when the project has no such note.
 pub fn pin(mut s: vein.store.Store, root: str, id: u64, pinned: bool) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
-    vein.store.set_pinned(mut s, project_key(root), id, pinned)?
+    vein.store.set_pinned(mut s, notes_key(root), id, pinned)?
 }
 
 /// False when the project has no such note.
 pub fn remove(mut s: vein.store.Store, root: str, id: u64) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
-    vein.store.remove_note(mut s, project_key(root), id)?
+    vein.store.remove_note(mut s, notes_key(root), id)?
 }
 
 /// Counts that a recalled note was acted on.
