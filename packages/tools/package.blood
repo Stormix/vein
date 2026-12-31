@@ -1,5 +1,5 @@
 Package {
     name: "vein.tools"
-    version: "0.1.0"
+    version: "0.1.1"
     deps: [Dep { name: "vein.protocol" }, Dep { name: "vein.harness" }, Dep { name: "vein.output" }, Dep { name: "vein.context" }, Dep { name: "vein.graph", allow_ffi: true }, Dep { name: "vein.history" }, Dep { name: "vein.grammars", allow_ffi: true }, Dep { name: "vein.lsp" }, Dep { name: "vein.edit", allow_ffi: true }, Dep { name: "vein.checks" }, Dep { name: "vein.script", allow_ffi: true }, Dep { name: "vein.memory", caps: [.Clock, .Fs, .Stdio] }, Dep { name: "vein.review" }, Dep { name: "vein.decide" }, Dep { name: "vein.store", caps: [.Clock, .Fs, .Stdio] }]
 }

@@ -18,7 +18,7 @@ import (
 )
 
 const (
-	version = "0.1.0"
+	version = "0.1.1"
 	// schemaVersion is the first one where interceptors can decline the request body.
 	schemaVersion = pluginabi.SchemaVersionRequestInterceptorOmitBody
 	findingsPath  = "/plugins/cliproxy-cache/findings"

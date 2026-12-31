@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.1.1 (2026-12-31)
+
+### Features
+
+- The `cliproxy-cache` plugin, now 0.1.1, tells compactions and expired caches apart from cache misses it can't explain.
+- `explore_code` replaces `run_script`, whose name still works. A script can search, read around each match and look up callers. It can only read, so use the edit tools for changes.
+- The new `look` tool runs up to 20 searches, file reads, folder listings and Git questions in one call.
+- When an agent searches for a name in the shell or with `Grep`, Vein says where it is defined. This works inside longer command lines, in searches of some folders only, and for `a|b`.
+- Matches from an agent's own search come back with the most relevant files first, along with the call to Vein that does the same.
+- `look`, `search`, `outline` and `explore_code` can read the source of the Rust and Go packages a project depends on, with paths such as `dep:serde/src/lib.rs`.
+- New conversations are told to save decisions, corrections and traps as notes for later sessions.
+- `search` takes several files, folders and globs in `paths`.
+- Claude Code gets Vein's most useful tools up front, so it no longer has to look them up first.
+
+### Fixes
+
+- `\d` in a search pattern matches digits. It used to match the letter d.
+- A new conversation no longer starts with the log of another one.
+- Git worktrees share notes with their main checkout, and the notes stay when a worktree is deleted. Notes saved in a worktree with 0.1.0 stay with that worktree.
+
 ## 0.1.0 (2026-12-30)
 
 ### Features

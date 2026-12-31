@@ -1,6 +1,6 @@
 Package {
     name: "vein.service"
-    version: "0.1.0"
+    version: "0.1.1"
     entry: "vein.service.main"
     ffi: Ffi {
         symbols: ["vein_hidden_console", "vein_die_together", "vein_follow_parent"]

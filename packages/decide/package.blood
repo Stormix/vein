@@ -1,5 +1,5 @@
 Package {
     name: "vein.decide"
-    version: "0.1.0"
+    version: "0.1.1"
     deps: [Dep { name: "vein.protocol" }]
 }

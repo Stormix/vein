@@ -23,13 +23,13 @@ It only reports: it never changes or blocks a request. It never stores prompt te
 
 ### Download it
 
-Take the archive for your system from the [v0.1.0 release](https://github.com/stormixlabs/vein/releases/tag/v0.1.0). The plugin inside already has the right name.
+Take the archive for your system from the [latest release](https://github.com/stormixlabs/vein/releases/latest). The plugin inside already has the right name.
 
 | Archive | File inside |
 | --- | --- |
-| `cliproxy-cache-0.1.0-windows-x86_64.zip` | `cliproxy-cache.dll` |
-| `cliproxy-cache-0.1.0-linux-x86_64.tar.gz` | `cliproxy-cache.so` |
-| `cliproxy-cache-0.1.0-macos-arm64.tar.gz` | `cliproxy-cache.dylib` |
+| `cliproxy-cache-<version>-windows-x86_64.zip` | `cliproxy-cache.dll` |
+| `cliproxy-cache-<version>-linux-x86_64.tar.gz` | `cliproxy-cache.so` |
+| `cliproxy-cache-<version>-macos-arm64.tar.gz` | `cliproxy-cache.dylib` |
 
 Compare the archive's SHA-256 hash with its line in `SHA256SUMS.txt` on the same release, then unpack it. `Get-FileHash <archive>` prints the hash in PowerShell, `sha256sum <archive>` on Linux and `shasum -a 256 <archive>` on macOS.
 

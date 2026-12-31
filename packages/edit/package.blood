@@ -1,5 +1,5 @@
 Package {
     name: "vein.edit"
-    version: "0.1.0"
+    version: "0.1.1"
     deps: [Dep { name: "vein.protocol" }, Dep { name: "vein.lsp" }, Dep { name: "vein.grammars", allow_ffi: true }]
 }

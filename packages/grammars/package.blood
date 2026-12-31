@@ -1,6 +1,6 @@
 Package {
     name: "vein.grammars"
-    version: "0.1.0"
+    version: "0.1.1"
     deps: [Dep { name: "vein.protocol" }]
     ffi: Ffi {
         symbols: ["vein_ts_names", "vein_ts_captures"]
